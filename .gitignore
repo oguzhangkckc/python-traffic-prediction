@@ -15,3 +15,6 @@ venv/
 
 # VSCode
 .vscode/
+
+# CSV dosyaları (GitHub limiti nedeniyle)
+*.csv
