@@ -9,6 +9,7 @@ __pycache__/
 venv/
 .env
 .env.*
+!.env.example
 
 # Jupyter
 .ipynb_checkpoints/
@@ -16,5 +17,30 @@ venv/
 # VSCode
 .vscode/
 
-# CSV dosyaları (GitHub limiti nedeniyle)
+# CSV / büyük veri dosyaları
 *.csv
+datasets/raw/
+datasets/processed/
+
+# Eğitilmiş modeller (büyük dosyalar)
+models_saved/
+*.pkl
+*.joblib
+*.cbm
+
+# Cache
+.cache/
+*.cache
+
+# Test çıktıları
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Build
+dist/
+*.egg-info/
+
+# Logs
+logs/
+*.log

@@ -1,0 +1,163 @@
+"""
+Prediction Service — Recursive multi-horizon trafik tahmini orchestre edici.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+
+import pandas as pd
+
+from src.core.entities.models import (
+    Prediction,
+    PredictionHorizon,
+)
+from src.core.exceptions import (
+    InsufficientDataError,
+    ModelNotTrainedError,
+)
+from src.core.interfaces import (
+    IPredictionRepository,
+    ITrafficModel,
+    ITrafficRepository,
+    IWeatherClient,
+    IWeatherRepository,
+)
+from src.data.preprocessors.feature_engineer import TrafficFeatureEngineer
+from src.data.preprocessors.holiday_calendar import is_holiday
+from src.infrastructure.cache.redis_manager import CacheManager
+
+logger = logging.getLogger(__name__)
+
+MAX_SPEED = 120.0
+HISTORY_HOURS = 168
+
+
+class PredictionService:
+    """
+    Trafik tahmini is akisini yoneten orchestre edici servis (Facade).
+    Tum bagimliliklar disaridan inject edilir (Dependency Injection).
+    """
+
+    def __init__(
+        self,
+        traffic_repo: ITrafficRepository,
+        weather_repo: IWeatherRepository,
+        prediction_repo: IPredictionRepository,
+        weather_client: IWeatherClient,
+        model: ITrafficModel,
+        cache: CacheManager,
+        feature_engineer: TrafficFeatureEngineer | None = None,
+    ) -> None:
+        self._traffic_repo = traffic_repo
+        self._weather_repo = weather_repo
+        self._prediction_repo = prediction_repo
+        self._weather_client = weather_client
+        self._model = model
+        self._cache = cache
+        self._feature_engineer = feature_engineer or TrafficFeatureEngineer()
+
+    async def generate_predictions_for_location(
+        self, location_code: str, horizons: list[int]
+    ) -> list[Prediction]:
+        """
+        Recursive multi-horizon tahminler uretir.
+        Her adimda tahmin edilen deger, sonraki adimlarin lag feature'ina beslenir.
+        """
+        location = await self._traffic_repo.get_location_by_code(location_code)
+        if not location or not location.id:
+            raise ValueError(f"Location {location_code} not found.")
+
+        # 1. Son 168 saatlik trafik verisini cek (lag feature'lar icin)
+        now = datetime.utcnow()
+        history_start = now - timedelta(hours=HISTORY_HOURS)
+        measurements = await self._traffic_repo.get_measurements(
+            location.id, history_start, now
+        )
+
+        if not measurements:
+            raise InsufficientDataError(required=1, available=0)
+
+        # Gecmis hiz serisini olustur
+        y_history = pd.Series(
+            {m.time: m.average_speed for m in measurements if m.average_speed is not None},
+            dtype=float,
+        )
+        y_history = y_history.sort_index()
+        current_time = y_history.index[-1]
+
+        # 2. Ileri tarihli hava durumunu cek
+        max_horizon = max(horizons)
+        weather_forecasts: dict[datetime, dict] = {}
+        try:
+            forecasts = await self._weather_client.fetch_forecast(
+                lat=location.lat, lon=location.lon, hours_ahead=max_horizon
+            )
+            for f in forecasts:
+                f.location_id = location.id
+                weather_forecasts[f.time] = {
+                    "RAIN_MM": f.precipitation or 0.0,
+                    "SNOWFALL_CM": f.snowfall or 0.0,
+                }
+            await self._weather_repo.save_weather_bulk(forecasts)
+        except Exception as e:
+            logger.warning(f"Hava durumu alinamadi, varsayilan degerler kullanilacak: {e}")
+
+        # 3. Recursive multi-horizon forecasting
+        y_rec = y_history.copy()
+        predictions: list[Prediction] = []
+        horizon_set = set(horizons)
+
+        for step in range(1, max_horizon + 1):
+            target_time = current_time + timedelta(hours=step)
+
+            weather = weather_forecasts.get(target_time, {})
+            holiday = is_holiday(target_time)
+
+            X_row = self._feature_engineer.make_prediction_row(
+                ts=target_time,
+                y_history=y_rec,
+                weather=weather,
+                holiday=holiday,
+            )
+
+            try:
+                speed_pred = self._model.predict(X_row)[0]
+                speed_pred = max(0.0, speed_pred)
+            except Exception as e:
+                logger.error(f"Tahmin hatasi (step={step}): {e}")
+                raise ModelNotTrainedError(self._model.name) from e
+
+            # Recursive feedback
+            y_rec[target_time] = speed_pred
+
+            if step in horizon_set:
+                density = max(0.0, min(1.0, 1.0 - speed_pred / MAX_SPEED))
+
+                pred = Prediction(
+                    target_time=target_time,
+                    location_id=location.id,
+                    horizon_hours=PredictionHorizon(step),
+                    predicted_speed=round(speed_pred, 2),
+                    density_index=density,
+                    confidence=0.85,
+                    model_name=self._model.name,
+                    model_version=self._model.version,
+                    features_used=X_row.iloc[0].to_dict(),
+                )
+                predictions.append(pred)
+
+        # 4. DB'ye kaydet
+        await self._prediction_repo.save_predictions_bulk(predictions)
+
+        # 5. Cache'i guncelle
+        for pred in predictions:
+            cache_key = self._cache.prediction_key(location_code, pred.horizon_hours.value)
+            await self._cache.set(cache_key, pred.model_dump())
+
+        logger.info(
+            f"{len(predictions)} tahmin uretildi: {location_code} "
+            f"(horizons={[p.horizon_hours.value for p in predictions]})"
+        )
+        return predictions
