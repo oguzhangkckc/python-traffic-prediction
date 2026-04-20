@@ -49,6 +49,8 @@ services:
       DB_HOST: timescaledb
       DB_PORT: 5432
       REDIS_HOST: redis
+      REDIS_PASSWORD: ""
+      CORS_ORIGINS: "http://localhost,http://localhost:80,http://localhost:3000,http://localhost:5173"
     volumes:
       - ./models_saved:/app/models_saved
     depends_on:
@@ -68,6 +70,7 @@ services:
       DB_HOST: timescaledb
       DB_PORT: 5432
       REDIS_HOST: redis
+      REDIS_PASSWORD: ""
     volumes:
       - ./models_saved:/app/models_saved
     depends_on:
