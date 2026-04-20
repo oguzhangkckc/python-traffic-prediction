@@ -70,22 +70,51 @@ class PredictionService:
             raise ValueError(f"Location {location_code} not found.")
 
         # 1. Son 168 saatlik trafik verisini cek (lag feature'lar icin)
-        now = datetime.utcnow()
+        from datetime import timezone as _tz
+        now = datetime.now(_tz.utc)
         history_start = now - timedelta(hours=HISTORY_HOURS)
         measurements = await self._traffic_repo.get_measurements(
             location.id, history_start, now
         )
 
-        if not measurements:
-            raise InsufficientDataError(required=1, available=0)
+        if measurements:
+            # Guncel gercek veri mevcut
+            y_history = pd.Series(
+                {m.time: m.average_speed for m in measurements if m.average_speed is not None},
+                dtype=float,
+            )
+        else:
+            # Gercek veri yok (eski DB) — predictions tablosundaki gap fill verisini lag icin kullan.
+            # now degismez: tahminler hala bugundan uretilir.
+            gap_preds = await self._prediction_repo.get_predictions_for_time_range(
+                location.id, history_start, now
+            )
+            if gap_preds:
+                y_history = pd.Series(
+                    {p.target_time: p.predicted_speed for p in gap_preds if p.predicted_speed is not None},
+                    dtype=float,
+                )
+                logger.info(f"Lag icin predictions tablosundan {len(gap_preds)} satir kullaniliyor.")
+            else:
+                # Son gercek veriye geri don (en kotu senaryo)
+                latest = await self._traffic_repo.get_latest_measurement(location.id)
+                if not latest or latest.time is None:
+                    raise InsufficientDataError(required=1, available=0)
+                fallback_end = latest.time
+                fallback_start = fallback_end - timedelta(hours=HISTORY_HOURS)
+                old_measurements = await self._traffic_repo.get_measurements(
+                    location.id, fallback_start, fallback_end
+                )
+                if not old_measurements:
+                    raise InsufficientDataError(required=1, available=0)
+                y_history = pd.Series(
+                    {m.time: m.average_speed for m in old_measurements if m.average_speed is not None},
+                    dtype=float,
+                )
+                logger.warning("Lag icin eski gercek veriye dusuluyor, target_time yanlis olabilir.")
 
-        # Gecmis hiz serisini olustur
-        y_history = pd.Series(
-            {m.time: m.average_speed for m in measurements if m.average_speed is not None},
-            dtype=float,
-        )
         y_history = y_history.sort_index()
-        current_time = y_history.index[-1]
+        current_time = now
 
         # 2. Ileri tarihli hava durumunu cek
         max_horizon = max(horizons)
@@ -154,7 +183,7 @@ class PredictionService:
         # 5. Cache'i guncelle
         for pred in predictions:
             cache_key = self._cache.prediction_key(location_code, pred.horizon_hours.value)
-            await self._cache.set(cache_key, pred.model_dump())
+            await self._cache.set(cache_key, {**pred.model_dump(), "location_code": location_code})
 
         logger.info(
             f"{len(predictions)} tahmin uretildi: {location_code} "

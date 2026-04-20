@@ -1,0 +1,94 @@
+services:
+
+  # ─── TimescaleDB ─────────────────────────────────────────────────────────────
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: traffic_timescaledb
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-traffic_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-traffic_pass_dev}
+      POSTGRES_DB: ${DB_NAME:-istanbul_traffic}
+    ports:
+      - "5433:5432"
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-traffic_user} -d ${DB_NAME:-istanbul_traffic}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: traffic_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # ─── FastAPI ─────────────────────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: traffic_api
+    restart: unless-stopped
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      DB_HOST: timescaledb
+      DB_PORT: 5432
+      REDIS_HOST: redis
+    volumes:
+      - ./models_saved:/app/models_saved
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── ARQ Worker ──────────────────────────────────────────────────────────────
+  worker:
+    build: .
+    container_name: traffic_worker
+    restart: unless-stopped
+    command: arq src.services.worker.WorkerSettings
+    env_file: .env
+    environment:
+      DB_HOST: timescaledb
+      DB_PORT: 5432
+      REDIS_HOST: redis
+    volumes:
+      - ./models_saved:/app/models_saved
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Frontend ────────────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:8000
+    container_name: traffic_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - api
+
+volumes:
+  timescaledb_data:
+  redis_data:
