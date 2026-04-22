@@ -1,0 +1,154 @@
+# Istanbul Traffic Prediction System
+
+## Project Overview
+Istanbul hourly traffic density prediction system with multi-horizon forecasting (1h, 2h, 3h, 6h, 12h, 24h).
+Predicts traffic speed (GIDISHIZ) for FSM Bridge Europe entrance. Results served via FastAPI, stored in TimescaleDB.
+
+## Architecture: Clean Architecture + SOLID
+```
+src/
+  api/              # Presentation layer (FastAPI)
+    main.py         # App init, lifespan, CORS, routes
+    dependencies.py # Dependency injection (all DI wiring)
+    v1/routes/      # health.py, predictions.py, traffic.py
+    v1/schemas/     # Request/response DTOs
+  core/             # Domain layer (zero dependencies)
+    entities/models.py    # Pydantic domain models (TrafficMeasurement, WeatherData, Prediction, etc.)
+    interfaces/__init__.py # ABC contracts (ITrafficModel, ITrafficRepository, IWeatherClient, etc.)
+    exceptions/__init__.py # Custom exceptions (InsufficientDataError, ModelNotTrainedError, etc.)
+  data/             # Data access layer
+    collectors/weather_collector.py # Open-Meteo API client (free, no key)
+    preprocessors/   # Feature engineering & holiday calendar
+    repositories/    # traffic_repository.py, weather_repository.py, prediction_repository.py
+  models/           # ML model adapters (Strategy Pattern)
+    catboost_model.py     # CatBoost adapter implementing ITrafficModel
+    lightgbm_model.py     # LightGBM adapter (BEST: RMSE=8.02)
+    xgboost_model.py      # XGBoost adapter
+    random_forest_model.py # RandomForest adapter
+    ensemble_model.py     # Weighted ensemble (LGB 50% + XGB 30% + RF 20%)
+    model_factory.py      # Registry pattern: ModelFactory.create("lightgbm")
+  services/         # Business logic orchestration
+    prediction_service.py # Main prediction pipeline (recursive multi-horizon forecasting)
+    worker.py             # ARQ async Redis queue (cron jobs: predictions + weather)
+  infrastructure/   # Infrastructure concerns
+    database/connection.py # SQLAlchemy async engine + session factory
+    database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB)
+    cache/redis_manager.py # Redis cache (prediction key format: prediction:{code}:{horizon}h)
+    logging/setup.py       # Structured logging config
+  scripts/          # CLI tools
+    seed_data.py    # CSV -> TimescaleDB seeder
+    train_model.py  # Model training pipeline
+
+config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App)
+docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
+docker/init.sql     # DB schema with hypertables
+migrations/         # Alembic migrations
+```
+
+## Key Design Patterns
+- **Strategy Pattern**: ITrafficModel interface, multiple model adapters swappable via config
+- **Repository Pattern**: Data access abstracted behind interfaces (ITrafficRepository, etc.)
+- **Dependency Injection**: FastAPI Depends() wires everything in dependencies.py
+- **Facade Pattern**: PredictionService orchestrates repos + model + cache + weather
+- **Factory Pattern**: ModelFactory creates model instances by name
+
+## Tech Stack
+- **API**: FastAPI (async), uvicorn
+- **DB**: PostgreSQL + TimescaleDB (hypertables for time-series)
+- **Cache**: Redis (5min TTL for predictions)
+- **ORM**: SQLAlchemy 2.0 async
+- **ML**: LightGBM, XGBoost, CatBoost, RandomForest, scikit-learn
+- **Weather**: Open-Meteo API (free, no key required)
+- **Jobs**: ARQ (async Redis queue)
+- **Migrations**: Alembic
+- **Python**: 3.11+
+
+## ML Pipeline
+- **Target**: GIDISHIZ (traffic speed km/h)
+- **Best Model**: LightGBM (RMSE=8.02, R2=0.928 with vehicle count feature)
+- **Features (19-20)**:
+  - Cyclical temporal: hour_sin/cos, dow_sin/cos, month_sin/cos, day_sin/cos
+  - Lag: lag_1, lag_2, lag_3, lag_24, lag_48, lag_168
+  - Rolling: roll24, roll168
+  - Exogenous: RAIN_MM, SNOWFALL_CM, TATIL, GIDENARACSAYISI (optional)
+- **Recursive forecasting**: Predictions feed back as lag features for multi-step ahead
+
+## Data
+- **Source CSV**: datasets_for_preprocessing/07_fsm_avrupa_girisi_weather_dow_tatil.csv (~8016 rows)
+- **Columns**: TARIH, ZAMAN, GIDISHIZ, GIDENARACSAYISI, RAIN_MM, SNOWFALL_CM, DAY_OF_WEEK_NUMBER, TATIL
+- **Holiday CSV**: datasets_for_preprocessing/tr_holidays_official_and_religious.csv
+- **Notebooks**: fsm_avrupa_girisi_prediction/*.ipynb (model comparisons, preprocessing)
+
+## Commands
+```bash
+# Docker
+cd docker && docker compose -f docker-compose.dev.yml up -d
+
+# Data seeding
+python -m src.scripts.seed_data
+
+# Model training
+python -m src.scripts.train_model --model lightgbm --version 1.0.0 --location FSM_AVRUPA
+
+# API server
+uvicorn src.api.main:app --reload --host 0.0.0.0 --port 8000
+
+# ARQ worker
+arq src.services.worker.WorkerSettings
+
+# Migrations
+alembic upgrade head
+```
+
+## API Endpoints
+- `GET /api/v1/health` - Health check
+- `GET /api/v1/predictions/{location_code}` - Get predictions (all horizons)
+- `GET /api/v1/predictions/{location_code}/{horizon}h` - Specific horizon
+- `GET /api/v1/traffic/{location_code}` - Traffic measurements
+
+## Configuration
+- `.env` file (see `.env.example`)
+- DB_PORT=5433 (to avoid conflicts)
+- PREDICTION_HORIZONS=1,2,3,6,12,24
+- DEFAULT_MODEL=lightgbm
+
+---
+
+## STATUS: Completed
+- [x] Project structure (Clean Architecture)
+- [x] Docker setup (TimescaleDB + Redis)
+- [x] DB schema with hypertables (init.sql)
+- [x] Domain models (Pydantic entities)
+- [x] Abstract interfaces (SOLID DIP)
+- [x] Repository layer (traffic, weather, prediction)
+- [x] Weather collector (Open-Meteo)
+- [x] FastAPI app with routes
+- [x] Redis cache manager
+- [x] CatBoost model adapter
+- [x] SQLAlchemy ORM models
+- [x] Alembic configuration
+- [x] Dependency injection setup
+- [x] Config/settings (Pydantic)
+- [x] Jupyter notebook analysis (7 models compared)
+
+## STATUS: Completed (Phase 2)
+- [x] DB schema update: snowfall column added (Alembic migration + init.sql)
+- [x] Data seeding script (7714 rows CSV -> TimescaleDB) - src/scripts/seed_data.py
+- [x] Model adapters: LightGBM, XGBoost, RandomForest, Ensemble (Strategy pattern)
+- [x] Model factory (ModelFactory registry pattern) - src/models/model_factory.py
+- [x] Feature engineering module - src/data/preprocessors/feature_engineer.py
+- [x] Holiday calendar module - src/data/preprocessors/holiday_calendar.py
+- [x] Training pipeline CLI - src/scripts/train_model.py (LightGBM RMSE=8.41, R2=0.914)
+- [x] Prediction service rewrite (recursive multi-horizon forecasting)
+- [x] ARQ worker (replaced APScheduler) - src/services/worker.py
+- [x] Dependencies.py update (ModelFactory + FeatureEngineer DI)
+- [x] Settings fix (CORS_ORIGINS and PREDICTION_HORIZONS CSV parsing)
+- [x] E2E verification: seed -> train -> model saved + registered in DB
+
+## STATUS: Future
+- [ ] Live traffic data collection (IBB API or other source)
+- [ ] Web/mobile frontend with Istanbul map visualization
+- [ ] Model retraining automation
+- [ ] Monitoring & alerting
+- [ ] CI/CD pipeline
+- [ ] Unit & integration tests

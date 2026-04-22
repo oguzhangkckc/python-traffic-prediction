@@ -1,0 +1,111 @@
+"""
+SQLAlchemy ORM Modelleri.
+Veritabanı tabloları ile Python objeleri arasındaki köprü.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    JSON,
+    CheckConstraint,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from src.infrastructure.database.connection import Base
+from src.core.entities.models import (
+    TrafficDirection,
+    LocationType,
+    PredictionHorizon,
+)
+
+
+class LocationDB(Base):
+    """traffic_locations tablosunun ORM karşılığı."""
+
+    __tablename__ = "traffic_locations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lon: Mapped[float] = mapped_column(Float, nullable=False)
+    type: Mapped[str] = mapped_column(String(50), server_default="bridge")
+    is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+    # İlişkiler (Relationships)
+    measurements = relationship("TrafficMeasurementDB", back_populates="location")
+    weather = relationship("WeatherDB", back_populates="location")
+    predictions = relationship("PredictionDB", back_populates="location")
+
+
+class TrafficMeasurementDB(Base):
+    """traffic_measurements tablosunun ORM karşılığı (TimescaleDB hypertable)."""
+
+    __tablename__ = "traffic_measurements"
+
+    time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    location_id: Mapped[int] = mapped_column(Integer, ForeignKey("traffic_locations.id"), primary_key=True)
+    vehicle_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    average_speed: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    density_index: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    direction: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    location = relationship("LocationDB", back_populates="measurements")
+
+
+class WeatherDB(Base):
+    """weather_data tablosunun ORM karşılığı (TimescaleDB hypertable)."""
+
+    __tablename__ = "weather_data"
+
+    time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    location_id: Mapped[int] = mapped_column(Integer, ForeignKey("traffic_locations.id"), primary_key=True)
+    temperature: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    precipitation: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    snowfall: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    wind_speed: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    visibility: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    weather_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    is_forecast: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+    location = relationship("LocationDB", back_populates="weather")
+
+
+class PredictionDB(Base):
+    """predictions tablosunun ORM karşılığı (TimescaleDB hypertable)."""
+
+    __tablename__ = "predictions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True, server_default=text("now()"))
+    target_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    location_id: Mapped[int] = mapped_column(Integer, ForeignKey("traffic_locations.id"), nullable=False)
+    horizon_hours: Mapped[int] = mapped_column(Integer, nullable=False)
+    predicted_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    predicted_speed: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    density_index: Mapped[float] = mapped_column(Float, nullable=False)
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    model_name: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    model_version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    features_used: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+    location = relationship("LocationDB", back_populates="predictions")
+
+    __table_args__ = (
+        CheckConstraint("density_index BETWEEN 0 AND 1", name="check_density_index"),
+        CheckConstraint("confidence BETWEEN 0 AND 1", name="check_confidence"),
+        CheckConstraint("horizon_hours IN (1, 2, 3, 6, 12, 24)", name="check_horizon"),
+    )

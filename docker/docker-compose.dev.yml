@@ -1,0 +1,58 @@
+services:
+  # ─── TimescaleDB (PostgreSQL + zaman serisi uzantısı) ───────────────────────
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: traffic_timescaledb
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-traffic_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-traffic_pass_dev}
+      POSTGRES_DB: ${DB_NAME:-istanbul_traffic}
+    ports:
+      - "5433:5432"
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-traffic_user} -d ${DB_NAME:-istanbul_traffic}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis (Cache + Pub/Sub) ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: traffic_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # ─── pgAdmin (isteğe bağlı — DB görsel arayüz) ──────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: traffic_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@traffic.local
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    profiles:
+      - tools   # Sadece: docker compose --profile tools up
+
+volumes:
+  timescaledb_data:
+    driver: local
+  redis_data:
+    driver: local

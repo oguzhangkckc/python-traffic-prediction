@@ -1,0 +1,142 @@
+"""
+Uygulama konfigürasyonu — Pydantic Settings ile tip-güvenli config yönetimi.
+Tüm ayarlar .env dosyasından veya ortam değişkenlerinden okunur.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, computed_field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class DatabaseSettings(BaseSettings):
+    """PostgreSQL / TimescaleDB bağlantı ayarları."""
+
+    model_config = SettingsConfigDict(env_prefix="DB_", env_file=".env", extra="ignore")
+
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432)
+    name: str = Field(default="istanbul_traffic")
+    user: str = Field(default="traffic_user")
+    password: str = Field(default="traffic_pass_dev")
+    pool_size: int = Field(default=10)
+    max_overflow: int = Field(default=20)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def url(self) -> str:
+        return f"postgresql+asyncpg://{self.user}:{self.password}@{self.host}:{self.port}/{self.name}"
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def sync_url(self) -> str:
+        """Alembic migration'ları için senkron URL."""
+        return f"postgresql+psycopg2://{self.user}:{self.password}@{self.host}:{self.port}/{self.name}"
+
+
+class RedisSettings(BaseSettings):
+    """Redis cache ayarları."""
+
+    model_config = SettingsConfigDict(env_prefix="REDIS_", env_file=".env", extra="ignore")
+
+    host: str = Field(default="localhost")
+    port: int = Field(default=6379)
+    db: int = Field(default=0)
+    password: str | None = Field(default=None)
+    cache_ttl_seconds: int = Field(default=300)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def url(self) -> str:
+        if self.password:
+            return f"redis://:{self.password}@{self.host}:{self.port}/{self.db}"
+        return f"redis://{self.host}:{self.port}/{self.db}"
+
+
+class WeatherSettings(BaseSettings):
+    """Hava durumu API ayarları (Open-Meteo)."""
+
+    model_config = SettingsConfigDict(env_prefix="WEATHER_", env_file=".env", extra="ignore")
+
+    api_base_url: str = Field(default="https://api.open-meteo.com/v1/forecast")
+    forecast_days: int = Field(default=7, ge=1, le=16)
+    lat: float = Field(default=41.0082)   # İstanbul merkez
+    lon: float = Field(default=28.9784)
+    timezone: str = Field(default="Europe/Istanbul")
+
+
+class PredictionSettings(BaseSettings):
+    """Tahmin servisi ayarlari."""
+
+    model_config = SettingsConfigDict(env_prefix="PREDICTION_", env_file=".env", extra="ignore")
+
+    horizons_str: str = Field(default="1,2,3,6,12,24", alias="PREDICTION_HORIZONS")
+    schedule_cron: str = Field(default="0 * * * *")
+    default_model: str = Field(default="lightgbm")
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def horizons(self) -> list[int]:
+        return [int(h.strip()) for h in self.horizons_str.split(",") if h.strip()]
+
+
+class AppSettings(BaseSettings):
+    """Ana uygulama ayarları."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    app_env: Literal["development", "staging", "production"] = Field(
+        default="development", alias="APP_ENV"
+    )
+    app_name: str = Field(default="istanbul-traffic-prediction", alias="APP_NAME")
+    app_version: str = Field(default="0.1.0", alias="APP_VERSION")
+    debug: bool = Field(default=True, alias="DEBUG")
+    log_level: str = Field(default="DEBUG", alias="LOG_LEVEL")
+
+    api_host: str = Field(default="0.0.0.0", alias="API_HOST")
+    api_port: int = Field(default=8000, alias="API_PORT")
+    api_prefix: str = Field(default="/api/v1", alias="API_PREFIX")
+
+    cors_origins_str: str = Field(
+        default="http://localhost:3000,http://localhost:5173",
+        alias="CORS_ORIGINS",
+    )
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def cors_origins(self) -> list[str]:
+        return [s.strip() for s in self.cors_origins_str.split(",") if s.strip()]
+
+    models_dir: str = Field(default="./models_saved", alias="MODELS_DIR")
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+
+class Settings:
+    """
+    Tek nokta config erişimi — tüm alt konfigürasyonları birleştirir.
+    Facade Pattern: İç karmaşıklığı gizler, basit bir arayüz sunar.
+    """
+
+    def __init__(self) -> None:
+        self.app = AppSettings()
+        self.db = DatabaseSettings()
+        self.redis = RedisSettings()
+        self.weather = WeatherSettings()
+        self.prediction = PredictionSettings()
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """
+    Singleton config instance — lru_cache ile yalnızca bir kez oluşturulur.
+    FastAPI Dependency Injection ile kullanım:
+        settings: Settings = Depends(get_settings)
+    """
+    return Settings()
