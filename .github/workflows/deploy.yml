@@ -140,7 +140,6 @@ jobs:
             set -euo pipefail
 
             DEPLOY_DIR="/home/${{ secrets.RPI_USER }}/projects/traffic-prediction"
-            COMPOSE_FILE="${DEPLOY_DIR}/docker-compose.prod.yml"
             API_IMAGE="ghcr.io/${{ env.BACKEND_IMAGE }}:latest"
             FRONTEND_IMAGE="ghcr.io/${{ env.FRONTEND_IMAGE }}:latest"
 
@@ -149,6 +148,10 @@ jobs:
             # Pull new images
             docker pull "${API_IMAGE}"
             docker pull "${FRONTEND_IMAGE}"
+
+            # GITHUB_REPOSITORY is a GitHub Actions built-in; export it so docker-compose.prod.yml
+            # can resolve the image names correctly on the server.
+            export GITHUB_REPOSITORY="${{ github.repository }}"
 
             # Bring up all services (timescaledb + redis remain running, api/worker/frontend restart)
             cd "${DEPLOY_DIR}"
