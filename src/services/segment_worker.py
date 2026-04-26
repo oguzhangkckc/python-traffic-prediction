@@ -1,0 +1,144 @@
+"""
+Segment trafik veri toplama worker'ı.
+
+Job'lar:
+  collect_segment_traffic  — her N dakikada bir TKM API'den anlık segment verisi çeker
+  sync_tunnel_segments     — günlük olarak tünel segment ID listesini günceller
+
+Çalıştırma (doğrudan):
+  arq src.services.segment_worker.SegmentWorkerSettings
+
+Tavsiye edilen (tüm job'lar birlikte):
+  arq src.services.job_manager.UnifiedWorkerSettings
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
+async def collect_segment_traffic(ctx: dict) -> None:
+    """TKM API'den anlık segment trafik verisini çek ve DB'ye kaydet."""
+    from src.data.collectors.segment_collector import SegmentCollector
+    from src.data.repositories.segment_repository import SegmentRepository
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from config.settings import get_settings
+
+    settings = get_settings()
+
+    collector = SegmentCollector(
+        base_url=settings.tkm.base_url,
+        timeout_seconds=settings.tkm.timeout_seconds,
+        max_retries=settings.tkm.max_retries,
+    )
+
+    try:
+        response = await collector.fetch_segment_data()
+    except Exception as e:
+        logger.error("collect_segment_traffic: veri çekme hatası: %s", e)
+        return
+
+    collected_at = datetime.now(tz=timezone.utc)
+
+    async with AsyncSessionLocal() as session:
+        try:
+            repo = SegmentRepository(session)
+            saved = await repo.save_segment_batch(response, collected_at)
+            await session.commit()
+            logger.info(
+                "collect_segment_traffic: %d kayıt kaydedildi (toplam segment: %d)",
+                saved,
+                len(response.records),
+            )
+        except Exception as e:
+            await session.rollback()
+            logger.error("collect_segment_traffic: DB kayıt hatası: %s", e)
+
+
+async def sync_tunnel_segments(ctx: dict) -> None:
+    """TKM API'den tünel segment ID listesini çek; yeni ID'leri DB'ye ekle."""
+    from src.data.collectors.segment_collector import SegmentCollector
+    from src.data.repositories.segment_repository import SegmentRepository
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from config.settings import get_settings
+
+    settings = get_settings()
+
+    collector = SegmentCollector(
+        base_url=settings.tkm.base_url,
+        timeout_seconds=settings.tkm.timeout_seconds,
+        max_retries=settings.tkm.max_retries,
+    )
+
+    try:
+        segment_ids = await collector.fetch_tunnel_segments()
+    except Exception as e:
+        logger.error("sync_tunnel_segments: veri çekme hatası: %s", e)
+        return
+
+    async with AsyncSessionLocal() as session:
+        try:
+            repo = SegmentRepository(session)
+            new_count, total = await repo.sync_tunnel_segments(segment_ids)
+            await session.commit()
+            logger.info(
+                "sync_tunnel_segments: %d yeni ID eklendi (toplam gelen: %d)",
+                new_count,
+                total,
+            )
+        except Exception as e:
+            await session.rollback()
+            logger.error("sync_tunnel_segments: DB kayıt hatası: %s", e)
+
+
+async def startup(ctx: dict) -> None:
+    logger.info("Segment Worker başlatılıyor...")
+    # Worker ayağa kalktığında tünel listesini hemen senkronize et
+    await sync_tunnel_segments(ctx)
+
+
+async def shutdown(ctx: dict) -> None:
+    from src.infrastructure.database.connection import engine
+    await engine.dispose()
+    logger.info("Segment Worker kapatıldı.")
+
+
+def _build_cron_jobs():
+    """settings'ten interval okuyarak cron job listesi üretir."""
+    from arq import cron
+    from config.settings import get_settings
+
+    settings = get_settings()
+    interval = settings.tkm.segment_collect_interval_minutes
+    tunnel_hour = settings.tkm.tunnel_sync_hour
+
+    # 0-59 arası her `interval` dakikada bir çalış
+    active_minutes = set(range(0, 60, interval))
+
+    return [
+        cron(collect_segment_traffic, minute=active_minutes),
+        cron(sync_tunnel_segments, hour=tunnel_hour, minute=0),
+    ]
+
+
+class SegmentWorkerSettings:
+    """Sadece segment job'larını çalıştıran standalone ARQ worker."""
+
+    from arq.connections import RedisSettings as _RedisSettings
+    from config.settings import get_settings as _get_settings
+
+    _s = _get_settings()
+
+    functions = [collect_segment_traffic, sync_tunnel_segments]
+    cron_jobs = _build_cron_jobs()
+    on_startup = startup
+    on_shutdown = shutdown
+    redis_settings = _RedisSettings(
+        host=_s.redis.host,
+        port=_s.redis.port,
+        database=_s.redis.db,
+    )

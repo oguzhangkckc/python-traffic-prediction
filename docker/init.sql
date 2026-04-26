@@ -91,3 +91,32 @@ CREATE TABLE IF NOT EXISTS model_registry (
 COMMENT ON TABLE traffic_measurements IS 'Raw traffic sensor data from Istanbul bridges and intersections';
 COMMENT ON TABLE predictions IS 'Multi-horizon traffic density predictions (1h to 24h ahead)';
 COMMENT ON TABLE weather_data IS 'Hourly weather observations and forecasts for traffic locations';
+
+-- ─── Canlı Segment Trafik Verisi (TimescaleDB Hypertable) ────────────────────
+-- tkmservices.ibb.gov.tr/web/api/TrafficData/v4/SegmentData kaynağından beslenir.
+-- Alan karşılıkları: S=segment_id, V=speed_kmh, C=congestion_class, T=data_type, D=data_time
+CREATE TABLE IF NOT EXISTS segment_traffic (
+    collected_at        TIMESTAMPTZ NOT NULL,       -- verinin çekildiği an (hypertable ekseni)
+    segment_id          INTEGER NOT NULL,            -- IBB yol segmenti ID'si
+    data_date           TIMESTAMPTZ,                 -- API'nin döndürdüğü Date alanı
+    speed_kmh           FLOAT,                       -- anlık hız km/h (V)
+    congestion_class    SMALLINT,                    -- yoğunluk sınıfı 1-4 (C)
+    data_type           VARCHAR(10),                 -- veri tipi, ör. "BM" (T)
+    data_time           VARCHAR(10)                  -- segmentin saat bilgisi, ör. "14:44" (D)
+);
+
+SELECT create_hypertable('segment_traffic', 'collected_at', if_not_exists => TRUE);
+ALTER TABLE segment_traffic ADD CONSTRAINT uq_segment_traffic_pk UNIQUE (collected_at, segment_id);
+CREATE INDEX IF NOT EXISTS idx_segment_traffic_segment_time
+    ON segment_traffic (segment_id, collected_at DESC);
+
+-- ─── Tünel Segment ID Listesi ─────────────────────────────────────────────────
+-- tkmservices.ibb.gov.tr/web/api/TrafficData/v1/TunnelSegments kaynağından beslenir.
+-- Yeni ID'ler geldikçe upsert ile eklenir; var olanlar güncellenmez.
+CREATE TABLE IF NOT EXISTS tunnel_segments (
+    segment_id      INTEGER PRIMARY KEY,
+    first_seen_at   TIMESTAMPTZ DEFAULT NOW()
+);
+
+COMMENT ON TABLE segment_traffic IS 'Live Istanbul traffic segment data from IBB TKM API (v4/SegmentData), collected every 5 minutes';
+COMMENT ON TABLE tunnel_segments IS 'Known tunnel segment IDs from IBB TKM API (v1/TunnelSegments), synced daily';

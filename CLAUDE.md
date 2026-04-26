@@ -17,9 +17,15 @@ src/
     interfaces/__init__.py # ABC contracts (ITrafficModel, ITrafficRepository, IWeatherClient, etc.)
     exceptions/__init__.py # Custom exceptions (InsufficientDataError, ModelNotTrainedError, etc.)
   data/             # Data access layer
-    collectors/weather_collector.py # Open-Meteo API client (free, no key)
+    collectors/
+      weather_collector.py  # Open-Meteo API client (free, no key)
+      segment_collector.py  # TKM API client (httpx+tenacity) → SegmentCollector
     preprocessors/   # Feature engineering & holiday calendar
-    repositories/    # traffic_repository.py, weather_repository.py, prediction_repository.py
+    repositories/
+      traffic_repository.py
+      weather_repository.py
+      prediction_repository.py
+      segment_repository.py  # segment_traffic + tunnel_segments bulk insert/upsert
   models/           # ML model adapters (Strategy Pattern)
     catboost_model.py     # CatBoost adapter implementing ITrafficModel
     lightgbm_model.py     # LightGBM adapter (BEST: RMSE=8.02)
@@ -28,21 +34,24 @@ src/
     ensemble_model.py     # Weighted ensemble (LGB 50% + XGB 30% + RF 20%)
     model_factory.py      # Registry pattern: ModelFactory.create("lightgbm")
   services/         # Business logic orchestration
-    prediction_service.py # Main prediction pipeline (recursive multi-horizon forecasting)
-    worker.py             # ARQ async Redis queue (cron jobs: predictions + weather)
+    prediction_service.py  # Main prediction pipeline (recursive multi-horizon forecasting)
+    worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
+    segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
+    job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada)
   infrastructure/   # Infrastructure concerns
     database/connection.py # SQLAlchemy async engine + session factory
-    database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB)
+    database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB,
+                           #             SegmentTrafficDB, TunnelSegmentDB)
     cache/redis_manager.py # Redis cache (prediction key format: prediction:{code}:{horizon}h)
     logging/setup.py       # Structured logging config
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder
     train_model.py  # Model training pipeline
 
-config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App)
+config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, TkmApi)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations
+migrations/         # Alembic migrations (0001→0003)
 ```
 
 ## Key Design Patterns
@@ -93,8 +102,11 @@ python -m src.scripts.train_model --model lightgbm --version 1.0.0 --location FS
 # API server
 uvicorn src.api.main:app --reload --host 0.0.0.0 --port 8000
 
-# ARQ worker
-arq src.services.worker.WorkerSettings
+# Tüm job'ları tek process'te çalıştır (tavsiye edilen)
+arq src.services.job_manager.UnifiedWorkerSettings
+
+# Kayıtlı job'ları ve zamanlamalarını listele
+python -m src.services.job_manager
 
 # Migrations
 alembic upgrade head
@@ -111,6 +123,10 @@ alembic upgrade head
 - DB_PORT=5433 (to avoid conflicts)
 - PREDICTION_HORIZONS=1,2,3,6,12,24
 - DEFAULT_MODEL=lightgbm
+- TKM_SEGMENT_COLLECT_INTERVAL_MINUTES=5  (1-60 arası, default 5)
+- TKM_TUNNEL_SYNC_HOUR=3                  (günlük sync saati, default 03:00)
+- TKM_TIMEOUT_SECONDS=30
+- TKM_MAX_RETRIES=3
 
 ---
 
@@ -145,8 +161,18 @@ alembic upgrade head
 - [x] Settings fix (CORS_ORIGINS and PREDICTION_HORIZONS CSV parsing)
 - [x] E2E verification: seed -> train -> model saved + registered in DB
 
+## STATUS: Completed (Phase 3 — Canlı Veri Toplama)
+- [x] TKM API collector (segment_collector.py) — 12K+ segment, retry, timeout
+- [x] DB tabloları: segment_traffic (hypertable) + tunnel_segments
+- [x] ORM: SegmentTrafficDB + TunnelSegmentDB
+- [x] Repository: SegmentRepository (chunk'lı bulk insert, upsert)
+- [x] Worker: segment_worker.py (collect_segment_traffic + sync_tunnel_segments)
+- [x] Config: TkmApiSettings (interval, timeout, retry, tunnel sync hour)
+- [x] Job Manager: job_manager.py — JOB_REGISTRY + UnifiedWorkerSettings
+- [x] Alembic migrations: 0002 (tablolar) + 0003 (unique constraint)
+
 ## STATUS: Future
-- [ ] Live traffic data collection (IBB API or other source)
+- [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)
 - [ ] Web/mobile frontend with Istanbul map visualization
 - [ ] Model retraining automation
 - [ ] Monitoring & alerting

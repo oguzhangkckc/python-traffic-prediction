@@ -14,11 +14,13 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    SmallInteger,
     String,
     JSON,
     CheckConstraint,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.infrastructure.database.connection import Base
@@ -108,4 +110,50 @@ class PredictionDB(Base):
         CheckConstraint("density_index BETWEEN 0 AND 1", name="check_density_index"),
         CheckConstraint("confidence BETWEEN 0 AND 1", name="check_confidence"),
         CheckConstraint("horizon_hours IN (1, 2, 3, 6, 12, 24)", name="check_horizon"),
+    )
+
+
+class SegmentTrafficDB(Base):
+    """segment_traffic tablosunun ORM karşılığı (TimescaleDB hypertable).
+
+    IBB TKM API /v4/SegmentData endpoint'inden 5 dakikada bir beslenir.
+    Alan eşleştirmesi: S→segment_id, V→speed_kmh, C→congestion_class, T→data_type, D→data_time
+    """
+
+    __tablename__ = "segment_traffic"
+
+    collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    segment_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    data_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    speed_kmh: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    congestion_class: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    data_type: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    data_time: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+
+
+class TunnelSegmentDB(Base):
+    """tunnel_segments tablosunun ORM karşılığı."""
+
+    __tablename__ = "tunnel_segments"
+
+    segment_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+
+
+class SegmentGeometryDB(Base):
+    """segment_geometry tablosunun ORM karşılığı.
+
+    TKM API /v3/Segments/{page} endpoint'inden tek seferlik doldurulur.
+    coordinates: [[lat, lon], ...] formatında JSONB.
+    """
+
+    __tablename__ = "segment_geometry"
+
+    segment_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    coordinates: Mapped[list] = mapped_column(JSONB, nullable=False)
+    district: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
     )

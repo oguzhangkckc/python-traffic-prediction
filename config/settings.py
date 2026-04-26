@@ -83,6 +83,18 @@ class PredictionSettings(BaseSettings):
         return [int(h.strip()) for h in self.horizons_str.split(",") if h.strip()]
 
 
+class TkmApiSettings(BaseSettings):
+    """İstanbul TKM trafik API ayarları (tkmservices.ibb.gov.tr)."""
+
+    model_config = SettingsConfigDict(env_prefix="TKM_", env_file=".env", extra="ignore")
+
+    base_url: str = Field(default="https://tkmservices.ibb.gov.tr")
+    segment_collect_interval_minutes: int = Field(default=5, ge=1, le=60)
+    tunnel_sync_hour: int = Field(default=3, ge=0, le=23)
+    timeout_seconds: int = Field(default=30, ge=5)
+    max_retries: int = Field(default=3, ge=1)
+
+
 class AppSettings(BaseSettings):
     """Ana uygulama ayarları."""
 
@@ -130,6 +142,7 @@ class Settings:
         self.redis = RedisSettings()
         self.weather = WeatherSettings()
         self.prediction = PredictionSettings()
+        self.tkm = TkmApiSettings()
 
 
 @lru_cache
