@@ -95,6 +95,68 @@ async def sync_tunnel_segments(ctx: dict) -> None:
             logger.error("sync_tunnel_segments: DB kayıt hatası: %s", e)
 
 
+async def sync_segment_geometry(ctx: dict) -> None:
+    """TKM API'den tüm segment geometrilerini çekip DB'ye upsert et (haftada bir)."""
+    import json
+    import httpx
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.infrastructure.database.models import SegmentGeometryDB
+
+    BASE_URL = "https://tkmservices.ibb.gov.tr/web/api/TrafficData/v3/Segments"
+    CHUNK_SIZE = 500
+    total = 0
+    page = 0
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        while True:
+            try:
+                resp = await client.get(f"{BASE_URL}/{page}")
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as e:
+                logger.error("sync_segment_geometry: sayfa %d çekme hatası: %s", page, e)
+                break
+
+            if not data:
+                break
+
+            rows = []
+            for item in data:
+                try:
+                    rows.append({
+                        "segment_id": int(item["S"]),
+                        "coordinates": json.loads(item["G"]),
+                        "district": item.get("Z"),
+                    })
+                except (KeyError, ValueError):
+                    pass
+
+            async with AsyncSessionLocal() as session:
+                for i in range(0, len(rows), CHUNK_SIZE):
+                    chunk = rows[i:i + CHUNK_SIZE]
+                    stmt = (
+                        pg_insert(SegmentGeometryDB)
+                        .values(chunk)
+                        .on_conflict_do_update(
+                            index_elements=["segment_id"],
+                            set_={
+                                "coordinates": pg_insert(SegmentGeometryDB).excluded.coordinates,
+                                "district": pg_insert(SegmentGeometryDB).excluded.district,
+                                "fetched_at": pg_insert(SegmentGeometryDB).excluded.fetched_at,
+                            },
+                        )
+                    )
+                    await session.execute(stmt)
+                    total += len(chunk)
+                await session.commit()
+
+            logger.info("sync_segment_geometry: sayfa %d — %d segment işlendi", page, len(rows))
+            page += 1
+
+    logger.info("sync_segment_geometry tamamlandı — toplam %d satır", total)
+
+
 async def startup(ctx: dict) -> None:
     logger.info("Segment Worker başlatılıyor...")
     # Worker ayağa kalktığında tünel listesini hemen senkronize et

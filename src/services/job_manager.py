@@ -31,6 +31,7 @@ from src.services.worker import (
 from src.services.segment_worker import (
     collect_segment_traffic,
     sync_tunnel_segments,
+    sync_segment_geometry,
     startup as _segment_startup,
     shutdown as _segment_shutdown,
 )
@@ -85,6 +86,13 @@ JOB_REGISTRY: dict[str, JobDefinition] = {
         schedule=f"Günlük {_settings.tkm.tunnel_sync_hour:02d}:00 + worker başlangıcında",
         fn=sync_tunnel_segments,
         cron_job=cron(sync_tunnel_segments, hour=_settings.tkm.tunnel_sync_hour, minute=0),
+    ),
+    "sync_segment_geometry": JobDefinition(
+        name="sync_segment_geometry",
+        description="TKM API'den tüm segment geometrilerini (koordinat) çekip DB'ye upsert eder.",
+        schedule="Haftalık Pazartesi 04:00",
+        fn=sync_segment_geometry,
+        cron_job=cron(sync_segment_geometry, weekday=0, hour=4, minute=0),
     ),
 }
 
