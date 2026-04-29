@@ -2,9 +2,13 @@ import { useState, useEffect } from 'react'
 import TrafficMap from './components/TrafficMap'
 import PredictionModal from './components/PredictionModal'
 import PredictionPanel from './components/PredictionPanel'
+import AdminLogin from './pages/AdminLogin'
+import AdminPage from './pages/AdminPage'
 import { fetchHealth, fetchLocations, fetchPredictions } from './api'
 
 export default function App() {
+  const [page, setPage]             = useState('main') // 'main' | 'admin'
+  const [isAdminAuth, setIsAdminAuth] = useState(() => !!localStorage.getItem('admin_token'))
   const [health, setHealth]         = useState(null)
   const [locations, setLocations]   = useState([])
   const [markerPreds, setMarkerPreds] = useState({})  // { code: prediction }
@@ -61,6 +65,37 @@ export default function App() {
 
   const isOk = health?.status === 'healthy'
 
+  // ── Admin page ────────────────────────────────────────────────────────────
+  if (page === 'admin') {
+    if (!isAdminAuth) {
+      return (
+        <AdminLogin
+          onSuccess={() => setIsAdminAuth(true)}
+        />
+      )
+    }
+    return (
+      <div className="admin-app">
+        <div className="admin-header">
+          <div className="admin-header-left">
+            <button className="admin-back-btn" onClick={() => setPage('main')}>← Ana Sayfa</button>
+            <span className="admin-header-title">Admin <span>Panel</span></span>
+          </div>
+          <button
+            className="admin-logout-btn"
+            onClick={() => { localStorage.removeItem('admin_token'); setIsAdminAuth(false); setPage('main') }}
+          >
+            Çıkış Yap
+          </button>
+        </div>
+        <AdminPage
+          onLogout={() => { setIsAdminAuth(false); setPage('main') }}
+          onBack={() => setPage('main')}
+        />
+      </div>
+    )
+  }
+
   return (
     <div className="app">
       {/* Header */}
@@ -68,6 +103,13 @@ export default function App() {
         <h1>İstanbul <span>Trafik Tahmin</span></h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           {loading && <span style={{ fontSize: '0.8rem', color: '#60a5fa' }}>Tahmin üretiliyor…</span>}
+          <button
+            className="admin-back-btn"
+            onClick={() => setPage('admin')}
+            style={{ fontSize: '0.75rem', padding: '4px 10px' }}
+          >
+            Admin
+          </button>
           <span className={`badge ${isOk ? 'ok' : 'err'}`}>
             <span className="dot" />
             {health ? (isOk ? 'API Sağlıklı' : 'API Hatalı') : 'Bağlanıyor…'}

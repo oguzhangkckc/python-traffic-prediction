@@ -24,3 +24,40 @@ export async function fetchLiveSegments() {
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
+
+// ── Admin ────────────────────────────────────────────────────────────────────
+
+function adminHeaders() {
+  const token = localStorage.getItem('admin_token');
+  return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+}
+
+async function adminFetch(url, opts = {}) {
+  const res = await fetch(url, { ...opts, headers: { ...adminHeaders(), ...opts.headers } });
+  if (res.status === 401) {
+    localStorage.removeItem('admin_token');
+    throw Object.assign(new Error('Oturum süresi doldu'), { status: 401 });
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || res.statusText);
+  }
+  return res.json();
+}
+
+export async function adminLogin(username, password) {
+  return adminFetch(`${BASE}/admin/login`, {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function adminListTables() {
+  return adminFetch(`${BASE}/admin/tables`);
+}
+
+export async function adminGetTable(tableName, { page = 1, pageSize = 50, sortCol, sortDir = 'desc' } = {}) {
+  const params = new URLSearchParams({ page, page_size: pageSize, sort_dir: sortDir });
+  if (sortCol) params.set('sort_col', sortCol);
+  return adminFetch(`${BASE}/admin/${tableName}?${params}`);
+}

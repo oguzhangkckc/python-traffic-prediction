@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from config.settings import get_settings
-from src.api.v1.routes import health, predictions, traffic, segments
+from src.api.v1.routes import health, predictions, traffic, segments, admin
 from src.infrastructure.cache.redis_manager import close_redis, get_redis
 from src.infrastructure.database.connection import check_db_connection
 
@@ -61,6 +61,7 @@ app.include_router(health.router,       prefix=settings.app.api_prefix, tags=["H
 app.include_router(predictions.router,  prefix=settings.app.api_prefix, tags=["Predictions"])
 app.include_router(traffic.router,      prefix=settings.app.api_prefix, tags=["Traffic"])
 app.include_router(segments.router,     prefix=settings.app.api_prefix, tags=["Segments"])
+app.include_router(admin.router,        prefix=settings.app.api_prefix, tags=["Admin"])
 
 
 # --- Root ---

@@ -130,6 +130,16 @@ class AppSettings(BaseSettings):
         return self.app_env == "production"
 
 
+class AdminSettings(BaseSettings):
+    """Admin panel kimlik doğrulama ayarları."""
+
+    model_config = SettingsConfigDict(env_prefix="ADMIN_", env_file=".env", extra="ignore")
+
+    username: str = Field(default="admin")
+    password: str = Field(default="admin123")
+    jwt_secret: str = Field(default="change-me-in-production-32bytes!!")
+
+
 class Settings:
     """
     Tek nokta config erişimi — tüm alt konfigürasyonları birleştirir.
@@ -143,6 +153,7 @@ class Settings:
         self.weather = WeatherSettings()
         self.prediction = PredictionSettings()
         self.tkm = TkmApiSettings()
+        self.admin = AdminSettings()
 
 
 @lru_cache
