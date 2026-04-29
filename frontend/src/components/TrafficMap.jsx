@@ -33,6 +33,12 @@ function congestionColor(cls) {
   return '#475569'
 }
 
+function densityColor(density) {
+  if (density == null) return '#475569'
+  const cls = density < 0.25 ? 1 : density < 0.5 ? 2 : density < 0.75 ? 3 : 4
+  return congestionColor(cls)
+}
+
 // geometry Map + traffic Map → GeoJSON FeatureCollection
 function buildGeoJSON(geoMap, trafficMap) {
   const features = []
@@ -61,11 +67,13 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
   const layer       = LAYERS[activeLayer]
   const geojsonRef  = useRef(null)
 
-  // geometry bir kez yüklenir, ref'te tutulur (re-render tetiklemez)
-  const geoMapRef = useRef(new Map())   // segment_id → {coordinates, district}
+  // Her ikisi de ref'te — rebuild her ikisi de hazır olunca çalışır
+  const geoMapRef     = useRef(new Map())
+  const trafficMapRef = useRef(new Map())
 
-  const rebuildAndSet = useCallback((trafficMap) => {
-    const fc = buildGeoJSON(geoMapRef.current, trafficMap)
+  const rebuildAndSet = useCallback(() => {
+    if (geoMapRef.current.size === 0 || trafficMapRef.current.size === 0) return
+    const fc = buildGeoJSON(geoMapRef.current, trafficMapRef.current)
     setGeojson(fc)
     setGeojsonKey(k => k + 1)
   }, [])
@@ -77,9 +85,10 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
         const map = new Map()
         for (const s of data.segments) map.set(s.segment_id, s)
         geoMapRef.current = map
+        rebuildAndSet()   // traffic zaten geldiyse hemen çiz
       })
       .catch(err => console.warn('Geometry alınamadı:', err))
-  }, [])
+  }, [rebuildAndSet])
 
   // 2. Traffic — her dakika çek, geometry ile birleştir
   useEffect(() => {
@@ -88,8 +97,9 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
         .then(data => {
           const map = new Map()
           for (const s of data.segments) map.set(s.segment_id, s)
+          trafficMapRef.current = map
           if (data.updated_at) setUpdatedAt(new Date(data.updated_at))
-          rebuildAndSet(map)
+          rebuildAndSet()   // geometry zaten geldiyse hemen çiz
         })
         .catch(err => console.warn('Traffic alınamadı:', err))
     }
@@ -98,57 +108,92 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
     return () => clearInterval(id)
   }, [rebuildAndSet])
 
-  // viewMode değişince sadece stil güncelle (re-render yok)
-  useEffect(() => {
-    if (!geojsonRef.current) return
-    const isPred = viewMode === 'prediction'
-    geojsonRef.current.setStyle(feature => {
-      const color = congestionColor(feature.properties.congestion_class)
-      return { color, weight: isPred ? 2 : 3, opacity: isPred ? 0.28 : 0.85 }
-    })
-  }, [viewMode])
-
   const CONGESTION_LABELS = { 1: 'Açık', 2: 'Akıcı', 3: 'Yoğun', 4: 'Çok Yoğun' }
 
-  function styleFeature(feature) {
+  const predSegmentId = predResult?.segmentId ?? null
+
+  const styleFeature = useCallback((feature) => {
+    const isPred      = viewMode === 'prediction'
+    const isHighlight = isPred && predSegmentId !== null &&
+                        feature.properties.segment_id === predSegmentId
+    if (isHighlight) {
+      return { color: densityColor(predResult?.result?.density_index), weight: 7, opacity: 1 }
+    }
     const color = congestionColor(feature.properties.congestion_class)
-    const isPred = viewMode === 'prediction'
-    return { color, weight: isPred ? 2 : 3, opacity: isPred ? 0.28 : 0.85 }
-  }
+    return { color, weight: isPred ? 2 : 3, opacity: isPred ? 0.22 : 0.85 }
+  }, [viewMode, predResult, predSegmentId])
+
+  useEffect(() => {
+    if (!geojsonRef.current) return
+    geojsonRef.current.setStyle(styleFeature)
+  }, [styleFeature])
 
   function onEachFeature(feature, leafletLayer) {
     const { segment_id, district, congestion_class, speed_kmh, data_time } = feature.properties
-    const color = congestionColor(congestion_class)
-    const label = CONGESTION_LABELS[congestion_class] ?? 'Veri yok'
-    const speed = speed_kmh != null ? `~${speed_kmh.toFixed(0)} km/h` : '—'
+    const isPredSegment = viewMode === 'prediction' && predSegmentId === segment_id
+    const color  = isPredSegment
+      ? densityColor(predResult?.result?.density_index)
+      : congestionColor(congestion_class)
+    const label  = CONGESTION_LABELS[congestion_class] ?? 'Veri yok'
+    const speed  = speed_kmh != null ? `~${speed_kmh.toFixed(0)} km/h` : '—'
 
-    leafletLayer.bindPopup(`
-      <div style="font-family:-apple-system,sans-serif;min-width:170px">
-        <div style="font-weight:700;margin-bottom:8px;color:#f8fafc;font-size:0.9rem">
-          Segment #${segment_id}
+    if (isPredSegment && predResult?.result) {
+      const r = predResult.result
+      const pct = Math.round((r.density_index ?? 0) * 100)
+      leafletLayer.bindPopup(`
+        <div style="font-family:-apple-system,sans-serif;min-width:190px">
+          <div style="font-weight:700;margin-bottom:4px;color:#f8fafc;font-size:0.9rem">📊 Tahmin</div>
+          <div style="color:#94a3b8;font-size:0.75rem;margin-bottom:10px">${predResult.locationName}</div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:#94a3b8;font-size:0.8rem">Ufuk</span>
+            <span style="color:#60a5fa;font-weight:600;font-size:0.8rem">${predResult.horizon} saat sonra</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:#94a3b8;font-size:0.8rem">Yoğunluk</span>
+            <span style="color:${color};font-weight:600;font-size:0.8rem">%${pct}</span>
+          </div>
+          ${r.predicted_count != null ? `
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:#94a3b8;font-size:0.8rem">Araç tahmini</span>
+            <span style="color:#e2e8f0;font-size:0.8rem">${r.predicted_count}</span>
+          </div>` : ''}
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <span style="color:#94a3b8;font-size:0.8rem">Güven</span>
+            <span style="color:#a78bfa;font-size:0.8rem">%${Math.round((r.confidence ?? 0) * 100)}</span>
+          </div>
+          <div style="height:5px;border-radius:3px;background:#0f172a;overflow:hidden">
+            <div style="height:100%;border-radius:3px;background:${color};width:${pct}%"></div>
+          </div>
         </div>
-        ${district ? `<div style="color:#94a3b8;font-size:0.78rem;margin-bottom:8px">${district}</div>` : ''}
-        <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-          <span style="color:#94a3b8;font-size:0.8rem">Durum</span>
-          <span style="color:${color};font-weight:600;font-size:0.8rem">${label}</span>
+      `, { autoClose: false, closeOnClick: false })
+      leafletLayer.openPopup()
+    } else {
+      leafletLayer.bindPopup(`
+        <div style="font-family:-apple-system,sans-serif;min-width:170px">
+          <div style="font-weight:700;margin-bottom:8px;color:#f8fafc;font-size:0.9rem">Segment #${segment_id}</div>
+          ${district ? `<div style="color:#94a3b8;font-size:0.78rem;margin-bottom:8px">${district}</div>` : ''}
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:#94a3b8;font-size:0.8rem">Durum</span>
+            <span style="color:${color};font-weight:600;font-size:0.8rem">${label}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:#94a3b8;font-size:0.8rem">Hız</span>
+            <span style="color:#e2e8f0;font-size:0.8rem">${speed}</span>
+          </div>
+          ${data_time ? `
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+            <span style="color:#94a3b8;font-size:0.8rem">Veri saati</span>
+            <span style="color:#60a5fa;font-size:0.8rem;font-weight:600">${data_time}</span>
+          </div>` : ''}
+          <div style="margin-top:4px;height:5px;border-radius:3px;background:#0f172a;overflow:hidden">
+            <div style="height:100%;border-radius:3px;background:${color};width:${congestion_class ? (congestion_class / 4) * 100 : 0}%"></div>
+          </div>
         </div>
-        <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-          <span style="color:#94a3b8;font-size:0.8rem">Hız</span>
-          <span style="color:#e2e8f0;font-size:0.8rem">${speed}</span>
-        </div>
-        ${data_time ? `
-        <div style="display:flex;justify-content:space-between;margin-bottom:6px">
-          <span style="color:#94a3b8;font-size:0.8rem">Veri saati</span>
-          <span style="color:#60a5fa;font-size:0.8rem;font-weight:600">${data_time}</span>
-        </div>` : ''}
-        <div style="margin-top:4px;height:5px;border-radius:3px;background:#0f172a;overflow:hidden">
-          <div style="height:100%;border-radius:3px;background:${color};width:${congestion_class ? (congestion_class / 4) * 100 : 0}%"></div>
-        </div>
-      </div>
-    `)
+      `)
+    }
 
-    leafletLayer.on('mouseover', () => leafletLayer.setStyle({ weight: 5, opacity: 1 }))
-    leafletLayer.on('mouseout', () => leafletLayer.setStyle({ weight: 3, opacity: 0.85 }))
+    leafletLayer.on('mouseover', () => { if (!isPredSegment) leafletLayer.setStyle({ weight: 5, opacity: 1 }) })
+    leafletLayer.on('mouseout',  () => { if (!isPredSegment) leafletLayer.setStyle(styleFeature(feature)) })
   }
 
   return (

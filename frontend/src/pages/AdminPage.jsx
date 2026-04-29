@@ -1,3 +1,4 @@
+/* eslint-disable react/prop-types */
 import { useState, useEffect, useCallback } from 'react'
 import { adminListTables, adminGetTable } from '../api'
 
@@ -59,17 +60,21 @@ function Pagination({ page, pages, total, pageSize, onPage, onPageSize }) {
   )
 }
 
-export default function AdminPage({ onLogout, onBack }) {
+export default function AdminPage({ onLogout }) {
   const [tables, setTables]       = useState([])
   const [selected, setSelected]   = useState(null)
   const [data, setData]           = useState(null)
-  const [page, setPage]           = useState(1)
   const [pageSize, setPageSize]   = useState(50)
   const [sortCol, setSortCol]     = useState(null)
   const [sortDir, setSortDir]     = useState('desc')
   const [loading, setLoading]     = useState(false)
   const [tableLoading, setTableLoading] = useState(true)
   const [error, setError]         = useState('')
+
+  const handleLogout = useCallback(() => {
+    localStorage.removeItem('admin_token')
+    onLogout()
+  }, [onLogout])
 
   useEffect(() => {
     adminListTables()
@@ -79,7 +84,7 @@ export default function AdminPage({ onLogout, onBack }) {
         else setError(err.message)
       })
       .finally(() => setTableLoading(false))
-  }, [])
+  }, [handleLogout])
 
   const loadTable = useCallback(async (name, pg, ps, sc, sd) => {
     setLoading(true)
@@ -93,11 +98,10 @@ export default function AdminPage({ onLogout, onBack }) {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [handleLogout])
 
   function selectTable(name) {
     setSelected(name)
-    setPage(1)
     setSortCol(null)
     setSortDir('desc')
     setData(null)
@@ -108,24 +112,16 @@ export default function AdminPage({ onLogout, onBack }) {
     const nextDir = sortCol === col && sortDir === 'desc' ? 'asc' : 'desc'
     setSortCol(col)
     setSortDir(nextDir)
-    setPage(1)
     loadTable(selected, 1, pageSize, col, nextDir)
   }
 
   function handlePage(pg) {
-    setPage(pg)
     loadTable(selected, pg, pageSize, sortCol, sortDir)
   }
 
   function handlePageSize(ps) {
     setPageSize(ps)
-    setPage(1)
     loadTable(selected, 1, ps, sortCol, sortDir)
-  }
-
-  function handleLogout() {
-    localStorage.removeItem('admin_token')
-    onLogout()
   }
 
   const selectedMeta = tables.find(t => t.name === selected)

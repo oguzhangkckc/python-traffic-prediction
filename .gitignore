@@ -1,6 +1,10 @@
 # macOS
 .DS_Store
 
+# Node (root husky)
+node_modules/
+package-lock.json
+
 # Python
 __pycache__/
 *.pyc

@@ -14,14 +14,15 @@ class LocationOut(BaseModel):
     lat: float
     lon: float
     type: str
+    segment_id: int | None = None
 
 
 # Başlangıç için statik liste — DB entegrasyonu Faz 2'de gelecek
 LOCATIONS = [
     LocationOut(code="FSM_AVRUPA", name="FSM Boğaz Köprüsü - Avrupa Girişi",
-                lat=41.0879, lon=29.0544, type="bridge"),
+                lat=41.0879, lon=29.0544, type="bridge", segment_id=472),
     LocationOut(code="FSM_ANADOLU", name="FSM Boğaz Köprüsü - Anadolu Girişi",
-                lat=41.0743, lon=29.0606, type="bridge"),
+                lat=41.0743, lon=29.0606, type="bridge", segment_id=10472),
 ]
 
 

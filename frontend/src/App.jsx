@@ -11,7 +11,6 @@ export default function App() {
   const [isAdminAuth, setIsAdminAuth] = useState(() => !!localStorage.getItem('admin_token'))
   const [health, setHealth]         = useState(null)
   const [locations, setLocations]   = useState([])
-  const [markerPreds, setMarkerPreds] = useState({})  // { code: prediction }
   const [modalOpen, setModalOpen]   = useState(false)
   const [preselect, setPreselect]   = useState(null)
   const [predResult, setPredResult] = useState(null)   // { result, locationName, locationCode, horizon }
@@ -21,24 +20,8 @@ export default function App() {
   // API sağlık + lokasyonlar + marker renkleri
   useEffect(() => {
     fetchHealth().then(setHealth).catch(() => setHealth({ status: 'error' }))
-    fetchLocations().then(locs => {
-      setLocations(locs)
-      // Her lokasyon için 1h tahmini çek → marker rengi
-      locs.forEach(loc => {
-        fetchPredictions(loc.code, 1)
-          .then(d => {
-            const pred = Array.isArray(d) ? d[0] : d
-            setMarkerPreds(prev => ({ ...prev, [loc.code]: pred }))
-          })
-          .catch(() => {})
-      })
-    }).catch(() => {})
+    fetchLocations().then(setLocations).catch(() => {})
   }, [])
-
-  function handleMarkerClick(code) {
-    setPreselect(code)
-    setModalOpen(true)
-  }
 
   async function handleModalSubmit({ location, horizon }) {
     setModalOpen(false)
@@ -49,7 +32,7 @@ export default function App() {
       const data = await fetchPredictions(location, horizon)
       const result = Array.isArray(data) ? data[0] : data
       const loc = locations.find(l => l.code === location)
-      setPredResult({ result, locationName: loc?.name || location, locationCode: location, horizon })
+      setPredResult({ result, locationName: loc?.name || location, locationCode: location, horizon, segmentId: loc?.segment_id ?? null })
       setViewMode('prediction')
     } catch (e) {
       console.error(e)
@@ -90,7 +73,6 @@ export default function App() {
         </div>
         <AdminPage
           onLogout={() => { setIsAdminAuth(false); setPage('main') }}
-          onBack={() => setPage('main')}
         />
       </div>
     )

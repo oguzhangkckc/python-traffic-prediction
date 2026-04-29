@@ -1,3 +1,4 @@
+/* eslint-disable react/prop-types */
 function densityColor(d) {
   if (d < 0.3) return '#22c55e'
   if (d < 0.6) return '#f59e0b'
@@ -74,7 +75,7 @@ export default function PredictionPanel({ result, locationName, onClose }) {
       </div>
 
       {cached && (
-        <div className="cached-tag" style={{ margin: '0 20px' }}>⚡ Redis cache'den</div>
+        <div className="cached-tag" style={{ margin: '0 20px' }}>⚡ Redis cache&apos;den</div>
       )}
     </div>
   )

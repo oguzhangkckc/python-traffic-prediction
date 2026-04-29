@@ -1,3 +1,4 @@
+/* eslint-disable react/prop-types */
 import { useState } from 'react'
 
 const VALID_HORIZONS = new Set([1, 2, 3, 6, 12, 24])
