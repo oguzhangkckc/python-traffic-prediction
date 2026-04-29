@@ -3,12 +3,16 @@
 """
 
 from fastapi import APIRouter
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 
+from src.infrastructure.cache.redis_manager import get_redis
 from src.infrastructure.database.connection import AsyncSessionLocal
+from config.settings import get_settings
 
 router = APIRouter(prefix="/segments", tags=["segments"])
+
+_CACHE_KEY = "segments:live"
 
 
 @router.get("/live")
@@ -16,9 +20,23 @@ async def get_live_segments():
     """
     Tüm segment geometrilerini anlık congestion_class ile birlikte GeoJSON döner.
     Frontend Leaflet GeoJSON katmanı için kullanılır.
+    Redis'te TTL=55s ile cache'lenir.
     """
+    settings = get_settings()
+    ttl = max(30, settings.tkm.segment_collect_interval_minutes * 60 - 5)
+
+    # 1. Cache hit — raw JSON string doğrudan döner
+    try:
+        redis = await get_redis()
+        cached = await redis.get(_CACHE_KEY)
+        if cached:
+            return Response(content=cached, media_type="application/json",
+                            headers={"X-Cache": "HIT"})
+    except Exception:
+        pass
+
+    # Cache miss — DB'den çek
     async with AsyncSessionLocal() as session:
-        # En son toplanan trafik snapshot'ının zamanı
         latest_ts_row = await session.execute(
             text("SELECT MAX(collected_at) FROM segment_traffic")
         )
@@ -27,7 +45,6 @@ async def get_live_segments():
         if latest_ts is None:
             return JSONResponse({"type": "FeatureCollection", "features": []})
 
-        # Geometry + o anki trafik durumu
         rows = await session.execute(text("""
             SELECT
                 sg.segment_id,
@@ -47,7 +64,6 @@ async def get_live_segments():
             coords = row.coordinates
             if not coords or len(coords) < 2:
                 continue
-            # GeoJSON koordinat sırası: [lon, lat]
             geojson_coords = [[pt[1], pt[0]] for pt in coords]
             features.append({
                 "type": "Feature",
@@ -64,8 +80,18 @@ async def get_live_segments():
                 },
             })
 
-    return JSONResponse({
+    payload = {
         "type": "FeatureCollection",
         "updated_at": latest_ts.isoformat() if latest_ts else None,
         "features": features,
-    })
+    }
+
+    # Cache'e yaz
+    try:
+        import json
+        redis = await get_redis()
+        await redis.setex(_CACHE_KEY, ttl, json.dumps(payload, default=str))
+    except Exception:
+        pass
+
+    return JSONResponse(payload, headers={"X-Cache": "MISS"})
