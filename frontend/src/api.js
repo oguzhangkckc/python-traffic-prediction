@@ -1,5 +1,17 @@
 const BASE = (import.meta.env.VITE_API_URL ?? "http://localhost:8001") + "/api/v1";
 
+async function getErrorMessage(res) {
+  const text = await res.text()
+  if (!text) return `HTTP ${res.status}`
+
+  try {
+    const body = JSON.parse(text)
+    return body.detail || body.message || text
+  } catch {
+    return text
+  }
+}
+
 export async function fetchHealth() {
   const res = await fetch(`${BASE}/health`);
   return res.json();
@@ -15,7 +27,10 @@ export async function fetchPredictions(locationCode, horizon = null) {
     ? `${BASE}/predictions/${locationCode}/${horizon}h`
     : `${BASE}/predictions/${locationCode}`;
   const res = await fetch(url);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const message = await getErrorMessage(res)
+    throw Object.assign(new Error(message), { status: res.status })
+  }
   return res.json();
 }
 

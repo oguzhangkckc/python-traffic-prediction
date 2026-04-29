@@ -14,6 +14,7 @@ export default function App() {
   const [modalOpen, setModalOpen]   = useState(false)
   const [preselect, setPreselect]   = useState(null)
   const [predResult, setPredResult] = useState(null)   // { result, locationName, locationCode, horizon }
+  const [predictionError, setPredictionError] = useState(null)
   const [loading, setLoading]       = useState(false)
   const [viewMode, setViewMode]     = useState('live') // 'live' | 'prediction'
 
@@ -27,6 +28,7 @@ export default function App() {
     setModalOpen(false)
     setLoading(true)
     setPredResult(null)
+    setPredictionError(null)
     setViewMode('live')
     try {
       const data = await fetchPredictions(location, horizon)
@@ -36,6 +38,7 @@ export default function App() {
       setViewMode('prediction')
     } catch (e) {
       console.error(e)
+      setPredictionError(e.message || 'Tahmin alınamadı.')
     } finally {
       setLoading(false)
     }
@@ -43,6 +46,7 @@ export default function App() {
 
   function handlePanelClose() {
     setPredResult(null)
+    setPredictionError(null)
     setViewMode('live')
   }
 
@@ -102,13 +106,43 @@ export default function App() {
       {/* Harita + yan panel */}
       <div className="map-layout">
         <div className="map-wrap">
+          {predictionError && (
+            <div
+              style={{
+                position: 'absolute',
+                top: 16,
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: 1200,
+                maxWidth: 'min(680px, calc(100% - 32px))',
+                padding: '10px 14px',
+                borderRadius: 12,
+                background: 'rgba(127, 29, 29, 0.92)',
+                border: '1px solid rgba(248, 113, 113, 0.45)',
+                color: '#fee2e2',
+                fontSize: '0.85rem',
+                lineHeight: 1.4,
+                boxShadow: '0 12px 30px rgba(15, 23, 42, 0.28)',
+                backdropFilter: 'blur(10px)',
+              }}
+            >
+              {predictionError}
+            </div>
+          )}
           <TrafficMap
             viewMode={viewMode}
             predResult={predResult}
             onViewModeChange={setViewMode}
           />
           {/* Floating buton */}
-          <button className="predict-fab" onClick={() => { setPreselect(null); setModalOpen(true) }}>
+          <button
+            className="predict-fab"
+            onClick={() => {
+              setPredictionError(null)
+              setPreselect(null)
+              setModalOpen(true)
+            }}
+          >
             🔮 Tahmin Oluştur
           </button>
         </div>

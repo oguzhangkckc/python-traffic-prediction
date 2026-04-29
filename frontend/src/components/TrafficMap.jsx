@@ -39,10 +39,26 @@ function densityColor(density) {
   return congestionColor(cls)
 }
 
+function normalizeCoordinates(coordinates) {
+  if (!Array.isArray(coordinates)) return null
+
+  const validPoints = coordinates.filter(point => (
+    Array.isArray(point) &&
+    point.length >= 2 &&
+    Number.isFinite(point[0]) &&
+    Number.isFinite(point[1])
+  ))
+
+  return validPoints.length >= 2 ? validPoints : null
+}
+
 // geometry Map + traffic Map → GeoJSON FeatureCollection
 function buildGeoJSON(geoMap, trafficMap) {
   const features = []
   for (const [segId, geo] of geoMap) {
+    const coordinates = normalizeCoordinates(geo?.coordinates)
+    if (!coordinates) continue
+
     const t = trafficMap.get(segId) ?? {}
     features.push({
       type: 'Feature',
@@ -53,7 +69,7 @@ function buildGeoJSON(geoMap, trafficMap) {
         speed_kmh:       t.speed_kmh ?? null,
         data_time:       t.data_time ?? null,
       },
-      geometry: { type: 'LineString', coordinates: geo.coordinates },
+      geometry: { type: 'LineString', coordinates },
     })
   }
   return { type: 'FeatureCollection', features }
@@ -67,46 +83,65 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
   const layer       = LAYERS[activeLayer]
   const geojsonRef  = useRef(null)
 
-  // Her ikisi de ref'te — rebuild her ikisi de hazır olunca çalışır
   const geoMapRef     = useRef(new Map())
   const trafficMapRef = useRef(new Map())
 
   const rebuildAndSet = useCallback(() => {
     if (geoMapRef.current.size === 0 || trafficMapRef.current.size === 0) return
-    const fc = buildGeoJSON(geoMapRef.current, trafficMapRef.current)
-    setGeojson(fc)
+    const nextGeojson = buildGeoJSON(geoMapRef.current, trafficMapRef.current)
+    setGeojson(nextGeojson.features.length > 0 ? nextGeojson : null)
     setGeojsonKey(k => k + 1)
   }, [])
 
-  // 1. Geometry — uygulama açılınca bir kez çek
-  useEffect(() => {
-    fetchSegmentGeometry()
+  const loadTraffic = useCallback(() => {
+    fetchSegmentTraffic()
       .then(data => {
         const map = new Map()
-        for (const s of data.segments) map.set(s.segment_id, s)
-        geoMapRef.current = map
-        rebuildAndSet()   // traffic zaten geldiyse hemen çiz
+        const segments = Array.isArray(data?.segments) ? data.segments : []
+        for (const s of segments) {
+          if (!s || !Number.isFinite(s.segment_id)) continue
+          map.set(s.segment_id, s)
+        }
+        trafficMapRef.current = map
+        if (data.updated_at) setUpdatedAt(new Date(data.updated_at))
+        rebuildAndSet()
       })
-      .catch(err => console.warn('Geometry alınamadı:', err))
+      .catch(err => console.warn('Traffic alınamadı:', err))
   }, [rebuildAndSet])
 
-  // 2. Traffic — her dakika çek, geometry ile birleştir
+  // Geometry yüklenir → traffic başlar → her dakika yenilenir
   useEffect(() => {
-    function loadTraffic() {
-      fetchSegmentTraffic()
-        .then(data => {
-          const map = new Map()
-          for (const s of data.segments) map.set(s.segment_id, s)
-          trafficMapRef.current = map
-          if (data.updated_at) setUpdatedAt(new Date(data.updated_at))
-          rebuildAndSet()   // geometry zaten geldiyse hemen çiz
-        })
-        .catch(err => console.warn('Traffic alınamadı:', err))
+    let intervalId
+    let cancelled = false
+
+    fetchSegmentGeometry()
+      .then(data => {
+        if (cancelled) return
+
+        const map = new Map()
+        const segments = Array.isArray(data?.segments) ? data.segments : []
+
+        for (const row of segments) {
+          if (!Array.isArray(row) || row.length < 3) continue
+
+          const [segId, district, coordinates] = row
+          const normalized = normalizeCoordinates(coordinates)
+          if (!Number.isFinite(segId) || !normalized) continue
+
+          map.set(segId, { district, coordinates: normalized })
+        }
+
+        geoMapRef.current = map
+        loadTraffic()
+        intervalId = setInterval(loadTraffic, 60 * 1000)
+      })
+      .catch(err => console.warn('Geometry alınamadı:', err))
+
+    return () => {
+      cancelled = true
+      clearInterval(intervalId)
     }
-    loadTraffic()
-    const id = setInterval(loadTraffic, 60 * 1000)
-    return () => clearInterval(id)
-  }, [rebuildAndSet])
+  }, [loadTraffic])
 
   const CONGESTION_LABELS = { 1: 'Açık', 2: 'Akıcı', 3: 'Yoğun', 4: 'Çok Yoğun' }
 
@@ -129,6 +164,8 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
   }, [styleFeature])
 
   function onEachFeature(feature, leafletLayer) {
+    if (!feature?.properties) return
+
     const { segment_id, district, congestion_class, speed_kmh, data_time } = feature.properties
     const isPredSegment = viewMode === 'prediction' && predSegmentId === segment_id
     const color  = isPredSegment

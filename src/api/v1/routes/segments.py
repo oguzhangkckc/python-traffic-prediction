@@ -63,11 +63,16 @@ async def get_segment_geometry():
             coords = row.coordinates
             if not coords or len(coords) < 2:
                 continue
-            segments.append({
-                "segment_id": row.segment_id,
-                "district":   row.district,
-                "coordinates": [[pt[1], pt[0]] for pt in coords],  # [lon, lat]
-            })
+            # Compact array format: [segment_id, district, [[lon, lat], ...]]
+            # 5 decimal places (~1m accuracy) — sufficient for road rendering
+            valid_pts = [
+                [round(pt[1], 5), round(pt[0], 5)]
+                for pt in coords
+                if pt is not None and len(pt) >= 2
+            ]
+            if len(valid_pts) < 2:
+                continue
+            segments.append([row.segment_id, row.district, valid_pts])
 
     payload = json.dumps({"segments": segments})
     await _cache_set(_GEO_CACHE_KEY, payload, _GEO_TTL)

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from src.api.dependencies import get_prediction_service
 from src.core.entities.models import PredictionHorizon
+from src.core.exceptions import InsufficientDataError, ModelNotTrainedError
 from src.infrastructure.cache.redis_manager import CacheManager, get_cache_manager
 from src.services.prediction_service import PredictionService
 
@@ -27,6 +28,20 @@ class PredictionOut(BaseModel):
     confidence: float
     model_name: str
     cached: bool = False
+
+
+VALID_HORIZONS = {h.value for h in PredictionHorizon}
+
+
+def _validate_horizon(horizon: int | None) -> None:
+    if horizon is None or horizon in VALID_HORIZONS:
+        return
+
+    valid = ", ".join(f"{h}h" for h in sorted(VALID_HORIZONS))
+    raise HTTPException(
+        status_code=422,
+        detail=f"Unsupported prediction horizon '{horizon}h'. Valid options: {valid}.",
+    )
 
 
 @router.get(
@@ -48,6 +63,7 @@ async def get_predictions(
     Belirli bir lokasyon (ör: FSM_AVRUPA) için tahmin sonuçlarını döner.
     Eğer Cache ve DB'de yoksa, taze tahmin oluşturulur (Oluşturma kısmı zaman alabilir).
     """
+    _validate_horizon(horizon)
     horizons = [horizon] if horizon else [h.value for h in PredictionHorizon]
     results: list[PredictionOut] = []
     missing_horizons: list[int] = []
@@ -84,6 +100,16 @@ async def get_predictions(
                 ))
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
+        except InsufficientDataError as e:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Prediction unavailable for '{location_code}' because "
+                    "this location does not have enough historical traffic data yet."
+                ),
+            )
+        except ModelNotTrainedError as e:
+            raise HTTPException(status_code=503, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
