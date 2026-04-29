@@ -25,6 +25,18 @@ export async function fetchLiveSegments() {
   return res.json();
 }
 
+export async function fetchSegmentGeometry() {
+  const res = await fetch(`${BASE}/segments/geometry`);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function fetchSegmentTraffic() {
+  const res = await fetch(`${BASE}/segments/traffic`);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
 // ── Admin ────────────────────────────────────────────────────────────────────
 
 function adminHeaders() {

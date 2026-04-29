@@ -1,8 +1,8 @@
 /* eslint-disable react/prop-types */
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { MapContainer, TileLayer, GeoJSON } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
-import { fetchLiveSegments } from '../api'
+import { fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
 
 const ISTANBUL_CENTER = [41.081, 29.057]
 const ISTANBUL_ZOOM = 14
@@ -25,40 +25,80 @@ const LAYERS = {
   },
 }
 
-// congestion_class → renk (IBB skalasına göre)
 function congestionColor(cls) {
-  if (cls === 1) return '#22c55e'   // Açık — yeşil
-  if (cls === 2) return '#a3e635'   // Akıcı — lime
-  if (cls === 3) return '#f97316'   // Yoğun — turuncu
-  if (cls === 4) return '#dc2626'   // Çok Yoğun — koyu kırmızı
-  return '#475569'                  // Veri yok — gri
+  if (cls === 1) return '#22c55e'
+  if (cls === 2) return '#a3e635'
+  if (cls === 3) return '#f97316'
+  if (cls === 4) return '#dc2626'
+  return '#475569'
+}
+
+// geometry Map + traffic Map → GeoJSON FeatureCollection
+function buildGeoJSON(geoMap, trafficMap) {
+  const features = []
+  for (const [segId, geo] of geoMap) {
+    const t = trafficMap.get(segId) ?? {}
+    features.push({
+      type: 'Feature',
+      properties: {
+        segment_id:      segId,
+        district:        geo.district,
+        congestion_class: t.congestion_class ?? null,
+        speed_kmh:       t.speed_kmh ?? null,
+        data_time:       t.data_time ?? null,
+      },
+      geometry: { type: 'LineString', coordinates: geo.coordinates },
+    })
+  }
+  return { type: 'FeatureCollection', features }
 }
 
 export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
-  const [activeLayer, setActiveLayer] = useState('dark')
-  const [geojson, setGeojson] = useState(null)
-  const [geojsonKey, setGeojsonKey] = useState(0)
-  const [updatedAt, setUpdatedAt] = useState(null)
-  const layer = LAYERS[activeLayer]
-  const geojsonRef = useRef(null)
+  const [activeLayer, setActiveLayer]   = useState('dark')
+  const [geojson, setGeojson]           = useState(null)
+  const [geojsonKey, setGeojsonKey]     = useState(0)
+  const [updatedAt, setUpdatedAt]       = useState(null)
+  const layer       = LAYERS[activeLayer]
+  const geojsonRef  = useRef(null)
 
-  // 5 dakikada bir canlı segment verisini çek
-  useEffect(() => {
-    function load() {
-      fetchLiveSegments()
-        .then(data => {
-          setGeojson(data)
-          setGeojsonKey(k => k + 1)
-          if (data.updated_at) setUpdatedAt(new Date(data.updated_at))
-        })
-        .catch(err => console.warn('Segment verisi alınamadı:', err))
-    }
-    load()
-    const interval = setInterval(load, 5 * 60 * 1000)
-    return () => clearInterval(interval)
+  // geometry bir kez yüklenir, ref'te tutulur (re-render tetiklemez)
+  const geoMapRef = useRef(new Map())   // segment_id → {coordinates, district}
+
+  const rebuildAndSet = useCallback((trafficMap) => {
+    const fc = buildGeoJSON(geoMapRef.current, trafficMap)
+    setGeojson(fc)
+    setGeojsonKey(k => k + 1)
   }, [])
 
-  // viewMode değişince segment opaklığını güncelle (full re-render olmadan)
+  // 1. Geometry — uygulama açılınca bir kez çek
+  useEffect(() => {
+    fetchSegmentGeometry()
+      .then(data => {
+        const map = new Map()
+        for (const s of data.segments) map.set(s.segment_id, s)
+        geoMapRef.current = map
+      })
+      .catch(err => console.warn('Geometry alınamadı:', err))
+  }, [])
+
+  // 2. Traffic — her dakika çek, geometry ile birleştir
+  useEffect(() => {
+    function loadTraffic() {
+      fetchSegmentTraffic()
+        .then(data => {
+          const map = new Map()
+          for (const s of data.segments) map.set(s.segment_id, s)
+          if (data.updated_at) setUpdatedAt(new Date(data.updated_at))
+          rebuildAndSet(map)
+        })
+        .catch(err => console.warn('Traffic alınamadı:', err))
+    }
+    loadTraffic()
+    const id = setInterval(loadTraffic, 60 * 1000)
+    return () => clearInterval(id)
+  }, [rebuildAndSet])
+
+  // viewMode değişince sadece stil güncelle (re-render yok)
   useEffect(() => {
     if (!geojsonRef.current) return
     const isPred = viewMode === 'prediction'
@@ -68,7 +108,7 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
     })
   }, [viewMode])
 
-  const CONGESTION_LABELS = { 1: 'Açık', 2: 'Orta', 3: 'Yoğun', 4: 'Tıkanık' }
+  const CONGESTION_LABELS = { 1: 'Açık', 2: 'Akıcı', 3: 'Yoğun', 4: 'Çok Yoğun' }
 
   function styleFeature(feature) {
     const color = congestionColor(feature.properties.congestion_class)
@@ -119,7 +159,6 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
     >
       <TileLayer attribution={layer.attribution} url={layer.url} key={activeLayer} />
 
-      {/* Canlı trafik segmentleri */}
       {geojson && (
         <GeoJSON
           key={geojsonKey}
@@ -130,7 +169,6 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
         />
       )}
 
-      {/* Layer switcher */}
       <div className="layer-switcher">
         {Object.entries(LAYERS).map(([key, l]) => (
           <button
@@ -143,7 +181,6 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
         ))}
       </div>
 
-      {/* Lejant + güncelleme zamanı */}
       <div className="legend">
         <div className="legend-row"><span className="legend-dot" style={{ background: '#22c55e' }} />Açık</div>
         <div className="legend-row"><span className="legend-dot" style={{ background: '#a3e635' }} />Akıcı</div>
@@ -157,7 +194,6 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
         )}
       </div>
 
-      {/* Mod toggle — tahmin yapılınca belirir */}
       {predResult && (
         <div className="mode-toggle">
           <button
@@ -175,7 +211,6 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
           </button>
         </div>
       )}
-
     </MapContainer>
   )
 }
