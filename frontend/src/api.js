@@ -52,6 +52,12 @@ export async function fetchSegmentTraffic() {
   return res.json();
 }
 
+export async function fetchComparison(locationCode) {
+  const res = await fetch(`${BASE}/predictions/${locationCode}/comparison`);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
 // ── Admin ────────────────────────────────────────────────────────────────────
 
 function adminHeaders() {

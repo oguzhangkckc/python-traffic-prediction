@@ -5,14 +5,17 @@ Tahmin endpoint'leri.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from src.api.dependencies import get_prediction_service
+from src.api.dependencies import get_prediction_repository, get_prediction_service, get_traffic_repository
 from src.core.entities.models import PredictionHorizon
 from src.core.exceptions import InsufficientDataError, ModelNotTrainedError
+from src.core.interfaces import IPredictionRepository, ITrafficRepository
 from src.infrastructure.cache.redis_manager import CacheManager, get_cache_manager
 from src.services.prediction_service import PredictionService
 
@@ -145,3 +148,63 @@ async def get_prediction_for_horizon(
         status_code=404,
         detail=f"No {horizon_hours}h prediction for '{location_code}'.",
     )
+
+
+_MAX_SPEED = 120.0
+
+
+class ComparisonPoint(BaseModel):
+    time: str
+    density: float
+
+
+class ComparisonOut(BaseModel):
+    location_code: str
+    actual: list[ComparisonPoint]
+    predicted: list[ComparisonPoint]
+
+
+@router.get(
+    "/predictions/{location_code}/comparison",
+    response_model=ComparisonOut,
+    summary="Son 24 saatlik gerçek yoğunluk vs tahmin karşılaştırması",
+)
+async def get_comparison(
+    location_code: str,
+    traffic_repo: ITrafficRepository = Depends(get_traffic_repository),
+    prediction_repo: IPredictionRepository = Depends(get_prediction_repository),
+) -> ComparisonOut:
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(hours=24)
+
+    location = await traffic_repo.get_location_by_code(location_code)
+    if not location or not location.id:
+        raise HTTPException(status_code=404, detail=f"Location '{location_code}' not found.")
+
+    measurements, predictions = await asyncio.gather(
+        traffic_repo.get_measurements(location.id, start, now),
+        prediction_repo.get_predictions_for_time_range(location.id, start, now),
+    )
+
+    actual = [
+        ComparisonPoint(
+            time=m.time.isoformat(),
+            density=round(max(0.0, min(1.0, 1.0 - (m.average_speed or 0) / _MAX_SPEED)), 4),
+        )
+        for m in reversed(measurements)
+        if m.average_speed is not None
+    ]
+
+    # Her saat dilimi için yalnızca horizon=1 tahmini al (en yakın ufuk, en doğru)
+    seen: set[str] = set()
+    predicted: list[ComparisonPoint] = []
+    for p in sorted(predictions, key=lambda x: x.target_time):
+        if p.horizon_hours.value != 1:
+            continue
+        key = p.target_time.isoformat()
+        if key in seen:
+            continue
+        seen.add(key)
+        predicted.append(ComparisonPoint(time=key, density=round(p.density_index, 4)))
+
+    return ComparisonOut(location_code=location_code, actual=actual, predicted=predicted)

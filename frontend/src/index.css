@@ -824,3 +824,103 @@ html, body, #root {
 .admin-input:focus { border-color: #f59e0b; }
 
 .admin-login-btn { width: 100%; padding: 11px; font-size: 0.9rem; }
+
+/* ── Comparison Page ─────────────────────────────────────────────────────────── */
+.comparison-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: #0f1117;
+  overflow-y: auto;
+}
+
+.comparison-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 24px;
+  height: 52px;
+  border-bottom: 1px solid #1e293b;
+  flex-shrink: 0;
+}
+.comparison-header h2 { font-size: 1rem; font-weight: 700; color: #f8fafc; }
+.comparison-header h2 span { color: #3b82f6; font-weight: 400; }
+.comparison-subtitle { margin-left: auto; font-size: 0.75rem; color: #64748b; }
+
+.comparison-body {
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.comparison-legend {
+  display: flex;
+  gap: 20px;
+  font-size: 0.82rem;
+  color: rgba(255,255,255,0.6);
+}
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+
+.chart-wrap {
+  position: relative;
+  background: #131929;
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.chart-tooltip {
+  position: absolute;
+  top: 12px;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 0.75rem;
+  pointer-events: none;
+  z-index: 10;
+  min-width: 160px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  backdrop-filter: blur(8px);
+}
+.chart-tooltip > div { display: flex; flex-direction: column; gap: 2px; }
+.tt-label { font-weight: 700; font-size: 0.7rem; text-transform: uppercase; letter-spacing: .05em; }
+.tt-val   { font-weight: 600; }
+
+.comparison-stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+.stat-card {
+  background: #131929;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.stat-label { font-size: 0.72rem; color: #64748b; text-transform: uppercase; letter-spacing: .05em; }
+.stat-value { font-size: 1.4rem; font-weight: 700; }
+
+.comparison-status {
+  text-align: center;
+  padding: 32px;
+  color: #64748b;
+  font-size: 0.9rem;
+}
+.comparison-status.error { color: #f87171; }

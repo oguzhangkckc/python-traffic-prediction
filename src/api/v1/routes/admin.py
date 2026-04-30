@@ -1,6 +1,7 @@
 """Admin endpoint'leri — DB tablolarını listeler ve sayfalı/sıralı olarak sorgular."""
 from __future__ import annotations
 
+import asyncio
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -9,7 +10,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.settings import get_settings
@@ -115,19 +116,27 @@ async def login(body: LoginRequest) -> TokenResponse:
 
 @router.get("/tables", dependencies=[Depends(_verify_token)])
 async def list_tables(session: AsyncSession = Depends(get_db)) -> list[dict]:
-    result = []
-    for table_name, model in TABLE_MAP.items():
+    async def _count(model: Any) -> int | None:
         try:
-            count = await session.scalar(select(func.count()).select_from(model))
+            if model is SegmentTrafficDB:
+                return await session.scalar(
+                    text("SELECT reltuples::bigint FROM pg_class WHERE relname = :t"),
+                    {"t": model.__tablename__},
+                )
+            return await session.scalar(select(func.count()).select_from(model))
         except Exception:
-            count = None
-        result.append({
+            return None
+
+    counts = await asyncio.gather(*[_count(m) for m in TABLE_MAP.values()])
+    return [
+        {
             "name": table_name,
             "display_name": TABLE_DISPLAY.get(table_name, table_name),
             "row_count": count,
             "columns": _columns(model),
-        })
-    return result
+        }
+        for (table_name, model), count in zip(TABLE_MAP.items(), counts)
+    ]
 
 
 @router.get("/{table_name}", dependencies=[Depends(_verify_token)])

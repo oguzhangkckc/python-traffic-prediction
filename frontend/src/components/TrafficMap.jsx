@@ -82,6 +82,7 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
   const [updatedAt, setUpdatedAt]       = useState(null)
   const layer       = LAYERS[activeLayer]
   const geojsonRef  = useRef(null)
+  const mapRef      = useRef(null)
 
   const geoMapRef     = useRef(new Map())
   const trafficMapRef = useRef(new Map())
@@ -163,6 +164,15 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
     geojsonRef.current.setStyle(styleFeature)
   }, [styleFeature])
 
+  // Container boyutu değişince (DevTools açma/kapama vb.) haritayı yeniden boyutlandır
+  useEffect(() => {
+    if (!mapRef.current) return
+    const container = mapRef.current.getContainer()
+    const observer = new ResizeObserver(() => mapRef.current?.invalidateSize())
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [])
+
   function onEachFeature(feature, leafletLayer) {
     if (!feature?.properties) return
 
@@ -238,6 +248,7 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
       center={ISTANBUL_CENTER}
       zoom={ISTANBUL_ZOOM}
       style={{ height: '100%', width: '100%' }}
+      ref={mapRef}
     >
       <TileLayer attribution={layer.attribution} url={layer.url} key={activeLayer} />
 

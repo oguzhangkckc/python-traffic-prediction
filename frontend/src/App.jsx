@@ -4,10 +4,11 @@ import PredictionModal from './components/PredictionModal'
 import PredictionPanel from './components/PredictionPanel'
 import AdminLogin from './pages/AdminLogin'
 import AdminPage from './pages/AdminPage'
+import ComparisonPage from './pages/ComparisonPage'
 import { fetchHealth, fetchLocations, fetchPredictions } from './api'
 
 export default function App() {
-  const [page, setPage]             = useState('main') // 'main' | 'admin'
+  const [page, setPage]             = useState('main') // 'main' | 'admin' | 'comparison'
   const [isAdminAuth, setIsAdminAuth] = useState(() => !!localStorage.getItem('admin_token'))
   const [health, setHealth]         = useState(null)
   const [locations, setLocations]   = useState([])
@@ -52,6 +53,11 @@ export default function App() {
 
   const isOk = health?.status === 'healthy'
 
+  // ── Comparison page ───────────────────────────────────────────────────────
+  if (page === 'comparison') {
+    return <ComparisonPage onBack={() => setPage('main')} />
+  }
+
   // ── Admin page ────────────────────────────────────────────────────────────
   if (page === 'admin') {
     if (!isAdminAuth) {
@@ -89,6 +95,13 @@ export default function App() {
         <h1>İstanbul <span>Trafik Tahmin</span></h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           {loading && <span style={{ fontSize: '0.8rem', color: '#60a5fa' }}>Tahmin üretiliyor…</span>}
+          <button
+            className="admin-back-btn"
+            onClick={() => setPage('comparison')}
+            style={{ fontSize: '0.75rem', padding: '4px 10px' }}
+          >
+            📊 Karşılaştır
+          </button>
           <button
             className="admin-back-btn"
             onClick={() => setPage('admin')}

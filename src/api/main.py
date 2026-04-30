@@ -10,6 +10,7 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from config.settings import get_settings
@@ -49,13 +50,14 @@ app = FastAPI(
 )
 
 # --- Middleware ---
-app.add_middleware(GZipMiddleware, minimum_size=1024)  # 1KB üstü yanıtları sıkıştır
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.app.trusted_hosts)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.app.cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # --- Routes ---

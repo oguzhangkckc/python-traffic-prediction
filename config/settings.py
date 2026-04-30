@@ -117,10 +117,20 @@ class AppSettings(BaseSettings):
         alias="CORS_ORIGINS",
     )
 
+    trusted_hosts_str: str = Field(
+        default="localhost,127.0.0.1",
+        alias="TRUSTED_HOSTS",
+    )
+
     @computed_field  # type: ignore[misc]
     @property
     def cors_origins(self) -> list[str]:
         return [s.strip() for s in self.cors_origins_str.split(",") if s.strip()]
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def trusted_hosts(self) -> list[str]:
+        return [s.strip() for s in self.trusted_hosts_str.split(",") if s.strip()]
 
     models_dir: str = Field(default="./models_saved", alias="MODELS_DIR")
 
