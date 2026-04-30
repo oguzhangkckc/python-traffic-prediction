@@ -46,8 +46,6 @@ services:
       DB_PORT: 5432
       REDIS_HOST: redis
       REDIS_PASSWORD: ""
-    volumes:
-      - models_saved:/app/models_saved
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -67,8 +65,6 @@ services:
       REDIS_HOST: redis
       REDIS_PASSWORD: ""
       DEBUG: "false"
-    volumes:
-      - models_saved:/app/models_saved
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -88,4 +84,3 @@ services:
 volumes:
   timescaledb_data:
   redis_data:
-  models_saved:

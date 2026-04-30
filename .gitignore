@@ -26,10 +26,8 @@ venv/
 datasets/raw/
 datasets/processed/
 
-# Eğitilmiş modeller (büyük dosyalar)
-models_saved/
+# Eğitilmiş modeller — sadece ham pkl/cbm ignore, lightgbm joblib'ler commit edilir
 *.pkl
-*.joblib
 *.cbm
 
 # Cache
