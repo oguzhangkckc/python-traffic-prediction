@@ -1,7 +1,6 @@
 """Admin endpoint'leri — DB tablolarını listeler ve sayfalı/sıralı olarak sorgular."""
 from __future__ import annotations
 
-import asyncio
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -116,27 +115,24 @@ async def login(body: LoginRequest) -> TokenResponse:
 
 @router.get("/tables", dependencies=[Depends(_verify_token)])
 async def list_tables(session: AsyncSession = Depends(get_db)) -> list[dict]:
-    async def _count(model: Any) -> int | None:
+    result = []
+    for table_name, model in TABLE_MAP.items():
         try:
             if model is SegmentTrafficDB:
-                return await session.scalar(
-                    text("SELECT reltuples::bigint FROM pg_class WHERE relname = :t"),
-                    {"t": model.__tablename__},
+                count = await session.scalar(
+                    text("SELECT approximate_row_count('segment_traffic')")
                 )
-            return await session.scalar(select(func.count()).select_from(model))
+            else:
+                count = await session.scalar(select(func.count()).select_from(model))
         except Exception:
-            return None
-
-    counts = await asyncio.gather(*[_count(m) for m in TABLE_MAP.values()])
-    return [
-        {
+            count = None
+        result.append({
             "name": table_name,
             "display_name": TABLE_DISPLAY.get(table_name, table_name),
             "row_count": count,
             "columns": _columns(model),
-        }
-        for (table_name, model), count in zip(TABLE_MAP.items(), counts)
-    ]
+        })
+    return result
 
 
 @router.get("/{table_name}", dependencies=[Depends(_verify_token)])

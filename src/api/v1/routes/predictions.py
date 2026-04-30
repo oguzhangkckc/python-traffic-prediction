@@ -4,15 +4,14 @@ Tahmin endpoint'leri.
 """
 
 from __future__ import annotations
-
-import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import get_prediction_repository, get_prediction_service, get_traffic_repository
+from src.infrastructure.database.connection import get_db
 from src.core.entities.models import PredictionHorizon
 from src.core.exceptions import InsufficientDataError, ModelNotTrainedError
 from src.core.interfaces import IPredictionRepository, ITrafficRepository
@@ -164,6 +163,13 @@ class ComparisonOut(BaseModel):
     predicted: list[ComparisonPoint]
 
 
+# location_code → segment_traffic'teki segment_id eşlemesi
+_LOCATION_SEGMENT_MAP: dict[str, int] = {
+    "FSM_AVRUPA":   472,
+    "FSM_ANADOLU":  10472,
+}
+
+
 @router.get(
     "/predictions/{location_code}/comparison",
     response_model=ComparisonOut,
@@ -173,6 +179,7 @@ async def get_comparison(
     location_code: str,
     traffic_repo: ITrafficRepository = Depends(get_traffic_repository),
     prediction_repo: IPredictionRepository = Depends(get_prediction_repository),
+    session: AsyncSession = Depends(get_db),
 ) -> ComparisonOut:
     now = datetime.now(timezone.utc)
     start = now - timedelta(hours=24)
@@ -181,21 +188,35 @@ async def get_comparison(
     if not location or not location.id:
         raise HTTPException(status_code=404, detail=f"Location '{location_code}' not found.")
 
-    measurements, predictions = await asyncio.gather(
-        traffic_repo.get_measurements(location.id, start, now),
-        prediction_repo.get_predictions_for_time_range(location.id, start, now),
-    )
-
-    actual = [
-        ComparisonPoint(
-            time=m.time.isoformat(),
-            density=round(max(0.0, min(1.0, 1.0 - (m.average_speed or 0) / _MAX_SPEED)), 4),
+    # segment_traffic'ten saatlik ortalama hız çek
+    segment_id = _LOCATION_SEGMENT_MAP.get(location_code)
+    actual: list[ComparisonPoint] = []
+    if segment_id is not None:
+        rows = await session.execute(
+            text("""
+                SELECT
+                    date_trunc('hour', collected_at + interval '15 minutes') AS hour,
+                    AVG(speed_kmh)                                           AS avg_speed
+                FROM segment_traffic
+                WHERE segment_id = :sid
+                  AND collected_at >= :start
+                  AND collected_at <  :end
+                  AND (
+                      EXTRACT(MINUTE FROM collected_at) >= 45
+                   OR EXTRACT(MINUTE FROM collected_at) <= 15
+                  )
+                GROUP BY 1
+                ORDER BY 1
+            """),
+            {"sid": segment_id, "start": start, "end": now},
         )
-        for m in reversed(measurements)
-        if m.average_speed is not None
-    ]
+        for row in rows:
+            if row.avg_speed is not None:
+                density = round(max(0.0, min(1.0, 1.0 - row.avg_speed / _MAX_SPEED)), 4)
+                actual.append(ComparisonPoint(time=row.hour.isoformat(), density=density))
 
-    # Her saat dilimi için yalnızca horizon=1 tahmini al (en yakın ufuk, en doğru)
+    predictions = await prediction_repo.get_predictions_for_time_range(location.id, start, now)
+
     seen: set[str] = set()
     predicted: list[ComparisonPoint] = []
     for p in sorted(predictions, key=lambda x: x.target_time):
