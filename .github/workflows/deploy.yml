@@ -135,6 +135,7 @@ jobs:
           username: ${{ secrets.RPI_USER }}
           key: ${{ secrets.RPI_SSH_KEY }}
           port: ${{ secrets.RPI_PORT || 22 }}
+          command_timeout: 30m
           debug: true
           script: |
             set -euo pipefail
