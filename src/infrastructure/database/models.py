@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Integer,
     SmallInteger,
     String,
+    Text,
     JSON,
     CheckConstraint,
     text,
@@ -140,6 +142,31 @@ class TunnelSegmentDB(Base):
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )
+
+
+class ArchiveStateDB(Base):
+    """archive_state tablosunun ORM karşılığı.
+
+    Her satır tek bir saatlik arşivleme işleminin durumunu tutar.
+    Cleanup için güvenlik kapısı: status='verified' olmadan DB'den silme yapılamaz.
+    """
+
+    __tablename__ = "archive_state"
+
+    table_name: Mapped[str] = mapped_column(String(50), primary_key=True)
+    hour_bucket: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    # pending → exported → uploaded → verified → cleaned  (veya herhangi adımda failed)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'pending'"))
+    row_count: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    file_size_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    b2_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    exported_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    uploaded_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleaned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default=text("0"))
 
 
 class SegmentGeometryDB(Base):

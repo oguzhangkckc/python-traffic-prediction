@@ -35,6 +35,12 @@ from src.services.segment_worker import (
     startup as _segment_startup,
     shutdown as _segment_shutdown,
 )
+from src.services.archive_worker import (
+    archive_segment_traffic,
+    cleanup_archived_data,
+    write_daily_manifest,
+    backup_schema_metadata,
+)
 
 _settings = get_settings()
 
@@ -93,6 +99,35 @@ JOB_REGISTRY: dict[str, JobDefinition] = {
         schedule="Haftalık Pazartesi 04:00",
         fn=sync_segment_geometry,
         cron_job=cron(sync_segment_geometry, weekday=0, hour=4, minute=0),
+    ),
+    # ── Archive job'ları ──────────────────────────────────────────────────────
+    "archive_segment_traffic": JobDefinition(
+        name="archive_segment_traffic",
+        description="Saatlik segment_traffic verisini Parquet olarak B2'ye arşivler (catch-up dahil).",
+        schedule="Her saat :10",
+        fn=archive_segment_traffic,
+        cron_job=cron(archive_segment_traffic, minute=10),
+    ),
+    "cleanup_archived_data": JobDefinition(
+        name="cleanup_archived_data",
+        description="B2'ye arşivlenmiş (verified) ve retention süresi dolmuş saatleri DB'den temizler.",
+        schedule="Her saat :30",
+        fn=cleanup_archived_data,
+        cron_job=cron(cleanup_archived_data, minute=30),
+    ),
+    "write_daily_manifest": JobDefinition(
+        name="write_daily_manifest",
+        description="Dünün 24 saatlik arşiv özet manifestini oluşturur ve B2'ye yükler.",
+        schedule="Her gece 00:20",
+        fn=write_daily_manifest,
+        cron_job=cron(write_daily_manifest, hour=0, minute=20),
+    ),
+    "backup_schema_metadata": JobDefinition(
+        name="backup_schema_metadata",
+        description="Haftalık DB şeması ve küçük tabloların Parquet snapshot'ını B2'ye yükler.",
+        schedule="Haftalık Pazar 03:00",
+        fn=backup_schema_metadata,
+        cron_job=cron(backup_schema_metadata, weekday=6, hour=3, minute=0),
     ),
 }
 

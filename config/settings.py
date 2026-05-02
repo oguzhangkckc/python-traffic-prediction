@@ -6,9 +6,10 @@ Tüm ayarlar .env dosyasından veya ortam değişkenlerinden okunur.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, computed_field, field_validator
+from pydantic import Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -140,6 +141,27 @@ class AppSettings(BaseSettings):
         return self.app_env == "production"
 
 
+class ArchiveSettings(BaseSettings):
+    """Backblaze B2 arşivleme ayarları."""
+
+    model_config = SettingsConfigDict(env_prefix="ARCHIVE_", env_file=".env", extra="ignore")
+
+    enabled: bool = Field(default=True)
+    local_dir: Path = Field(default=Path("/var/lib/traffic-archive/exports"))
+    b2_remote: str = Field(default="b2:traffic-archive")
+    retention_hours: int = Field(default=24, ge=1)
+    hour_lag: int = Field(default=1, ge=1)
+    # Tek run'da işlenecek max saat sayısı — ani sistem yükünü önler
+    max_catchup_hours: int = Field(default=3, ge=1, le=24)
+    parquet_compression: str = Field(default="snappy")
+    parquet_row_group: int = Field(default=100_000, ge=1000)
+    rclone_bin: str = Field(default="/usr/bin/rclone")
+    rclone_config: str = Field(default="/home/oguzhan/.config/rclone/rclone.conf")
+    # Backfill CLI parametreleri
+    backfill_batch_size: int = Field(default=24, ge=1)
+    backfill_delay_seconds: float = Field(default=2.0, ge=0)
+
+
 class AdminSettings(BaseSettings):
     """Admin panel kimlik doğrulama ayarları."""
 
@@ -164,6 +186,7 @@ class Settings:
         self.prediction = PredictionSettings()
         self.tkm = TkmApiSettings()
         self.admin = AdminSettings()
+        self.archive = ArchiveSettings()
 
 
 @lru_cache

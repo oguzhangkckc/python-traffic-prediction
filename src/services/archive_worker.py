@@ -1,0 +1,232 @@
+"""Archive ARQ job'ları.
+
+archive_segment_traffic  — her saat :10 — export+upload+verify (catch-up dahil)
+cleanup_archived_data    — her saat :30 — verified saatleri DB'den temizle
+write_daily_manifest     — her gece 00:20 — günlük özet manifest
+backup_schema_metadata   — her pazar 03:00 — DB şeması + küçük tablolar
+
+Tüm job'lar job_manager.py'de kayıtlıdır.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
+
+TABLE = "segment_traffic"
+
+
+async def archive_segment_traffic(ctx: dict) -> None:
+    """Bir önceki saati arşivler; geride kalmış saatler varsa en eskiden yakalar."""
+    from config.settings import get_settings
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.scripts.archive import state as arc_state
+    from src.scripts.archive.pipeline import archive_one_hour
+
+    settings = get_settings()
+    if not settings.archive.enabled:
+        logger.info("archive_segment_traffic: ARCHIVE_ENABLED=false, atlandı")
+        return
+
+    now = datetime.now(tz=timezone.utc)
+    cutoff = (now - timedelta(hours=settings.archive.hour_lag)).replace(
+        minute=0, second=0, microsecond=0
+    )
+
+    async with AsyncSessionLocal() as session:
+        # Catch-up: en eski işlenmemiş saati bul
+        oldest = await arc_state.oldest_unarchived_hour(session, TABLE, cutoff)
+
+    if oldest is None:
+        # Backlog yok, sadece bir önceki saati işle
+        hours_to_process = [cutoff]
+    else:
+        # En eskiden başlayarak max MAX_CATCHUP_HOURS kadar topla
+        hours_to_process = []
+        cursor = oldest
+        while cursor <= cutoff and len(hours_to_process) < settings.archive.max_catchup_hours:
+            hours_to_process.append(cursor)
+            cursor += timedelta(hours=1)
+
+    if len(hours_to_process) > 1:
+        logger.info(
+            "archive_segment_traffic: catch-up modu — %d saat işlenecek (%s → %s)",
+            len(hours_to_process),
+            hours_to_process[0].isoformat(),
+            hours_to_process[-1].isoformat(),
+        )
+
+    for hour in hours_to_process:
+        try:
+            async with AsyncSessionLocal() as session:
+                await archive_one_hour(session, settings.archive, hour)
+        except Exception as exc:
+            logger.error(
+                "archive_segment_traffic: %s işlenemedi — %s — sonraki run'a bırakıldı",
+                hour.isoformat(),
+                exc,
+            )
+            # Bu saat mark_failed ile işaretlendi; diğer saatlere devam et
+            continue
+
+        # DB ve B2'ye nefes ver
+        await asyncio.sleep(0.5)
+
+
+async def cleanup_archived_data(ctx: dict) -> None:
+    """status='verified' olan ve retention süresi dolmuş saatleri DB'den temizler."""
+    from config.settings import get_settings
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.scripts.archive import state as arc_state
+    from src.scripts.archive.cleanup import delete_archived_rows
+
+    settings = get_settings()
+    if not settings.archive.enabled:
+        return
+
+    now = datetime.now(tz=timezone.utc)
+    before = now - timedelta(hours=settings.archive.retention_hours)
+
+    async with AsyncSessionLocal() as session:
+        hours = await arc_state.list_verified_unclean(session, TABLE, before)
+
+    if not hours:
+        return
+
+    logger.info("cleanup_archived_data: %d saat temizlenecek", len(hours))
+
+    for hour in hours:
+        try:
+            async with AsyncSessionLocal() as session:
+                deleted = await delete_archived_rows(session, TABLE, hour)
+                await session.commit()
+            logger.info(
+                "cleanup_archived_data: %s — %d satır silindi", hour.isoformat(), deleted
+            )
+        except Exception as exc:
+            logger.error(
+                "cleanup_archived_data: %s temizlenemedi — %s", hour.isoformat(), exc
+            )
+
+
+async def write_daily_manifest(ctx: dict) -> None:
+    """Dünün 24 saatlik özet manifest dosyasını oluşturur ve B2'ye yükler."""
+    import tempfile
+    from pathlib import Path
+
+    from config.settings import get_settings
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.scripts.archive.manifest import build_daily_manifest, write_manifest_json
+    from src.scripts.archive.uploader import upload_file
+    from src.scripts.archive import config as arc_cfg
+
+    settings = get_settings()
+    if not settings.archive.enabled:
+        return
+
+    yesterday = (datetime.now(tz=timezone.utc) - timedelta(days=1)).date()
+
+    async with AsyncSessionLocal() as session:
+        manifest_data = await build_daily_manifest(session, TABLE, yesterday)
+
+    date_str = yesterday.isoformat()
+    with tempfile.TemporaryDirectory() as tmp:
+        local_path = Path(tmp) / f"{date_str}.json"
+        write_manifest_json(manifest_data, local_path)
+
+        b2_dir = arc_cfg.b2_daily_manifest_path(settings.archive, date_str).rsplit("/", 1)[0]
+        await upload_file(local_path, b2_dir, settings.archive)
+
+    status = manifest_data["status"]
+    logger.info("write_daily_manifest: %s — %s", date_str, status)
+    if status == "partial":
+        logger.error(
+            "write_daily_manifest: EKSIK SAATLER var (%s): %s",
+            date_str,
+            manifest_data.get("hours_missing"),
+        )
+
+
+async def backup_schema_metadata(ctx: dict) -> None:
+    """Haftalık: DB şeması + küçük tabloların Parquet snapshot'ını B2'ye yükler."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from config.settings import get_settings
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.scripts.archive.uploader import upload_file
+
+    settings = get_settings()
+    if not settings.archive.enabled:
+        return
+
+    today = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        db = settings.db
+
+        # ── DB şeması ──────────────────────────────────────────────────────────
+        schema_file = tmp_path / f"schema_{today}.sql"
+        try:
+            proc = subprocess.run(
+                [
+                    "pg_dump",
+                    f"--host={db.host}",
+                    f"--port={db.port}",
+                    f"--username={db.user}",
+                    f"--dbname={db.name}",
+                    "--schema-only",
+                    "--no-owner",
+                    "--no-acl",
+                    f"--file={schema_file}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env={"PGPASSWORD": db.password},
+                check=True,
+            )
+            b2_schema_dir = f"{settings.archive.b2_remote}/schema"
+            await upload_file(schema_file, b2_schema_dir, settings.archive)
+            logger.info("backup_schema_metadata: şema yüklendi → %s/schema/%s.sql", settings.archive.b2_remote, today)
+        except Exception as exc:
+            logger.error("backup_schema_metadata: şema dump hatası: %s", exc)
+
+        # ── Küçük tablolar ─────────────────────────────────────────────────────
+        await _export_small_tables(tmp_path, today, settings)
+
+
+async def _export_small_tables(tmp_path, today: str, settings) -> None:
+    """traffic_locations, tunnel_segments, model_registry → Parquet + B2 upload."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from sqlalchemy import text
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.scripts.archive.uploader import upload_file
+
+    SMALL_TABLES = ["traffic_locations", "tunnel_segments", "model_registry"]
+    year, month, day = today.split("-")
+    b2_dir = (
+        f"{settings.archive.b2_remote}/metadata"
+        f"/year={year}/month={month}/day={day}"
+    )
+
+    async with AsyncSessionLocal() as session:
+        for tbl in SMALL_TABLES:
+            try:
+                result = await session.execute(text(f"SELECT * FROM {tbl}"))  # noqa: S608
+                rows = result.fetchall()
+                cols = list(result.keys())
+                data = {c: [r[i] for r in rows] for i, c in enumerate(cols)}
+                table = pa.table(data)
+                path = tmp_path / f"{tbl}.parquet"
+                pq.write_table(table, str(path), compression="snappy")
+                await upload_file(path, b2_dir, settings.archive)
+                logger.info("backup_schema_metadata: %s → %d satır", tbl, len(rows))
+            except Exception as exc:
+                logger.error("backup_schema_metadata: %s hatası: %s", tbl, exc)
