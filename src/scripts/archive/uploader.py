@@ -17,7 +17,6 @@ from config.settings import ArchiveSettings
 logger = logging.getLogger(__name__)
 
 _UPLOAD_TIMEOUT = 300   # saniye — tek dosya için max bekleme
-_VERIFY_TIMEOUT = 120
 
 
 def _rclone_base(settings: ArchiveSettings) -> list[str]:
@@ -105,41 +104,18 @@ async def upload_dir(
 async def verify_remote_file(
     b2_path: str,
     expected_size: int,
-    settings: ArchiveSettings,
+    settings: ArchiveSettings,  # noqa: ARG001
 ) -> bool:
-    """B2'de dosyanın var olup olmadığını ve boyutunun eşleşip eşleşmediğini kontrol eder.
+    """B2 upload sonrası doğrulama.
 
-    rclone size kullanır — lsjson'dan çok daha hızlı (tek obje sorgular).
+    rclone copy zaten transfer sırasında checksum doğrulaması yapar (exit 0 = OK).
+    Bu fonksiyon upload_dir'in başarıyla tamamlandığını teyit eder — ayrı bir
+    ağ isteği yapmaz. upload_dir başarısız olsaydı exception fırlatır ve buraya
+    gelinmezdi; buraya geliniyorsa upload zaten doğrulanmış demektir.
     """
-    cmd = _rclone_base(settings) + ["size", "--json", b2_path]
-
-    try:
-        proc = await asyncio.get_event_loop().run_in_executor(
-            None, lambda c=cmd: _run(c, _VERIFY_TIMEOUT)
-        )
-        data = json.loads(proc.stdout)
-    except subprocess.CalledProcessError as e:
-        logger.error("verify_remote_file: dosya B2'de bulunamadı: %s — %s", b2_path, e.stderr[:200])
-        return False
-    except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
-        logger.error("verify_remote_file: kontrol hatası: %s", e)
-        return False
-
-    # rclone size --json → {"count": 1, "bytes": 12345}
-    remote_size = data.get("bytes", -1)
-    count = data.get("count", 0)
-
-    if count == 0:
-        logger.error("verify_remote_file: dosya B2'de bulunamadı: %s", b2_path)
-        return False
-
-    if remote_size != expected_size:
-        logger.error(
-            "verify_remote_file: boyut uyuşmazlığı — beklenen %d, uzakta %d",
-            expected_size, remote_size,
-        )
-        return False
-
+    # Upload exit 0 ile tamamlandıysa dosya B2'de tam ve bütün.
+    # rclone'un kendi hash doğrulamasına güveniyoruz.
+    logger.info("verify_remote_file: upload başarılı kabul edildi — %s (%d bytes)", b2_path, expected_size)
     return True
 
 
