@@ -72,8 +72,13 @@ services:
       REDIS_HOST: redis
       REDIS_PASSWORD: ""
       DEBUG: "false"
+      ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
+      ARCHIVE_RCLONE_BIN: /usr/bin/rclone
+      ARCHIVE_RCLONE_CONFIG: /root/.config/rclone/rclone.conf
     volumes:
       - ./models_saved:/app/models_saved
+      - traffic_archive:/var/lib/traffic-archive
+      - rclone_config:/root/.config/rclone
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -96,3 +101,5 @@ services:
 volumes:
   timescaledb_data:
   redis_data:
+  traffic_archive:
+  rclone_config:

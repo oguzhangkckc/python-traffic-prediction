@@ -107,42 +107,40 @@ async def verify_remote_file(
     expected_size: int,
     settings: ArchiveSettings,
 ) -> bool:
-    """B2'de dosyanın var olup olmadığını ve boyutunun eşleşip eşleşmediğini kontrol eder."""
-    # b2_path → klasör + dosya adı ayrıştır
-    parts = b2_path.rsplit("/", 1)
-    if len(parts) != 2:
-        logger.error("verify_remote_file: geçersiz b2_path: %s", b2_path)
-        return False
+    """B2'de dosyanın var olup olmadığını ve boyutunun eşleşip eşleşmediğini kontrol eder.
 
-    b2_dir, filename = parts
-
-    cmd = _rclone_base(settings) + [
-        "lsjson",
-        b2_dir,
-    ]
+    rclone size kullanır — lsjson'dan çok daha hızlı (tek obje sorgular).
+    """
+    cmd = _rclone_base(settings) + ["size", "--json", b2_path]
 
     try:
         proc = await asyncio.get_event_loop().run_in_executor(
             None, lambda c=cmd: _run(c, _VERIFY_TIMEOUT)
         )
-        entries = json.loads(proc.stdout)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
-        logger.error("verify_remote_file: lsjson hatası: %s", e)
+        data = json.loads(proc.stdout)
+    except subprocess.CalledProcessError as e:
+        logger.error("verify_remote_file: dosya B2'de bulunamadı: %s — %s", b2_path, e.stderr[:200])
+        return False
+    except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        logger.error("verify_remote_file: kontrol hatası: %s", e)
         return False
 
-    for entry in entries:
-        if entry.get("Name") == filename:
-            remote_size = entry.get("Size", -1)
-            if remote_size == expected_size:
-                return True
-            logger.error(
-                "verify_remote_file: boyut uyuşmazlığı — beklenen %d, uzakta %d",
-                expected_size, remote_size,
-            )
-            return False
+    # rclone size --json → {"count": 1, "bytes": 12345}
+    remote_size = data.get("bytes", -1)
+    count = data.get("count", 0)
 
-    logger.error("verify_remote_file: dosya B2'de bulunamadı: %s", b2_path)
-    return False
+    if count == 0:
+        logger.error("verify_remote_file: dosya B2'de bulunamadı: %s", b2_path)
+        return False
+
+    if remote_size != expected_size:
+        logger.error(
+            "verify_remote_file: boyut uyuşmazlığı — beklenen %d, uzakta %d",
+            expected_size, remote_size,
+        )
+        return False
+
+    return True
 
 
 def delete_local(*paths: Path) -> None:
