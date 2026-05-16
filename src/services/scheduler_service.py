@@ -10,7 +10,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from config.settings import get_settings
-from src.core.entities.models import PredictionHorizon
 from src.api.dependencies import (
     get_prediction_service,
     get_traffic_repository,
@@ -79,7 +78,7 @@ class PredictionScheduler:
                 
                 # DB'deki tüm aktif ölçüm noktalarını bul (FSM, vb.)
                 locations = await traffic_repo.get_all_active_locations()
-                horizons = self.settings.prediction.horizons # [1, 2, 3, 6, 12, 24]
+                horizons = self.settings.prediction.horizons # [1, 2, ..., 24]
                 
                 for loc in locations:
                     logger.info(f"Generating predictions for {loc.name} -> Horizons: {horizons}")

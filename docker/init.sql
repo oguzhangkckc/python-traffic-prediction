@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS predictions (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     target_time     TIMESTAMPTZ NOT NULL,
     location_id     INTEGER NOT NULL REFERENCES traffic_locations(id),
-    horizon_hours   INTEGER NOT NULL CHECK (horizon_hours IN (1, 2, 3, 6, 12, 24)),
+    horizon_hours   INTEGER NOT NULL CHECK (horizon_hours BETWEEN 1 AND 24),
     predicted_count INTEGER,
     predicted_speed FLOAT,
     density_index   FLOAT CHECK (density_index BETWEEN 0 AND 1),

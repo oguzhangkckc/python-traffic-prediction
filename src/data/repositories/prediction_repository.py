@@ -11,7 +11,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.entities.models import Prediction, PredictionHorizon
+from src.core.entities.models import Prediction
 from src.core.interfaces import IPredictionRepository
 from src.infrastructure.database.models import PredictionDB
 
@@ -28,7 +28,7 @@ class PredictionRepository(IPredictionRepository):
         db_obj = PredictionDB(
             target_time=prediction.target_time,
             location_id=prediction.location_id,
-            horizon_hours=prediction.horizon_hours.value,
+            horizon_hours=prediction.horizon_hours,
             predicted_count=prediction.predicted_count,
             predicted_speed=prediction.predicted_speed,
             density_index=prediction.density_index,
@@ -50,7 +50,7 @@ class PredictionRepository(IPredictionRepository):
             PredictionDB(
                 target_time=p.target_time,
                 location_id=p.location_id,
-                horizon_hours=p.horizon_hours.value,
+                horizon_hours=p.horizon_hours,
                 predicted_count=p.predicted_count,
                 predicted_speed=p.predicted_speed,
                 density_index=p.density_index,
@@ -67,16 +67,16 @@ class PredictionRepository(IPredictionRepository):
     async def get_latest_predictions(
         self,
         location_id: int,
-        horizon_hours: Optional[PredictionHorizon] = None,
+        horizon_hours: Optional[int] = None,
     ) -> list[Prediction]:
-        
+
         stmt = (
             select(PredictionDB)
             .where(PredictionDB.location_id == location_id)
         )
-        
+
         if horizon_hours:
-            stmt = stmt.where(PredictionDB.horizon_hours == horizon_hours.value)
+            stmt = stmt.where(PredictionDB.horizon_hours == horizon_hours)
             
         # Her horizon için en son kalemi getirecek query mantığı: 
         # TimescaleDB için en iyisi `DISTINCT ON` kullanımıdır.

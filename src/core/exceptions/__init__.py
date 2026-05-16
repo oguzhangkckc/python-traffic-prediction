@@ -60,6 +60,8 @@ class PredictionHorizonError(TrafficPredictionError):
     """Geçersiz tahmin ufku."""
 
     def __init__(self, horizon: int) -> None:
-        from src.core.entities.models import PredictionHorizon
-        valid = [h.value for h in PredictionHorizon]
-        super().__init__(f"Invalid horizon '{horizon}h'. Valid options: {valid}")
+        from src.core.entities.models import MAX_HORIZON_HOURS, MIN_HORIZON_HOURS
+        super().__init__(
+            f"Invalid horizon '{horizon}h'. Valid range: "
+            f"{MIN_HORIZON_HOURS}-{MAX_HORIZON_HOURS}."
+        )

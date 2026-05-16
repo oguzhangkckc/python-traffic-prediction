@@ -27,9 +27,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.infrastructure.database.connection import Base
 from src.core.entities.models import (
-    TrafficDirection,
-    LocationType,
-    PredictionHorizon,
+    MAX_HORIZON_HOURS,
+    MIN_HORIZON_HOURS,
 )
 
 
@@ -111,7 +110,10 @@ class PredictionDB(Base):
     __table_args__ = (
         CheckConstraint("density_index BETWEEN 0 AND 1", name="check_density_index"),
         CheckConstraint("confidence BETWEEN 0 AND 1", name="check_confidence"),
-        CheckConstraint("horizon_hours IN (1, 2, 3, 6, 12, 24)", name="check_horizon"),
+        CheckConstraint(
+            f"horizon_hours BETWEEN {MIN_HORIZON_HOURS} AND {MAX_HORIZON_HOURS}",
+            name="check_horizon",
+        ),
     )
 
 

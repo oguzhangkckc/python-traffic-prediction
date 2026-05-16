@@ -1,21 +1,16 @@
 /* eslint-disable react/prop-types */
 import { useState } from 'react'
 
-const VALID_HORIZONS = new Set([1, 2, 3, 6, 12, 24])
-
 export default function PredictionModal({ locations, preselect, onSubmit, onClose }) {
   const [location, setLocation] = useState(preselect || locations[0]?.code || '')
   const [hourInput, setHourInput] = useState('1')
 
   const hour = parseInt(hourInput, 10)
   const isValidHour = !isNaN(hour) && hour >= 1 && hour <= 24
-  const nearestHorizon = isValidHour
-    ? [...VALID_HORIZONS].reduce((a, b) => Math.abs(b - hour) < Math.abs(a - hour) ? b : a)
-    : null
 
   function handleSubmit() {
     if (!location || !isValidHour) return
-    onSubmit({ location, horizon: nearestHorizon })
+    onSubmit({ location, horizon: hour })
   }
 
   return (
@@ -52,11 +47,6 @@ export default function PredictionModal({ locations, preselect, onSubmit, onClos
               onChange={e => setHourInput(e.target.value)}
               className="hour-input"
             />
-            {isValidHour && nearestHorizon !== hour && (
-              <span className="form-hint">
-                → {nearestHorizon}. saate yuvarlanacak
-              </span>
-            )}
             {!isValidHour && hourInput !== '' && (
               <span className="form-hint error">1-24 arası girin</span>
             )}

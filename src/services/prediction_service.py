@@ -9,10 +9,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from src.core.entities.models import (
-    Prediction,
-    PredictionHorizon,
-)
+from src.core.entities.models import Prediction
 from src.core.exceptions import (
     InsufficientDataError,
     ModelNotTrainedError,
@@ -167,7 +164,7 @@ class PredictionService:
                 pred = Prediction(
                     target_time=target_time,
                     location_id=location.id,
-                    horizon_hours=PredictionHorizon(step),
+                    horizon_hours=step,
                     predicted_speed=round(speed_pred, 2),
                     density_index=density,
                     confidence=0.85,
@@ -182,11 +179,11 @@ class PredictionService:
 
         # 5. Cache'i guncelle
         for pred in predictions:
-            cache_key = self._cache.prediction_key(location_code, pred.horizon_hours.value)
+            cache_key = self._cache.prediction_key(location_code, pred.horizon_hours)
             await self._cache.set(cache_key, {**pred.model_dump(), "location_code": location_code})
 
         logger.info(
             f"{len(predictions)} tahmin uretildi: {location_code} "
-            f"(horizons={[p.horizon_hours.value for p in predictions]})"
+            f"(horizons={[p.horizon_hours for p in predictions]})"
         )
         return predictions

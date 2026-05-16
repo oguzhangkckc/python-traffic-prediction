@@ -14,7 +14,6 @@ from typing import Optional
 
 from src.core.entities.models import (
     Prediction,
-    PredictionHorizon,
     TrafficLocation,
     TrafficMeasurement,
     WeatherData,
@@ -115,7 +114,7 @@ class IPredictionRepository(ABC):
     async def get_latest_predictions(
         self,
         location_id: int,
-        horizon_hours: Optional[PredictionHorizon] = None,
+        horizon_hours: Optional[int] = None,
     ) -> list[Prediction]:
         """Her horizon için en son tahminleri getir."""
         ...

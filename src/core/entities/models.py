@@ -31,14 +31,8 @@ class LocationType(str, Enum):
     TUNNEL = "tunnel"
 
 
-class PredictionHorizon(int, Enum):
-    """Desteklenen tahmin ufukları (saat cinsinden)."""
-    H1  = 1
-    H2  = 2
-    H3  = 3
-    H6  = 6
-    H12 = 12
-    H24 = 24
+MIN_HORIZON_HOURS = 1
+MAX_HORIZON_HOURS = 24
 
 
 # ─── Location Entity ──────────────────────────────────────────────────────────
@@ -102,7 +96,7 @@ class Prediction(BaseModel):
     created_at: Optional[datetime] = None
     target_time: datetime                                    # Tahmin hedef zamanı
     location_id: int
-    horizon_hours: PredictionHorizon                        # Kaç saat ileri
+    horizon_hours: int = Field(..., ge=MIN_HORIZON_HOURS, le=MAX_HORIZON_HOURS)  # Kaç saat ileri (1-24)
     predicted_count: Optional[int] = Field(default=None, ge=0)
     predicted_speed: Optional[float] = Field(default=None, ge=0)
     density_index: float = Field(..., ge=0.0, le=1.0)       # Ana tahmin değeri

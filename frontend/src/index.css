@@ -1007,7 +1007,11 @@ html, body, #root {
   transition: color .1s, background .1s;
 }
 .admin-th:hover { background: #1e293b; color: #e2e8f0; }
-.admin-th.sorted { color: #f59e0b; background: #f59e0b08; }
+.admin-th.sorted {
+  color: #f59e0b;
+  background-color: #131820;
+  background-image: linear-gradient(#f59e0b08, #f59e0b08);
+}
 
 .admin-sort-arrow {
   font-size: 0.68rem;

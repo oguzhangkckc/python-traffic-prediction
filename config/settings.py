@@ -74,7 +74,10 @@ class PredictionSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="PREDICTION_", env_file=".env", extra="ignore")
 
-    horizons_str: str = Field(default="1,2,3,6,12,24", alias="PREDICTION_HORIZONS")
+    horizons_str: str = Field(
+        default=",".join(str(h) for h in range(1, 25)),
+        alias="PREDICTION_HORIZONS",
+    )
     schedule_cron: str = Field(default="0 * * * *")
     default_model: str = Field(default="lightgbm")
 

@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import get_prediction_repository, get_prediction_service, get_traffic_repository
 from src.infrastructure.database.connection import get_db
-from src.core.entities.models import PredictionHorizon
+from src.core.entities.models import MAX_HORIZON_HOURS, MIN_HORIZON_HOURS
 from src.core.exceptions import InsufficientDataError, ModelNotTrainedError
 from src.core.interfaces import IPredictionRepository, ITrafficRepository
 from src.infrastructure.cache.redis_manager import CacheManager, get_cache_manager
@@ -32,17 +32,19 @@ class PredictionOut(BaseModel):
     cached: bool = False
 
 
-VALID_HORIZONS = {h.value for h in PredictionHorizon}
+ALL_HORIZONS: list[int] = list(range(MIN_HORIZON_HOURS, MAX_HORIZON_HOURS + 1))
 
 
 def _validate_horizon(horizon: int | None) -> None:
-    if horizon is None or horizon in VALID_HORIZONS:
+    if horizon is None or MIN_HORIZON_HOURS <= horizon <= MAX_HORIZON_HOURS:
         return
 
-    valid = ", ".join(f"{h}h" for h in sorted(VALID_HORIZONS))
     raise HTTPException(
         status_code=422,
-        detail=f"Unsupported prediction horizon '{horizon}h'. Valid options: {valid}.",
+        detail=(
+            f"Unsupported prediction horizon '{horizon}h'. "
+            f"Valid range: {MIN_HORIZON_HOURS}-{MAX_HORIZON_HOURS}."
+        ),
     )
 
 
@@ -55,8 +57,12 @@ async def get_predictions(
     location_code: str,
     horizon: Optional[int] = Query(
         default=None,
-        description="Saat cinsinden tahmin ufku (1,2,3,6,12,24). Boş bırakırsanız hepsi gelir.",
-        enum=[1, 2, 3, 6, 12, 24],
+        description=(
+            f"Saat cinsinden tahmin ufku ({MIN_HORIZON_HOURS}-{MAX_HORIZON_HOURS}). "
+            "Boş bırakırsanız hepsi gelir."
+        ),
+        ge=MIN_HORIZON_HOURS,
+        le=MAX_HORIZON_HOURS,
     ),
     cache: CacheManager = Depends(get_cache_manager),
     prediction_service: PredictionService = Depends(get_prediction_service),
@@ -66,7 +72,7 @@ async def get_predictions(
     Eğer Cache ve DB'de yoksa, taze tahmin oluşturulur (Oluşturma kısmı zaman alabilir).
     """
     _validate_horizon(horizon)
-    horizons = [horizon] if horizon else [h.value for h in PredictionHorizon]
+    horizons = [horizon] if horizon else list(ALL_HORIZONS)
     results: list[PredictionOut] = []
     missing_horizons: list[int] = []
 
@@ -92,7 +98,7 @@ async def get_predictions(
             for fp in fresh_predictions:
                 results.append(PredictionOut(
                     location_code=location_code,
-                    horizon_hours=fp.horizon_hours.value,
+                    horizon_hours=fp.horizon_hours,
                     target_time=fp.target_time.isoformat(),
                     density_index=fp.density_index,
                     predicted_count=fp.predicted_count,
@@ -220,7 +226,7 @@ async def get_comparison(
     seen: set[str] = set()
     predicted: list[ComparisonPoint] = []
     for p in sorted(predictions, key=lambda x: x.target_time):
-        if p.horizon_hours.value != 1:
+        if p.horizon_hours != 1:
             continue
         key = p.target_time.isoformat()
         if key in seen:
