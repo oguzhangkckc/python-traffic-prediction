@@ -20,6 +20,8 @@ export default function App() {
   const [loading, setLoading]       = useState(false)
   const [viewMode, setViewMode]     = useState('live') // 'live' | 'prediction'
   const [sunTheme, setSunTheme]     = useState(() => getIstanbulSunTheme())
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
+  const [mobileMapControlsNode, setMobileMapControlsNode] = useState(null)
 
   // API sağlık + lokasyonlar + marker renkleri
   useEffect(() => {
@@ -33,6 +35,24 @@ export default function App() {
 
     const intervalId = setInterval(syncTheme, 60 * 1000)
     return () => clearInterval(intervalId)
+  }, [])
+
+  useEffect(() => {
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') setIsMobileMenuOpen(false)
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth > 820) setIsMobileMenuOpen(false)
+    }
+
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
   }, [])
 
   async function handleModalSubmit({ location, horizon }) {
@@ -61,7 +81,39 @@ export default function App() {
     setViewMode('live')
   }
 
+  function goToComparison() {
+    setIsMobileMenuOpen(false)
+    setPage('comparison')
+  }
+
+  function goToAdmin() {
+    setIsMobileMenuOpen(false)
+    setPage('admin')
+  }
+
   const isOk = health?.status === 'healthy'
+
+  const headerControls = (
+    <>
+      {loading && <span className="header-loading">Tahmin üretiliyor…</span>}
+      <button
+        className="admin-back-btn header-action-btn"
+        onClick={goToComparison}
+      >
+        📊 Karşılaştır
+      </button>
+      <button
+        className="admin-back-btn header-action-btn"
+        onClick={goToAdmin}
+      >
+        Admin
+      </button>
+      <span className={`badge header-status ${isOk ? 'ok' : 'err'}`}>
+        <span className="dot" />
+        {health ? (isOk ? 'API Sağlıklı' : 'API Hatalı') : 'Bağlanıyor…'}
+      </span>
+    </>
+  )
 
   // ── Comparison page ───────────────────────────────────────────────────────
   if (page === 'comparison') {
@@ -103,28 +155,50 @@ export default function App() {
       {/* Header */}
       <div className="header">
         <h1>İstanbul <span>Trafik Tahmin</span></h1>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          {loading && <span style={{ fontSize: '0.8rem', color: '#60a5fa' }}>Tahmin üretiliyor…</span>}
-          <button
-            className="admin-back-btn"
-            onClick={() => setPage('comparison')}
-            style={{ fontSize: '0.75rem', padding: '4px 10px' }}
-          >
-            📊 Karşılaştır
-          </button>
-          <button
-            className="admin-back-btn"
-            onClick={() => setPage('admin')}
-            style={{ fontSize: '0.75rem', padding: '4px 10px' }}
-          >
-            Admin
-          </button>
-          <span className={`badge ${isOk ? 'ok' : 'err'}`}>
-            <span className="dot" />
-            {health ? (isOk ? 'API Sağlıklı' : 'API Hatalı') : 'Bağlanıyor…'}
-          </span>
+        <button
+          type="button"
+          className={`mobile-menu-btn${isMobileMenuOpen ? ' open' : ''}`}
+          aria-label={isMobileMenuOpen ? 'Menüyü kapat' : 'Menüyü aç'}
+          aria-expanded={isMobileMenuOpen}
+          aria-controls="mobile-header-drawer"
+          onClick={() => setIsMobileMenuOpen(open => !open)}
+        >
+          <span />
+          <span />
+          <span />
+        </button>
+        <div className="header-actions">
+          {headerControls}
         </div>
       </div>
+
+      {isMobileMenuOpen && (
+        <div
+          className="mobile-menu-overlay"
+          onClick={() => setIsMobileMenuOpen(false)}
+        >
+          <aside
+            id="mobile-header-drawer"
+            className="mobile-menu-drawer"
+            onClick={event => event.stopPropagation()}
+          >
+            <div className="mobile-menu-head">
+              <strong>Menü</strong>
+              <button
+                type="button"
+                className="mobile-menu-close"
+                onClick={() => setIsMobileMenuOpen(false)}
+              >
+                Kapat
+              </button>
+            </div>
+            <div className="mobile-menu-content">
+              {headerControls}
+              <div ref={setMobileMapControlsNode} className="mobile-menu-map-controls" />
+            </div>
+          </aside>
+        </div>
+      )}
 
       {/* Harita + yan panel */}
       <div className="map-layout">
@@ -141,6 +215,7 @@ export default function App() {
             themeMode={sunTheme.mode}
             sunThemeLabel={sunTheme.label}
             sunsetLabel={sunTheme.sunsetLabel}
+            mobileControlsTargetNode={mobileMapControlsNode}
           />
           {/* Floating buton */}
           <button

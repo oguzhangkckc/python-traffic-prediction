@@ -1,5 +1,6 @@
 /* eslint-disable react/prop-types */
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { createPortal } from 'react-dom'
 import { MapContainer, TileLayer, GeoJSON } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
@@ -76,10 +77,11 @@ function buildGeoJSON(geoMap, trafficMap) {
   return { type: 'FeatureCollection', features }
 }
 
-export default function TrafficMap({ viewMode, predResult, onViewModeChange, themeMode, sunThemeLabel, sunsetLabel }) {
+export default function TrafficMap({ viewMode, predResult, onViewModeChange, themeMode, sunThemeLabel, sunsetLabel, mobileControlsTargetNode }) {
   const automaticLayer = getAutomaticLayerForMode(themeMode)
   const [activeLayer, setActiveLayer]   = useState(() => automaticLayer)
   const [isLayerPinned, setIsLayerPinned] = useState(false)
+  const [isLegendOpen, setIsLegendOpen] = useState(true)
   const [geojson, setGeojson]           = useState(null)
   const [geojsonKey, setGeojsonKey]     = useState(0)
   const [updatedAt, setUpdatedAt]       = useState(null)
@@ -250,6 +252,79 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
     leafletLayer.on('mouseout',  () => { if (!isPredSegment) leafletLayer.setStyle(styleFeature(feature)) })
   }
 
+  function renderLayerSwitcher(placement) {
+    const wrapperClass = placement === 'drawer'
+      ? 'layer-switcher drawer-control'
+      : 'layer-switcher map-control'
+
+    return (
+      <div className={wrapperClass}>
+        {Object.entries(LAYERS).map(([key, l]) => (
+          <button
+            key={key}
+            className={`layer-btn${activeLayer === key ? ' active' : ''}`}
+            onClick={() => {
+              setActiveLayer(key)
+              setIsLayerPinned(key !== automaticLayer)
+            }}
+          >
+            {l.label}
+          </button>
+        ))}
+      </div>
+    )
+  }
+
+  function renderLegend(placement) {
+    const legendBodyId = `traffic-legend-body-${placement}`
+    const wrapperClass = placement === 'drawer'
+      ? `legend drawer-control${isLegendOpen ? '' : ' collapsed'}`
+      : `legend map-control${isLegendOpen ? '' : ' collapsed'}`
+
+    return (
+      <div className={wrapperClass}>
+        <button
+          type="button"
+          className="legend-toggle"
+          aria-expanded={isLegendOpen}
+          aria-controls={legendBodyId}
+          onClick={() => setIsLegendOpen(open => !open)}
+        >
+          <span className="legend-title">Trafik Durumu</span>
+          <span className="legend-toggle-label">{isLegendOpen ? 'Gizle' : 'Göster'}</span>
+        </button>
+
+        {isLegendOpen && (
+          <div id={legendBodyId} className="legend-body">
+            <div className="legend-row"><span className="legend-dot" style={{ background: '#22c55e' }} />Açık</div>
+            <div className="legend-row"><span className="legend-dot" style={{ background: '#a3e635' }} />Akıcı</div>
+            <div className="legend-row"><span className="legend-dot" style={{ background: '#f97316' }} />Yoğun</div>
+            <div className="legend-row"><span className="legend-dot" style={{ background: '#dc2626' }} />Çok Yoğun</div>
+            <div className="legend-row"><span className="legend-dot" style={{ background: '#475569' }} />Veri Yok</div>
+            {updatedAt && (
+              <div className="legend-updated">
+                🕐 {updatedAt.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
+              </div>
+            )}
+            <div className="legend-updated">
+              🌇 {sunThemeLabel} modu · Gün batımı {sunsetLabel}
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const mobileDrawerControls = mobileControlsTargetNode
+    ? createPortal(
+      <div className="mobile-map-controls-panel">
+        {renderLayerSwitcher('drawer')}
+        {renderLegend('drawer')}
+      </div>,
+      mobileControlsTargetNode,
+    )
+    : null
+
   return (
     <MapContainer
       center={ISTANBUL_CENTER}
@@ -269,36 +344,9 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
         />
       )}
 
-      <div className="layer-switcher">
-        {Object.entries(LAYERS).map(([key, l]) => (
-          <button
-            key={key}
-            className={`layer-btn${activeLayer === key ? ' active' : ''}`}
-            onClick={() => {
-              setActiveLayer(key)
-              setIsLayerPinned(key !== automaticLayer)
-            }}
-          >
-            {l.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="legend">
-        <div className="legend-row"><span className="legend-dot" style={{ background: '#22c55e' }} />Açık</div>
-        <div className="legend-row"><span className="legend-dot" style={{ background: '#a3e635' }} />Akıcı</div>
-        <div className="legend-row"><span className="legend-dot" style={{ background: '#f97316' }} />Yoğun</div>
-        <div className="legend-row"><span className="legend-dot" style={{ background: '#dc2626' }} />Çok Yoğun</div>
-        <div className="legend-row"><span className="legend-dot" style={{ background: '#475569' }} />Veri Yok</div>
-        {updatedAt && (
-          <div className="legend-updated">
-            🕐 {updatedAt.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
-          </div>
-        )}
-        <div className="legend-updated">
-          🌇 {sunThemeLabel} modu · Gün batımı {sunsetLabel}
-        </div>
-      </div>
+      {renderLayerSwitcher('map')}
+      {renderLegend('map')}
+      {mobileDrawerControls}
 
       {predResult && (
         <div className="mode-toggle">
