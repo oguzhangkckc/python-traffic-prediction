@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from typing import Callable
 
 import pandas as pd
 
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 MAX_SPEED = 120.0
 HISTORY_HOURS = 168
 
+# Her location_code için (model, feature_engineer) döndüren callable.
+ModelLoader = Callable[[str], tuple[ITrafficModel, TrafficFeatureEngineer]]
+
 
 class PredictionService:
     """
@@ -43,17 +47,18 @@ class PredictionService:
         weather_repo: IWeatherRepository,
         prediction_repo: IPredictionRepository,
         weather_client: IWeatherClient,
-        model: ITrafficModel,
         cache: CacheManager,
-        feature_engineer: TrafficFeatureEngineer | None = None,
+        model_loader: ModelLoader | None = None,
     ) -> None:
         self._traffic_repo = traffic_repo
         self._weather_repo = weather_repo
         self._prediction_repo = prediction_repo
         self._weather_client = weather_client
-        self._model = model
         self._cache = cache
-        self._feature_engineer = feature_engineer or TrafficFeatureEngineer()
+        if model_loader is None:
+            from src.services.model_loader import load_model_for_location
+            model_loader = load_model_for_location
+        self._load_model = model_loader
 
     async def generate_predictions_for_location(
         self, location_code: str, horizons: list[int]
@@ -65,6 +70,11 @@ class PredictionService:
         location = await self._traffic_repo.get_location_by_code(location_code)
         if not location or not location.id:
             raise ValueError(f"Location {location_code} not found.")
+
+        try:
+            model, feature_engineer = self._load_model(location_code)
+        except FileNotFoundError as e:
+            raise ModelNotTrainedError(location_code) from e
 
         # 1. Son 168 saatlik trafik verisini cek (lag feature'lar icin)
         from datetime import timezone as _tz
@@ -141,7 +151,7 @@ class PredictionService:
             weather = weather_forecasts.get(target_time, {})
             holiday = is_holiday(target_time)
 
-            X_row = self._feature_engineer.make_prediction_row(
+            X_row = feature_engineer.make_prediction_row(
                 ts=target_time,
                 y_history=y_rec,
                 weather=weather,
@@ -149,11 +159,11 @@ class PredictionService:
             )
 
             try:
-                speed_pred = self._model.predict(X_row)[0]
+                speed_pred = model.predict(X_row)[0]
                 speed_pred = max(0.0, speed_pred)
             except Exception as e:
-                logger.error(f"Tahmin hatasi (step={step}): {e}")
-                raise ModelNotTrainedError(self._model.name) from e
+                logger.error(f"Tahmin hatasi (step={step}, loc={location_code}): {e}")
+                raise ModelNotTrainedError(location_code) from e
 
             # Recursive feedback
             y_rec[target_time] = speed_pred
@@ -168,8 +178,8 @@ class PredictionService:
                     predicted_speed=round(speed_pred, 2),
                     density_index=density,
                     confidence=0.85,
-                    model_name=self._model.name,
-                    model_version=self._model.version,
+                    model_name=model.name,
+                    model_version=model.version,
                     features_used=X_row.iloc[0].to_dict(),
                 )
                 predictions.append(pred)

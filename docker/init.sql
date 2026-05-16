@@ -13,10 +13,26 @@ CREATE TABLE IF NOT EXISTS traffic_locations (
     created_at  TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Başlangıç verisi: FSM Boğaz Köprüsü
+-- Başlangıç verisi: IBB dedektör noktaları (her dedektör için gidiş + dönüş ayrı kayıt)
 INSERT INTO traffic_locations (name, code, lat, lon, type) VALUES
-    ('FSM Boğaz Köprüsü - Avrupa Girişi', 'FSM_AVRUPA', 41.0879, 29.0544, 'bridge'),
-    ('FSM Boğaz Köprüsü - Anadolu Girişi', 'FSM_ANADOLU', 41.0743, 29.0606, 'bridge')
+    -- FSM Avrupa Girişi (det=90)
+    ('FSM Avrupa Girişi - Gidiş',              'FSM_AVRUPA',                 41.0879, 29.0544, 'bridge'),
+    ('FSM Avrupa Girişi - Dönüş',              'FSM_AVRUPA_DONUS',           41.0879, 29.0544, 'bridge'),
+    -- D100 15 Temmuz Şehitler Köprüsü Avrupa Girişi (det=60)
+    ('D100 15 Temmuz Köprüsü Avrupa - Gidiş',  'D100_15TEMMUZ_AVRUPA',       41.0419, 29.0344, 'bridge'),
+    ('D100 15 Temmuz Köprüsü Avrupa - Dönüş',  'D100_15TEMMUZ_AVRUPA_DONUS', 41.0419, 29.0344, 'bridge'),
+    -- D100 Kartal Kavşağı (det=558)
+    ('D100 Kartal Kavşağı - Gidiş',            'D100_KARTAL',                40.9100, 29.1908, 'highway'),
+    ('D100 Kartal Kavşağı - Dönüş',            'D100_KARTAL_DONUS',          40.9100, 29.1908, 'highway'),
+    -- D100 Kozyatağı (det=499)
+    ('D100 Kozyatağı - Gidiş',                 'D100_KOZYATAGI',             40.9772, 29.1042, 'highway'),
+    ('D100 Kozyatağı - Dönüş',                 'D100_KOZYATAGI_DONUS',       40.9772, 29.1042, 'highway'),
+    -- Kumkapı Sahil (det=188)
+    ('Kumkapı Sahil - Gidiş',                  'KUMKAPI',                    41.0030, 28.9710, 'highway'),
+    ('Kumkapı Sahil - Dönüş',                  'KUMKAPI_DONUS',              41.0030, 28.9710, 'highway'),
+    -- Çağlayan SSK (det=529)
+    ('Çağlayan SSK - Gidiş',                   'CAGLAYAN',                   41.0699, 28.9710, 'intersection'),
+    ('Çağlayan SSK - Dönüş',                   'CAGLAYAN_DONUS',             41.0699, 28.9710, 'intersection')
 ON CONFLICT (code) DO NOTHING;
 
 -- ─── Trafik Ölçümleri (TimescaleDB Hypertable) ────────────────────────────────
@@ -31,8 +47,11 @@ CREATE TABLE IF NOT EXISTS traffic_measurements (
 );
 
 SELECT create_hypertable('traffic_measurements', 'time', if_not_exists => TRUE);
-CREATE INDEX IF NOT EXISTS idx_traffic_location_time 
+CREATE INDEX IF NOT EXISTS idx_traffic_location_time
     ON traffic_measurements (location_id, time DESC);
+-- Idempotent seed/insert için (1 location_id → 1 ölçüm/saat). Hypertable şartı: time partition kolonu dahil.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_traffic_measurements_time_loc
+    ON traffic_measurements (time, location_id);
 
 -- ─── Hava Durumu Verileri ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS weather_data (
@@ -49,8 +68,11 @@ CREATE TABLE IF NOT EXISTS weather_data (
 );
 
 SELECT create_hypertable('weather_data', 'time', if_not_exists => TRUE);
-CREATE INDEX IF NOT EXISTS idx_weather_location_time 
+CREATE INDEX IF NOT EXISTS idx_weather_location_time
     ON weather_data (location_id, time DESC);
+-- collect_weather cron'u aynı saat için tekrar tekrar forecast yazıyor; upsert için unique.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_weather_data_time_loc_forecast
+    ON weather_data (time, location_id, is_forecast);
 
 -- ─── Tahmin Sonuçları ─────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS predictions (

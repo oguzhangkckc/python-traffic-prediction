@@ -168,10 +168,23 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
     return { color, weight: isPred ? 2 : 3, opacity: isPred ? 0.22 : 0.85 }
   }, [viewMode, predResult, predSegmentId])
 
+  // Hover handler'ları onEachFeature'da stale closure yakalıyor → ref ile her zaman güncel oku
+  const viewModeRef    = useRef(viewMode)
+  const styleFeatureRef = useRef(styleFeature)
+  useEffect(() => { viewModeRef.current = viewMode }, [viewMode])
+  useEffect(() => { styleFeatureRef.current = styleFeature }, [styleFeature])
+
   useEffect(() => {
     if (!geojsonRef.current) return
     geojsonRef.current.setStyle(styleFeature)
   }, [styleFeature])
+
+  // viewMode / tahmin değişince GeoJSON'u remount et: onEachFeature yeniden çalışıp
+  // her segmentin popup'ını güncel state ile bind eder (yoksa stale closure ile canlı
+  // popup açılıyor, dakikalık loadTraffic tikini bekleniyor).
+  useEffect(() => {
+    setGeojsonKey(k => k + 1)
+  }, [viewMode, predResult])
 
   // Container boyutu değişince (DevTools açma/kapama vb.) haritayı yeniden boyutlandır
   useEffect(() => {
@@ -248,8 +261,15 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
       `)
     }
 
-    leafletLayer.on('mouseover', () => { if (!isPredSegment) leafletLayer.setStyle({ weight: 5, opacity: 1 }) })
-    leafletLayer.on('mouseout',  () => { if (!isPredSegment) leafletLayer.setStyle(styleFeature(feature)) })
+    leafletLayer.on('mouseover', () => {
+      // Tahmin modunda hiçbir segment hover'da değişmesin (canlı veri parlamasın, tahmin sönmesin)
+      if (viewModeRef.current === 'prediction') return
+      leafletLayer.setStyle({ weight: 5, opacity: 1 })
+    })
+    leafletLayer.on('mouseout', () => {
+      if (viewModeRef.current === 'prediction') return
+      leafletLayer.setStyle(styleFeatureRef.current(feature))
+    })
   }
 
   function renderLayerSwitcher(placement) {

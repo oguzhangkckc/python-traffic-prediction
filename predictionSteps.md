@@ -18,10 +18,10 @@ Bu doküman, **FSM Köprüsü Avrupa Girişi** (`location_code = FSM_AVRUPA`) no
 └─────────────────────┘    └─────────────────────┘    └──────────────────────┘
 ```
 
-- **Hedef değişken (target):** `GIDISHIZ` — saatlik ortalama hız (km/h).
-- **Lokasyon:** `FSM_AVRUPA` (id=1) — DEDEKTOR id = 90, lat=41.0879, lon=29.0544.
-- **Tahmin ufukları (horizons):** 1h, 2h, 3h, 6h, 12h, 24h ileri.
-- **En iyi model:** LightGBM (RMSE ≈ 8.02, R² ≈ 0.928 — `GIDENARACSAYISI` feature'ı ile).
+- **Hedef değişken (target):** `GIDISHIZ` (gidiş yönü için) veya `DONUSHIZ` (dönüş yönü için) — saatlik ortalama hız (km/h). Her iki kolon da pipeline tarafından **target = `GIDISHIZ`** kolon adıyla normalize edilir (bkz. [Bölüm 12](#12-çoklu-lokasyon--gidiş-dönüş-pipelineı)).
+- **Lokasyonlar:** 6 dedektör × 2 yön = **12 aktif (lokasyon, yön)** kombinasyonu. Detaylı liste [Bölüm 12.1](#121-desteklenen-lokasyonlar)'de.
+- **Tahmin ufukları (horizons):** 1h – 24h arası tüm tam saatler (her saat için ayrı kayıt).
+- **En iyi model:** LightGBM. Bu doküman'ın ana örneği `FSM_AVRUPA` (dedektör 90, gidiş yönü, lat=41.0879, lon=29.0544).
 
 ---
 
@@ -364,3 +364,183 @@ curl http://localhost:8000/api/v1/predictions/FSM_AVRUPA/comparison
 6. **Model değiştirilebilirlik:** `PREDICTION_DEFAULT_MODEL=ensemble` yapıldığında ek bir kod değişikliği gerekmez — `ModelFactory` + `glob` pattern'i ilgili dizini bulur.
 7. **MAX_SPEED=120 sabiti:** [PredictionService](src/services/prediction_service.py#L33) içinde tanımlı; density hesabını shape'ler. FSM köprüsü için saha gözlemiyle seçilmiş bir referans hız.
 8. **`features_used` JSONB:** Her tahmin kaydı, hangi feature değerleriyle üretildiğini saklar — bu sayede sonradan debugging / drift analizi yapmak mümkündür.
+
+---
+
+## 12. Çoklu Lokasyon + Gidiş/Dönüş Pipeline'ı
+
+İlk 11 bölüm `FSM_AVRUPA` (gidiş) örneği üzerinden anlatılır. Aynı pipeline 6 dedektör × 2 yön = **12 (lokasyon, yön)** için parametrik olarak çalışır. Bu bölüm tek lokasyon ile çoklu lokasyon arasındaki farkları ve eklenen otomasyon araçlarını özetler.
+
+### 12.1 Desteklenen lokasyonlar
+
+[docker/init.sql](docker/init.sql) ve [migrations/versions/0008_add_multi_location_seed.py](migrations/versions/0008_add_multi_location_seed.py) `traffic_locations` tablosuna aşağıdaki 12 kaydı ekler:
+
+| ID | Dedektör (DEDEKTOR) | Yön | `location_code` | Lat | Lon |
+|---:|---------------------|-----|-----------------|----:|----:|
+|  1 | 90 — FSM Avrupa Girişi | gidiş | `FSM_AVRUPA` | 41.0879 | 29.0544 |
+|  3 | 90 — FSM Avrupa Girişi | dönüş | `FSM_AVRUPA_DONUS` | 41.0879 | 29.0544 |
+|  4 | 60 — D100 15 Temmuz Avrupa | gidiş | `D100_15TEMMUZ_AVRUPA` | 41.0419 | 29.0344 |
+|  5 | 60 — D100 15 Temmuz Avrupa | dönüş | `D100_15TEMMUZ_AVRUPA_DONUS` | 41.0419 | 29.0344 |
+|  6 | 558 — D100 Kartal Kavşağı | gidiş | `D100_KARTAL` | 40.9100 | 29.1908 |
+|  7 | 558 — D100 Kartal Kavşağı | dönüş | `D100_KARTAL_DONUS` | 40.9100 | 29.1908 |
+|  8 | 499 — D100 Kozyatağı | gidiş | `D100_KOZYATAGI` | 40.9772 | 29.1042 |
+|  9 | 499 — D100 Kozyatağı | dönüş | `D100_KOZYATAGI_DONUS` | 40.9772 | 29.1042 |
+| 10 | 188 — Kumkapı Sahil | gidiş | `KUMKAPI` | 41.0030 | 28.9710 |
+| 11 | 188 — Kumkapı Sahil | dönüş | `KUMKAPI_DONUS` | 41.0030 | 28.9710 |
+| 12 | 529 — Çağlayan SSK | gidiş | `CAGLAYAN` | 41.0699 | 28.9710 |
+| 13 | 529 — Çağlayan SSK | dönüş | `CAGLAYAN_DONUS` | 41.0699 | 28.9710 |
+
+> ID=2 olan `FSM_ANADOLU` ham CSV'de dedektör karşılığı bulunmadığı için `is_active = FALSE` olarak işaretlidir; runtime'da kullanılmaz.
+
+**Yön kolonu (`traffic_measurements.direction`):**
+- Köprü dedektörleri (FSM, 15 Temmuz): `avrupa_to_anadolu` (gidiş) / `anadolu_to_avrupa` (dönüş).
+- Karayolu/kavşak dedektörleri: `gidis` / `donus`.
+
+### 12.2 Parametrik preprocessing — [src/scripts/preprocess_locations.py](src/scripts/preprocess_locations.py)
+
+Notebook'taki 7 adımı (kolon seç, araç sayısı türet, dedektör filtrele, Open-Meteo Archive'den hava, haftanın günü, tatil flag'i) tek bir parametrik script halinde kodlar. Ham CSV ([datasets_for_preprocessing/01_fsm_veritalebi.csv](datasets_for_preprocessing/01_fsm_veritalebi.csv)) → per-location preprocessed CSV.
+
+**Yön mantığı:**
+
+| Yön | Hız kolonu (`GIDISHIZ` olarak yazılır) | Araç sayısı (`GIDENARACSAYISI`) |
+|-----|----------------------------------------|----------------------------------|
+| `gidis` | `GIDISHIZ` ham kolonu | `GUAT + GKAT` |
+| `donus` | `DONUSHIZ` ham kolonu | `DUAT + DKAT` |
+
+> **Önemli:** Her CSV'de target kolon adı `GIDISHIZ` olarak normalize edilir (yön ne olursa olsun). Bu sayede `TrafficFeatureEngineer` yön farkına duyarsız tek bir kod yolundan çalışır.
+
+**Hava verisi cache'i:** Aynı dedektörün gidiş ve dönüş CSV'leri aynı lat/lon'a sahiptir; Open-Meteo Archive çağrısı `datasets_for_preprocessing/weather_cache/weather_{lat}_{lon}_{start}_{end}.csv` altında cache'lenir, dolayısıyla 12 lokasyon için sadece **6 ağ çağrısı** yapılır.
+
+**Çıktı dizini:** [datasets_for_preprocessing/locations/](datasets_for_preprocessing/locations/) altında her `location_code` için lowercased CSV (örn. `fsm_avrupa.csv`, `kumkapi_donus.csv`).
+
+**Kullanım:**
+
+```bash
+# Tek (dedektör, yön)
+python -m src.scripts.preprocess_locations --detector-id 188 --direction donus
+
+# Hepsi (12 CSV)
+python -m src.scripts.preprocess_locations --all
+```
+
+### 12.3 Çoklu lokasyon seed'i — [src/scripts/seed_data.py](src/scripts/seed_data.py)
+
+`LOCATION_REGISTRY` map'i her `location_code` → `(csv_filename, direction_label)` ilişkisini sabitler. Tek script tüm lokasyonları işleyebilir:
+
+```bash
+# Tek lokasyon
+python -m src.scripts.seed_data --location D100_KARTAL_DONUS
+# (csv-path verilmezse registry'den çözer)
+
+# Hepsi (12 lokasyon)
+python -m src.scripts.seed_data --all
+```
+
+> **Idempotency:** Migration 0009 ile `traffic_measurements`'a `UNIQUE (time, location_id)` ve `weather_data`'ya `UNIQUE (time, location_id, is_forecast)` index'leri eklendi. Seed komutları `ON CONFLICT DO NOTHING` kullanır → **aynı seed birden fazla kez çalıştırılsa bile satır duplicate olmaz**. `collect_weather` cron'u da `WeatherRepository.save_weather_bulk` üzerinden upsert eder (forecast satırlarında yeni `fetched_at` ile değerleri günceller).
+
+### 12.4 Toplu eğitim
+
+`src/scripts/train_model.py` zaten `--location` parametriktir; 12 lokasyonun hepsini sıralı eğitmek için basit bir shell loop yeterli:
+
+```bash
+for code in \
+  FSM_AVRUPA FSM_AVRUPA_DONUS \
+  D100_15TEMMUZ_AVRUPA D100_15TEMMUZ_AVRUPA_DONUS \
+  D100_KARTAL D100_KARTAL_DONUS \
+  D100_KOZYATAGI D100_KOZYATAGI_DONUS \
+  KUMKAPI KUMKAPI_DONUS \
+  CAGLAYAN CAGLAYAN_DONUS; do
+    csv="datasets_for_preprocessing/locations/$(echo "$code" | tr '[:upper:]' '[:lower:]').csv"
+    python -m src.scripts.train_model --model lightgbm --version 1.0.0 \
+      --location "$code" --csv-path "$csv"
+done
+```
+
+Her eğitim için `models_saved/lightgbm/lightgbm_<code>_<version>.lgbm.joblib` artefaktı + `..._features.joblib` state dosyası yazılır ve `model_registry` tablosunda aktif kayıt güncellenir (önceki aktif model `is_active = FALSE` olur).
+
+### 12.5 İlk eğitim sonuçları (LightGBM v1.0.0, 19 feature, GIDENARACSAYISI dahil değil)
+
+| Lokasyon | RMSE | MAE | R² | Yorum |
+|----------|-----:|----:|---:|-------|
+| `FSM_AVRUPA`                 | 8.39 | — | **0.914** | Köprü gidiş — en iyi |
+| `FSM_AVRUPA_DONUS`           | 7.53 | — | 0.802 | Köprü dönüş |
+| `D100_15TEMMUZ_AVRUPA`       | 8.72 | — | 0.851 | Köprü gidiş |
+| `D100_15TEMMUZ_AVRUPA_DONUS` | 9.11 | — | 0.693 | Köprü dönüş — en düşük R² (köprüler arasında) |
+| `D100_KARTAL`                | 8.37 | — | 0.716 | Otoyol gidiş |
+| `D100_KARTAL_DONUS`          | 4.57 | — | 0.864 | Otoyol dönüş — düşük RMSE, sıkışmaya yatkın |
+| `D100_KOZYATAGI`             | 8.54 | — | 0.875 | Otoyol gidiş |
+| `D100_KOZYATAGI_DONUS`       | 5.47 | — | **0.896** | Otoyol dönüş — en iyi (köprü dışı) |
+| `KUMKAPI`                    | 5.45 | — | 0.225 | Sahil yolu — düşük R², hız varyansı küçük, model neredeyse ortalama tahmin ediyor |
+| `KUMKAPI_DONUS`              | 3.30 | — | 0.241 | Aynı şekilde düşük R² |
+| `CAGLAYAN`                   | 8.92 | — | 0.705 | Kavşak gidiş |
+| `CAGLAYAN_DONUS`             | 6.60 | — | 0.844 | Kavşak dönüş |
+
+> **Not — Kumkapı düşük R²:** R² varyans açıklama oranıdır; Kumkapı'da hız aralığı dar ve büyük ölçüde sabit (sahil yolu), dolayısıyla "saatlik ortalamayı tahmin et" baseline'ına yakın bir model her durumda düşük R² verecektir. RMSE değerleri (5.4 / 3.3 km/h) tahmin kalitesinin pratikte iyi olduğunu gösterir — R² tek başına yanıltıcı olabilir.
+
+### 12.6 Uçtan uca tekrarlanabilir çalıştırma (tüm lokasyonlar)
+
+```bash
+# 1) DB + Redis
+cd docker && docker compose -f docker-compose.dev.yml up -d && cd ..
+
+# 2) Migration (yeni lokasyonları seed eder)
+alembic upgrade head
+
+# 3) 12 lokasyon için preprocessed CSV üret
+python -m src.scripts.preprocess_locations --all
+
+# 4) 12 lokasyon TimescaleDB seed
+python -m src.scripts.seed_data --all
+
+# 5) 12 lokasyon için LightGBM eğit (yukarıdaki bash loop)
+# ... yukarıdaki for döngüsü ...
+
+# 6) Cron worker + API
+arq src.services.job_manager.UnifiedWorkerSettings
+uvicorn src.api.main:app --reload --host 0.0.0.0 --port 8000
+
+# 7) Test (örnek)
+curl http://localhost:8000/api/v1/predictions/D100_KARTAL_DONUS
+curl http://localhost:8000/api/v1/predictions/KUMKAPI/6h
+```
+
+### 12.7 Yeni dedektör ekleme rehberi
+
+1. **Koordinat bul:** Yeni dedektörün lat/lon değerini belirle.
+2. **`DETECTORS` map'ine ekle:** [src/scripts/preprocess_locations.py](src/scripts/preprocess_locations.py#L48) içindeki sözlüğe `(det_id, (code_gidis, code_donus, name, lat, lon))` tuple'ını ekle.
+3. **`LOCATION_REGISTRY` güncelle:** [src/scripts/seed_data.py](src/scripts/seed_data.py#L23) içine iki yeni satır (gidiş + dönüş).
+4. **Yeni alembic migration yaz:** `alembic revision -m "add <code> locations"` ile `traffic_locations` INSERT'leri (lat/lon + tip).
+5. Sırayla: `alembic upgrade head` → `python -m src.scripts.preprocess_locations --all` → `python -m src.scripts.seed_data --all` → eğitim loop'u.
+
+### 12.8 Production deploy adımları
+
+GitHub Actions deploy pipeline'ı (`.github/workflows/deploy.yml`) image'ları otomatik build edip RPi5'te `docker compose up -d` çalıştırır. Ama **migration ve seed manueldir**, ek olarak:
+
+```bash
+# RPi5'te
+cd ~/projects/traffic-prediction
+
+# 1) Migration (0008: 12 lokasyon, 0009: UNIQUE indexes + forecast dedupe)
+docker compose -f docker-compose.prod.yml exec api alembic upgrade head
+
+# 2) (Opsiyonel) 11 yeni lokasyonu historical data ile seed et
+#    CSV'ler image içinde geldiyse:
+docker compose -f docker-compose.prod.yml exec api python -m src.scripts.seed_data --all
+#    Yoksa SCP ile prod sunucuya kopyala, sonra container içine bind-mount/exec
+```
+
+> **CSV gitignore notu:** `.gitignore` `*.csv` içerir; `datasets_for_preprocessing/locations/*.csv` default'ta image'a girmez. Seed yapacaksan ya `git add -f` ile commit edip image'a göm, ya da SCP ile sunucuya at.
+
+**Seed yapılmazsa ne olur?** Migration sonrası yeni 11 lokasyon `traffic_locations`'a eklenir, modeller image içindedir, fakat `traffic_measurements`'ta veri yoktur. Bu lokasyonlar için API:
+- `traffic_repo.get_measurements` boş döner → `predictions` tablosu fallback'i de boş → `latest_measurement` da yok → **HTTP 409 InsufficientDataError**.
+- Lokasyonlar `collect_segment_traffic` cron'unun beslediği `segment_traffic` tablosundan değil, `traffic_measurements`'tan okunduğu için canlı toplama da otomatik veri sağlamaz.
+
+Yani aktif tahmin üretmek istiyorsan **seed şart**. FSM_AVRUPA mevcut verisi etkilenmez.
+
+### 12.9 Önemli mimari notlar
+
+- **Yön = ayrı lokasyon:** Mimari "1 location_id → 1 model" varsayar. Aynı fiziksel dedektörün gidiş ve dönüş yönleri ayrı `location_code` (ve dolayısıyla ayrı `location_id`, ayrı model artefaktı, ayrı cache key) tutar. `traffic_measurements.direction` kolonu sadece insan-okur etikettir, sorgu/JOIN'lerde kullanılmaz.
+- **Per-location model loader:** [src/services/model_loader.py](src/services/model_loader.py) `load_model_for_location(code)` her lokasyonun kendi `lightgbm_<CODE>_<VERSION>.lgbm.joblib` dosyasını lazy-load + process-cache eder. PredictionService artık tek model değil, lokasyon başına model kullanır. Glob pattern'ı regex ile sıkılaştırıldı (KUMKAPI prefix'i KUMKAPI_DONUS ile çakışmıyor).
+- **Coğrafi yakınlık → hava verisi paylaşımı:** Aynı dedektörün iki yönü aynı koordinattadır → Open-Meteo Archive cache hit'i preprocessing süresini yarıya indirir.
+- **Recursive forecasting yön-bağımsız:** `PredictionService` `location_code` parametriktir; içerideki `make_prediction_row` + recursive lag zinciri yön farkından habersiz çalışır. Her lokasyonun kendi `feature_engineer` state'i (seasonal_mean) `models_saved/lightgbm/lightgbm_<code>_<version>_features.joblib` dosyasından yüklenir.
+- **Düşük R² ≠ kötü model:** Kumkapı gibi düşük hız varyansı olan noktalarda R² mekanik olarak düşer. Karar verirken RMSE/MAE gibi mutlak metriklere bakın.

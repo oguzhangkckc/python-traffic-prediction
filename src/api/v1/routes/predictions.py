@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import get_prediction_repository, get_prediction_service, get_traffic_repository
+from src.api.v1.routes.traffic import LOCATION_SEGMENT_MAP as _LOCATION_SEGMENT_MAP
 from src.infrastructure.database.connection import get_db
 from src.core.entities.models import MAX_HORIZON_HOURS, MIN_HORIZON_HOURS
 from src.core.exceptions import InsufficientDataError, ModelNotTrainedError
@@ -169,11 +170,7 @@ class ComparisonOut(BaseModel):
     predicted: list[ComparisonPoint]
 
 
-# location_code → segment_traffic'teki segment_id eşlemesi
-_LOCATION_SEGMENT_MAP: dict[str, int] = {
-    "FSM_AVRUPA":   472,
-    "FSM_ANADOLU":  10472,
-}
+# location_code → segment_id eşlemesi traffic.py'de tanımlı; yukarıda import edildi.
 
 
 @router.get(

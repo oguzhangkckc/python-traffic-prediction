@@ -26,7 +26,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 async def generate_predictions(ctx: dict) -> None:
     """Her saat basi tum aktif lokasyonlar icin tahmin uret."""
     from src.data.collectors.weather_collector import OpenMeteoWeatherClient
-    from src.data.preprocessors.feature_engineer import TrafficFeatureEngineer
     from src.data.repositories.prediction_repository import PredictionRepository
     from src.data.repositories.traffic_repository import TrafficRepository
     from src.data.repositories.weather_repository import WeatherRepository
@@ -44,17 +43,13 @@ async def generate_predictions(ctx: dict) -> None:
             weather_client = OpenMeteoWeatherClient(timezone=settings.weather.timezone)
             cache = await get_cache_manager()
 
-            # Aktif modeli yukle
-            model, feature_engineer = _load_active_model(settings)
-
+            # PredictionService kendi içinde per-location model loader kullanır
             prediction_service = PredictionService(
                 traffic_repo=traffic_repo,
                 weather_repo=weather_repo,
                 prediction_repo=prediction_repo,
                 weather_client=weather_client,
-                model=model,
                 cache=cache,
-                feature_engineer=feature_engineer,
             )
 
             locations = await traffic_repo.get_all_active_locations()
@@ -108,52 +103,6 @@ async def collect_weather(ctx: dict) -> None:
         except Exception as e:
             logger.error(f"collect_weather kritik hata: {e}")
             await session.rollback()
-
-
-def _load_active_model(settings):
-    """Aktif modeli ve feature engineer state'ini yukle."""
-    from src.data.preprocessors.feature_engineer import TrafficFeatureEngineer
-    from src.models.model_factory import ModelFactory
-
-    model_name = settings.prediction.default_model
-    model = ModelFactory.create(model_name)
-
-    # Model artifact'ini bul ve yukle
-    models_dir = Path(settings.app.models_dir)
-    feature_engineer = TrafficFeatureEngineer()
-
-    # Konvansiyonel dosya yolu dene
-    import glob
-
-    pattern = str(models_dir / model_name / f"{model_name}_*")
-    candidates = sorted(glob.glob(pattern), reverse=True)
-
-    model_loaded = False
-    for candidate in candidates:
-        if "_features.joblib" in candidate:
-            continue
-        try:
-            model.load(candidate)
-            model_loaded = True
-            logger.info(f"Model yuklendi: {candidate}")
-
-            # Feature engineer state'ini yukle
-            fe_path = candidate.rsplit(".", 1)[0] + "_features.joblib"
-            if not Path(fe_path).exists():
-                # Alternatif: ayni dizinde *_features.joblib ara
-                fe_candidates = glob.glob(str(Path(candidate).parent / "*_features.joblib"))
-                if fe_candidates:
-                    fe_path = fe_candidates[0]
-            if Path(fe_path).exists():
-                feature_engineer.load_state(fe_path)
-            break
-        except Exception:
-            continue
-
-    if not model_loaded:
-        logger.warning(f"Egitilmis model bulunamadi ({model_name}). Tahminler basarisiz olacak.")
-
-    return model, feature_engineer
 
 
 async def startup(ctx: dict) -> None:

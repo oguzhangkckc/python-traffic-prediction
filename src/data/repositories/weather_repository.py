@@ -9,11 +9,29 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.entities.models import WeatherData
 from src.core.interfaces import IWeatherRepository
 from src.infrastructure.database.models import WeatherDB
+
+
+# UNIQUE (time, location_id, is_forecast) — migration 0009 ile eklendi.
+# Forecast satırları cron'da sürekli yeniden çekilir → en yeni değeri yaz.
+_WEATHER_CONFLICT_COLS = ["time", "location_id", "is_forecast"]
+_WEATHER_UPDATE_COLS = (
+    "temperature", "precipitation", "snowfall",
+    "wind_speed", "visibility", "weather_code", "fetched_at",
+)
+
+
+def _weather_upsert_stmt(rows: list[dict]):
+    stmt = pg_insert(WeatherDB).values(rows)
+    return stmt.on_conflict_do_update(
+        index_elements=_WEATHER_CONFLICT_COLS,
+        set_={col: getattr(stmt.excluded, col) for col in _WEATHER_UPDATE_COLS},
+    )
 
 
 class WeatherRepository(IWeatherRepository):
@@ -24,37 +42,30 @@ class WeatherRepository(IWeatherRepository):
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    @staticmethod
+    def _row(d: WeatherData) -> dict:
+        return {
+            "time": d.time,
+            "location_id": d.location_id,
+            "temperature": d.temperature,
+            "precipitation": d.precipitation,
+            "snowfall": getattr(d, "snowfall", None),
+            "wind_speed": d.wind_speed,
+            "visibility": d.visibility,
+            "weather_code": d.weather_code,
+            "is_forecast": d.is_forecast,
+            "fetched_at": d.fetched_at,
+        }
+
     async def save_weather_data(self, data: WeatherData) -> None:
-        db_obj = WeatherDB(
-            time=data.time,
-            location_id=data.location_id,
-            temperature=data.temperature,
-            precipitation=data.precipitation,
-            wind_speed=data.wind_speed,
-            visibility=data.visibility,
-            weather_code=data.weather_code,
-            is_forecast=data.is_forecast,
-            fetched_at=data.fetched_at,
-        )
-        self._session.add(db_obj)
+        await self._session.execute(_weather_upsert_stmt([self._row(data)]))
 
     async def save_weather_bulk(self, data: list[WeatherData]) -> int:
-        db_objects = [
-            WeatherDB(
-                time=d.time,
-                location_id=d.location_id,
-                temperature=d.temperature,
-                precipitation=d.precipitation,
-                wind_speed=d.wind_speed,
-                visibility=d.visibility,
-                weather_code=d.weather_code,
-                is_forecast=d.is_forecast,
-                fetched_at=d.fetched_at,
-            )
-            for d in data
-        ]
-        self._session.add_all(db_objects)
-        return len(db_objects)
+        if not data:
+            return 0
+        rows = [self._row(d) for d in data]
+        await self._session.execute(_weather_upsert_stmt(rows))
+        return len(rows)
 
     async def get_weather_for_time(
         self,

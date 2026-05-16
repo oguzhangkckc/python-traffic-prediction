@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
+from src.api.dependencies import get_traffic_repository
+from src.core.interfaces import ITrafficRepository
 
 router = APIRouter()
 
@@ -17,26 +20,42 @@ class LocationOut(BaseModel):
     segment_id: int | None = None
 
 
-# Başlangıç için statik liste — DB entegrasyonu Faz 2'de gelecek
-LOCATIONS = [
-    LocationOut(code="FSM_AVRUPA", name="FSM Boğaz Köprüsü - Avrupa Girişi",
-                lat=41.0879, lon=29.0544, type="bridge", segment_id=472),
-    LocationOut(code="FSM_ANADOLU", name="FSM Boğaz Köprüsü - Anadolu Girişi",
-                lat=41.0743, lon=29.0606, type="bridge", segment_id=10472),
-]
+# location_code → TKM segment_traffic.segment_id
+# Sadece bilinen dedektör-segment eşlemeleri. Diğer lokasyonlar için segment_id None döner →
+# harita o yolu boyamaz, /comparison endpoint'i 'actual' verisi olmadan döner.
+LOCATION_SEGMENT_MAP: dict[str, int] = {
+    "FSM_AVRUPA":        472,    # FSM Avrupa Girişi — gidiş (Avrupa → Anadolu)
+    "FSM_AVRUPA_DONUS":  10472,  # FSM Avrupa Girişi — dönüş (Anadolu → Avrupa)
+}
+
+
+def _to_out(loc) -> LocationOut:
+    return LocationOut(
+        code=loc.code,
+        name=loc.name,
+        lat=loc.lat,
+        lon=loc.lon,
+        type=getattr(loc.type, "value", loc.type) if loc.type else "bridge",
+        segment_id=LOCATION_SEGMENT_MAP.get(loc.code),
+    )
 
 
 @router.get("/locations", response_model=list[LocationOut], summary="Tüm trafik noktaları")
-async def list_locations() -> list[LocationOut]:
-    """İzlenen tüm trafik lokasyonlarını listeler."""
-    return LOCATIONS
+async def list_locations(
+    traffic_repo: ITrafficRepository = Depends(get_traffic_repository),
+) -> list[LocationOut]:
+    """`is_active = TRUE` olan tüm lokasyonları listeler."""
+    locations = await traffic_repo.get_all_active_locations()
+    return [_to_out(loc) for loc in locations]
 
 
 @router.get("/locations/{code}", response_model=LocationOut, summary="Lokasyon detayı")
-async def get_location(code: str) -> LocationOut:
+async def get_location(
+    code: str,
+    traffic_repo: ITrafficRepository = Depends(get_traffic_repository),
+) -> LocationOut:
     """Kod ile lokasyon detaylarını döner."""
-    from fastapi import HTTPException
-    loc = next((l for l in LOCATIONS if l.code == code.upper()), None)
+    loc = await traffic_repo.get_location_by_code(code.upper())
     if not loc:
         raise HTTPException(status_code=404, detail=f"Location '{code}' not found.")
-    return loc
+    return _to_out(loc)

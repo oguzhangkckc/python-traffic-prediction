@@ -17,9 +17,11 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class TrafficDirection(str, Enum):
-    """Trafik yönü."""
+    """Trafik yönü. Köprü dedektörleri için Avrupa↔Anadolu, diğerleri için gidiş/dönüş."""
     AVRUPA_TO_ANADOLU = "avrupa_to_anadolu"
     ANADOLU_TO_AVRUPA = "anadolu_to_avrupa"
+    GIDIS = "gidis"
+    DONUS = "donus"
     BOTH = "both"
 
 

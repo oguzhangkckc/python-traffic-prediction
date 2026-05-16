@@ -62,7 +62,7 @@ function formatMinutes(minutes) {
   return `${hour}:${minute}`
 }
 
-function calculateSunsetMinutes({ year, month, day, utcOffsetMinutes }) {
+function calculateSolarTimes({ year, month, day, utcOffsetMinutes }) {
   const dayOfYear = getDayOfYear(year, month, day)
   const gamma = (2 * Math.PI / 365) * (dayOfYear - 1)
   const equationOfTime = 229.18 * (
@@ -88,7 +88,11 @@ function calculateSunsetMinutes({ year, month, day, utcOffsetMinutes }) {
   const hourAngle = Math.acos(clamp(hourAngleArgument, -1, 1))
   const hourAngleDegrees = radiansToDegrees(hourAngle)
 
-  return 720 - 4 * (ISTANBUL_LON - hourAngleDegrees) - equationOfTime + utcOffsetMinutes
+  const solarNoonLocal = 720 - 4 * ISTANBUL_LON - equationOfTime + utcOffsetMinutes
+  return {
+    sunriseMinutes: solarNoonLocal - 4 * hourAngleDegrees,
+    sunsetMinutes:  solarNoonLocal + 4 * hourAngleDegrees,
+  }
 }
 
 export function getAutomaticLayerForMode(mode) {
@@ -99,19 +103,22 @@ export function getIstanbulSunTheme(date = new Date()) {
   const zoned = getZonedParts(date)
   const utcOffsetMinutes = getTimeZoneOffsetMinutes(date)
   const nowMinutes = zoned.hour * 60 + zoned.minute + zoned.second / 60
-  const sunsetMinutes = calculateSunsetMinutes({
+  const { sunriseMinutes, sunsetMinutes } = calculateSolarTimes({
     year: zoned.year,
     month: zoned.month,
     day: zoned.day,
     utcOffsetMinutes,
   })
-  const isAfterSunset = nowMinutes >= sunsetMinutes
+  // Karanlık tema: gün doğumundan ÖNCE veya gün batımından SONRA
+  const isNight = nowMinutes < sunriseMinutes || nowMinutes >= sunsetMinutes
 
   return {
-    mode: isAfterSunset ? 'evening' : 'day',
-    label: isAfterSunset ? 'Akşam' : 'Gündüz',
+    mode: isNight ? 'evening' : 'day',
+    label: isNight ? 'Akşam' : 'Gündüz',
+    sunriseLabel: formatMinutes(sunriseMinutes),
     sunsetLabel: formatMinutes(sunsetMinutes),
     currentTimeLabel: formatMinutes(nowMinutes),
-    isAfterSunset,
+    isNight,
+    isAfterSunset: nowMinutes >= sunsetMinutes,
   }
 }

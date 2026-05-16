@@ -62,11 +62,26 @@ export default function App() {
     setPredictionError(null)
     setViewMode('live')
     try {
-      const data = await fetchPredictions(location, horizon)
-      const result = Array.isArray(data) ? data[0] : data
-      const loc = locations.find(l => l.code === location)
-      setPredResult({ result, locationName: loc?.name || location, locationCode: location, horizon, segmentId: loc?.segment_id ?? null })
-      setViewMode('prediction')
+      if (location) {
+        // Tek lokasyon: panel'i aç
+        const data = await fetchPredictions(location, horizon)
+        const result = Array.isArray(data) ? data[0] : data
+        const loc = locations.find(l => l.code === location)
+        setPredResult({ result, locationName: loc?.name || location, locationCode: location, horizon, segmentId: loc?.segment_id ?? null })
+        setViewMode('prediction')
+      } else {
+        // Tüm lokasyonlar: paralel istek at, cache + DB'yi doldur, panel açma
+        const results = await Promise.allSettled(
+          locations.map(l => fetchPredictions(l.code, horizon))
+        )
+        const failed = results.filter(r => r.status === 'rejected')
+        if (failed.length === results.length) {
+          throw new Error('Hiçbir lokasyon için tahmin üretilemedi.')
+        }
+        if (failed.length > 0) {
+          setPredictionError(`${results.length - failed.length}/${results.length} lokasyon için tahmin üretildi.`)
+        }
+      }
     } catch (e) {
       console.error(e)
       setPredictionError(e.message || 'Tahmin alınamadı.')
