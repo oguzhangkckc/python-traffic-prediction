@@ -3,18 +3,19 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { MapContainer, TileLayer, GeoJSON } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
+import { getAutomaticLayerForMode } from '../utils/istanbulSunTheme'
 
 const ISTANBUL_CENTER = [41.081, 29.057]
 const ISTANBUL_ZOOM = 14
 
 const LAYERS = {
   dark: {
-    label: '🌑 Gece',
+    label: '🌆 Akşam',
     url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
   },
   standard: {
-    label: '🗺️ Standart',
+    label: '🌤️ Gündüz',
     url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
   },
@@ -75,8 +76,10 @@ function buildGeoJSON(geoMap, trafficMap) {
   return { type: 'FeatureCollection', features }
 }
 
-export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
-  const [activeLayer, setActiveLayer]   = useState('dark')
+export default function TrafficMap({ viewMode, predResult, onViewModeChange, themeMode, sunThemeLabel, sunsetLabel }) {
+  const automaticLayer = getAutomaticLayerForMode(themeMode)
+  const [activeLayer, setActiveLayer]   = useState(() => automaticLayer)
+  const [isLayerPinned, setIsLayerPinned] = useState(false)
   const [geojson, setGeojson]           = useState(null)
   const [geojsonKey, setGeojsonKey]     = useState(0)
   const [updatedAt, setUpdatedAt]       = useState(null)
@@ -86,6 +89,10 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
 
   const geoMapRef     = useRef(new Map())
   const trafficMapRef = useRef(new Map())
+
+  useEffect(() => {
+    if (!isLayerPinned) setActiveLayer(automaticLayer)
+  }, [automaticLayer, isLayerPinned])
 
   const rebuildAndSet = useCallback(() => {
     if (geoMapRef.current.size === 0 || trafficMapRef.current.size === 0) return
@@ -189,26 +196,26 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
       const pct = Math.round((r.density_index ?? 0) * 100)
       leafletLayer.bindPopup(`
         <div style="font-family:-apple-system,sans-serif;min-width:190px">
-          <div style="font-weight:700;margin-bottom:4px;color:#f8fafc;font-size:0.9rem">📊 Tahmin</div>
-          <div style="color:#94a3b8;font-size:0.75rem;margin-bottom:10px">${predResult.locationName}</div>
+          <div style="font-weight:700;margin-bottom:4px;color:var(--popup-title);font-size:0.9rem">📊 Tahmin</div>
+          <div style="color:var(--popup-muted);font-size:0.75rem;margin-bottom:10px">${predResult.locationName}</div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-            <span style="color:#94a3b8;font-size:0.8rem">Ufuk</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Ufuk</span>
             <span style="color:#60a5fa;font-weight:600;font-size:0.8rem">${predResult.horizon} saat sonra</span>
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-            <span style="color:#94a3b8;font-size:0.8rem">Yoğunluk</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Yoğunluk</span>
             <span style="color:${color};font-weight:600;font-size:0.8rem">%${pct}</span>
           </div>
           ${r.predicted_count != null ? `
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-            <span style="color:#94a3b8;font-size:0.8rem">Araç tahmini</span>
-            <span style="color:#e2e8f0;font-size:0.8rem">${r.predicted_count}</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Araç tahmini</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${r.predicted_count}</span>
           </div>` : ''}
           <div style="display:flex;justify-content:space-between;margin-bottom:8px">
-            <span style="color:#94a3b8;font-size:0.8rem">Güven</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Güven</span>
             <span style="color:#a78bfa;font-size:0.8rem">%${Math.round((r.confidence ?? 0) * 100)}</span>
           </div>
-          <div style="height:5px;border-radius:3px;background:#0f172a;overflow:hidden">
+          <div style="height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
             <div style="height:100%;border-radius:3px;background:${color};width:${pct}%"></div>
           </div>
         </div>
@@ -217,22 +224,22 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
     } else {
       leafletLayer.bindPopup(`
         <div style="font-family:-apple-system,sans-serif;min-width:170px">
-          <div style="font-weight:700;margin-bottom:8px;color:#f8fafc;font-size:0.9rem">Segment #${segment_id}</div>
-          ${district ? `<div style="color:#94a3b8;font-size:0.78rem;margin-bottom:8px">${district}</div>` : ''}
+          <div style="font-weight:700;margin-bottom:8px;color:var(--popup-title);font-size:0.9rem">Segment #${segment_id}</div>
+          ${district ? `<div style="color:var(--popup-muted);font-size:0.78rem;margin-bottom:8px">${district}</div>` : ''}
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-            <span style="color:#94a3b8;font-size:0.8rem">Durum</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Durum</span>
             <span style="color:${color};font-weight:600;font-size:0.8rem">${label}</span>
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-            <span style="color:#94a3b8;font-size:0.8rem">Hız</span>
-            <span style="color:#e2e8f0;font-size:0.8rem">${speed}</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Hız</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${speed}</span>
           </div>
           ${data_time ? `
           <div style="display:flex;justify-content:space-between;margin-bottom:6px">
-            <span style="color:#94a3b8;font-size:0.8rem">Veri saati</span>
+            <span style="color:var(--popup-muted);font-size:0.8rem">Veri saati</span>
             <span style="color:#60a5fa;font-size:0.8rem;font-weight:600">${data_time}</span>
           </div>` : ''}
-          <div style="margin-top:4px;height:5px;border-radius:3px;background:#0f172a;overflow:hidden">
+          <div style="margin-top:4px;height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
             <div style="height:100%;border-radius:3px;background:${color};width:${congestion_class ? (congestion_class / 4) * 100 : 0}%"></div>
           </div>
         </div>
@@ -267,7 +274,10 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
           <button
             key={key}
             className={`layer-btn${activeLayer === key ? ' active' : ''}`}
-            onClick={() => setActiveLayer(key)}
+            onClick={() => {
+              setActiveLayer(key)
+              setIsLayerPinned(key !== automaticLayer)
+            }}
           >
             {l.label}
           </button>
@@ -285,6 +295,9 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange }) {
             🕐 {updatedAt.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
           </div>
         )}
+        <div className="legend-updated">
+          🌇 {sunThemeLabel} modu · Gün batımı {sunsetLabel}
+        </div>
       </div>
 
       {predResult && (

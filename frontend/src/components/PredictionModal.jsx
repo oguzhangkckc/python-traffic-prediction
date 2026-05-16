@@ -53,12 +53,12 @@ export default function PredictionModal({ locations, preselect, onSubmit, onClos
               className="hour-input"
             />
             {isValidHour && nearestHorizon !== hour && (
-              <span style={{ fontSize: '0.78rem', color: '#64748b' }}>
+              <span className="form-hint">
                 → {nearestHorizon}. saate yuvarlanacak
               </span>
             )}
             {!isValidHour && hourInput !== '' && (
-              <span style={{ fontSize: '0.78rem', color: '#f87171' }}>1-24 arası girin</span>
+              <span className="form-hint error">1-24 arası girin</span>
             )}
           </div>
         </div>

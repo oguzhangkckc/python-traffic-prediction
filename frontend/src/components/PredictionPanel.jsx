@@ -39,7 +39,7 @@ export default function PredictionPanel({ result, locationName, onClose }) {
       {/* Yoğunluk göstergesi */}
       <div className="density-ring-wrap">
         <svg viewBox="0 0 100 100" className="density-ring">
-          <circle cx="50" cy="50" r="40" fill="none" stroke="#1e293b" strokeWidth="10" />
+          <circle cx="50" cy="50" r="40" fill="none" stroke="var(--ring-track)" strokeWidth="10" />
           <circle
             cx="50" cy="50" r="40" fill="none"
             stroke={color} strokeWidth="10"

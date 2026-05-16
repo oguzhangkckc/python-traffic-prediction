@@ -6,6 +6,7 @@ import AdminLogin from './pages/AdminLogin'
 import AdminPage from './pages/AdminPage'
 import ComparisonPage from './pages/ComparisonPage'
 import { fetchHealth, fetchLocations, fetchPredictions } from './api'
+import { getIstanbulSunTheme } from './utils/istanbulSunTheme'
 
 export default function App() {
   const [page, setPage]             = useState('main') // 'main' | 'admin' | 'comparison'
@@ -18,11 +19,20 @@ export default function App() {
   const [predictionError, setPredictionError] = useState(null)
   const [loading, setLoading]       = useState(false)
   const [viewMode, setViewMode]     = useState('live') // 'live' | 'prediction'
+  const [sunTheme, setSunTheme]     = useState(() => getIstanbulSunTheme())
 
   // API sağlık + lokasyonlar + marker renkleri
   useEffect(() => {
     fetchHealth().then(setHealth).catch(() => setHealth({ status: 'error' }))
     fetchLocations().then(setLocations).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    const syncTheme = () => setSunTheme(getIstanbulSunTheme())
+    syncTheme()
+
+    const intervalId = setInterval(syncTheme, 60 * 1000)
+    return () => clearInterval(intervalId)
   }, [])
 
   async function handleModalSubmit({ location, horizon }) {
@@ -89,7 +99,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={`app theme-${sunTheme.mode}`}>
       {/* Header */}
       <div className="header">
         <h1>İstanbul <span>Trafik Tahmin</span></h1>
@@ -120,25 +130,7 @@ export default function App() {
       <div className="map-layout">
         <div className="map-wrap">
           {predictionError && (
-            <div
-              style={{
-                position: 'absolute',
-                top: 16,
-                left: '50%',
-                transform: 'translateX(-50%)',
-                zIndex: 1200,
-                maxWidth: 'min(680px, calc(100% - 32px))',
-                padding: '10px 14px',
-                borderRadius: 12,
-                background: 'rgba(127, 29, 29, 0.92)',
-                border: '1px solid rgba(248, 113, 113, 0.45)',
-                color: '#fee2e2',
-                fontSize: '0.85rem',
-                lineHeight: 1.4,
-                boxShadow: '0 12px 30px rgba(15, 23, 42, 0.28)',
-                backdropFilter: 'blur(10px)',
-              }}
-            >
+            <div className="prediction-error-banner">
               {predictionError}
             </div>
           )}
@@ -146,6 +138,9 @@ export default function App() {
             viewMode={viewMode}
             predResult={predResult}
             onViewModeChange={setViewMode}
+            themeMode={sunTheme.mode}
+            sunThemeLabel={sunTheme.label}
+            sunsetLabel={sunTheme.sunsetLabel}
           />
           {/* Floating buton */}
           <button
