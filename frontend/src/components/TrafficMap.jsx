@@ -1,7 +1,7 @@
 /* eslint-disable react/prop-types */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { MapContainer, TileLayer, GeoJSON } from 'react-leaflet'
+import { MapContainer, TileLayer, GeoJSON, Circle, CircleMarker, Popup } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
 import { getAutomaticLayerForMode } from '../utils/istanbulSunTheme'
@@ -24,6 +24,37 @@ const LAYERS = {
     label: '🛰️ Uydu',
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
     attribution: '&copy; <a href="https://www.esri.com/">Esri</a>',
+  },
+}
+
+// Segmente bağlı olmayan lokasyonlarda nokta yerine tahmin bölgesi çiziyoruz.
+// İstersek tek tek merkez/radius override edebiliyoruz.
+const DEFAULT_ZONE_RADIUS_METERS = 180
+const DEFAULT_ZONE_MARKER_OFFSETS = {
+  gidis: [0.00005, -0.00024],
+  donus: [-0.00005, 0.00024],
+}
+
+const PREDICTION_ZONE_OVERRIDES = {
+  CAGLAYAN: {
+    label: 'Çağlayan Tahmin Bölgesi',
+    center: [41.0685, 28.9785],
+    radiusMeters: 180,
+  },
+  D100_KARTAL: {
+    label: 'Kartal Tahmin Bölgesi',
+    center: [40.9060, 29.2105],
+    radiusMeters: 180,
+  },
+  D100_KOZYATAGI: {
+    label: 'Kozyatağı Tahmin Bölgesi',
+    center: [40.9809, 29.0950],
+    radiusMeters: 210,
+  },
+  KUMKAPI: {
+    label: 'Kumkapı Tahmin Bölgesi',
+    center: [41.0025, 28.9685],
+    radiusMeters: 180,
   },
 }
 
@@ -54,6 +85,82 @@ function normalizeCoordinates(coordinates) {
   return validPoints.length >= 2 ? validPoints : null
 }
 
+function getPredictionZoneKey(code) {
+  if (typeof code !== 'string') return null
+  return code.replace(/_DONUS$/, '')
+}
+
+function getPredictionDirection(code) {
+  return typeof code === 'string' && code.endsWith('_DONUS') ? 'donus' : 'gidis'
+}
+
+function getPredictionZoneLabel(entry) {
+  const raw = entry?.name || entry?.code || 'Tahmin'
+  const baseLabel = raw
+    .replace(/\s*-\s*Gidiş$/i, '')
+    .replace(/\s*-\s*Dönüş$/i, '')
+  return `${baseLabel} Tahmin Bölgesi`
+}
+
+function buildPredictionZone(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return null
+
+  const first = entries[0]
+  const key = getPredictionZoneKey(first.code)
+  if (!key) return null
+
+  const override = PREDICTION_ZONE_OVERRIDES[key] ?? {}
+  const validEntries = entries.filter(e => Number.isFinite(e.lat) && Number.isFinite(e.lon))
+  const fallbackCenter = validEntries.length > 0
+    ? [
+      validEntries.reduce((sum, e) => sum + e.lat, 0) / validEntries.length,
+      validEntries.reduce((sum, e) => sum + e.lon, 0) / validEntries.length,
+    ]
+    : null
+  const center = override.center ?? fallbackCenter
+  if (!center) return null
+
+  return {
+    key,
+    label: override.label ?? getPredictionZoneLabel(first),
+    center,
+    radiusMeters: override.radiusMeters ?? DEFAULT_ZONE_RADIUS_METERS,
+    markerOffsets: override.markerOffsets ?? DEFAULT_ZONE_MARKER_OFFSETS,
+  }
+}
+
+function buildPredictionZoneMap(entries) {
+  const groups = new Map()
+
+  for (const entry of entries) {
+    const key = getPredictionZoneKey(entry.code)
+    if (!key) continue
+    const list = groups.get(key) ?? []
+    list.push(entry)
+    groups.set(key, list)
+  }
+
+  const zones = new Map()
+  for (const [key, groupedEntries] of groups) {
+    const zone = buildPredictionZone(groupedEntries)
+    if (zone) zones.set(key, zone)
+  }
+
+  return zones
+}
+
+function getZoneMarkerCenter(entry, zone, fallbackLat, fallbackLon) {
+  if (!zone) return [fallbackLat, fallbackLon]
+
+  const direction = getPredictionDirection(entry.code)
+  const offset = zone.markerOffsets?.[direction] ?? [0, 0]
+
+  return [
+    zone.center[0] + offset[0],
+    zone.center[1] + offset[1],
+  ]
+}
+
 // geometry Map + traffic Map → GeoJSON FeatureCollection
 function buildGeoJSON(geoMap, trafficMap) {
   const features = []
@@ -77,7 +184,7 @@ function buildGeoJSON(geoMap, trafficMap) {
   return { type: 'FeatureCollection', features }
 }
 
-export default function TrafficMap({ viewMode, predResult, onViewModeChange, themeMode, sunThemeLabel, sunsetLabel, mobileControlsTargetNode }) {
+export default function TrafficMap({ viewMode, predResult, multiPredResult, onViewModeChange, themeMode, sunThemeLabel, sunsetLabel, mobileControlsTargetNode }) {
   const automaticLayer = getAutomaticLayerForMode(themeMode)
   const [activeLayer, setActiveLayer]   = useState(() => automaticLayer)
   const [isLayerPinned, setIsLayerPinned] = useState(false)
@@ -156,17 +263,27 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
   const CONGESTION_LABELS = { 1: 'Açık', 2: 'Akıcı', 3: 'Yoğun', 4: 'Çok Yoğun' }
 
   const predSegmentId = predResult?.segmentId ?? null
+  const multiBySegmentId = multiPredResult?.bySegmentId ?? null
 
   const styleFeature = useCallback((feature) => {
-    const isPred      = viewMode === 'prediction'
-    const isHighlight = isPred && predSegmentId !== null &&
-                        feature.properties.segment_id === predSegmentId
-    if (isHighlight) {
+    const isPred = viewMode === 'prediction'
+    const segId  = feature.properties.segment_id
+
+    // Tek lokasyon highlight
+    if (isPred && predSegmentId !== null && segId === predSegmentId) {
       return { color: densityColor(predResult?.result?.density_index), weight: 7, opacity: 1 }
     }
+    // Çoklu tahmin highlight'ı (tüm bilinen segment'ler)
+    if (isPred && multiBySegmentId && multiBySegmentId[segId]) {
+      return { color: densityColor(multiBySegmentId[segId].density), weight: 7, opacity: 1 }
+    }
+    // Tahmin modunda highlight olmayan canlı veri tamamen gizlensin
+    if (isPred) {
+      return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
+    }
     const color = congestionColor(feature.properties.congestion_class)
-    return { color, weight: isPred ? 2 : 3, opacity: isPred ? 0.22 : 0.85 }
-  }, [viewMode, predResult, predSegmentId])
+    return { color, weight: 3, opacity: 0.85 }
+  }, [viewMode, predResult, predSegmentId, multiBySegmentId])
 
   // Hover handler'ları onEachFeature'da stale closure yakalıyor → ref ile her zaman güncel oku
   const viewModeRef    = useRef(viewMode)
@@ -184,7 +301,7 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
   // popup açılıyor, dakikalık loadTraffic tikini bekleniyor).
   useEffect(() => {
     setGeojsonKey(k => k + 1)
-  }, [viewMode, predResult])
+  }, [viewMode, predResult, multiPredResult])
 
   // Container boyutu değişince (DevTools açma/kapama vb.) haritayı yeniden boyutlandır
   useEffect(() => {
@@ -200,9 +317,14 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
 
     const { segment_id, district, congestion_class, speed_kmh, data_time } = feature.properties
     const isPredSegment = viewMode === 'prediction' && predSegmentId === segment_id
-    const color  = isPredSegment
+    const multiPred = (viewMode === 'prediction' && multiBySegmentId)
+      ? multiBySegmentId[segment_id]
+      : null
+    const color = isPredSegment
       ? densityColor(predResult?.result?.density_index)
-      : congestionColor(congestion_class)
+      : multiPred
+        ? densityColor(multiPred.density)
+        : congestionColor(congestion_class)
     const label  = CONGESTION_LABELS[congestion_class] ?? 'Veri yok'
     const speed  = speed_kmh != null ? `~${speed_kmh.toFixed(0)} km/h` : '—'
 
@@ -236,6 +358,30 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
         </div>
       `, { autoClose: false, closeOnClick: false })
       leafletLayer.openPopup()
+    } else if (multiPred && multiPredResult) {
+      const pct = Math.round((multiPred.density ?? 0) * 100)
+      const speedTxt = multiPred.predictedSpeed != null ? `~${Math.round(multiPred.predictedSpeed)} km/h` : '—'
+      leafletLayer.bindPopup(`
+        <div style="font-family:-apple-system,sans-serif;min-width:190px">
+          <div style="font-weight:700;margin-bottom:4px;color:var(--popup-title);font-size:0.9rem">📊 Tahmin</div>
+          <div style="color:var(--popup-muted);font-size:0.75rem;margin-bottom:10px">${multiPred.name || multiPred.code}</div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Ufuk</span>
+            <span style="color:#60a5fa;font-weight:600;font-size:0.8rem">${multiPredResult.horizon} saat sonra</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Yoğunluk</span>
+            <span style="color:${color};font-weight:600;font-size:0.8rem">%${pct}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Hız tahmini</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${speedTxt}</span>
+          </div>
+          <div style="height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
+            <div style="height:100%;border-radius:3px;background:${color};width:${pct}%"></div>
+          </div>
+        </div>
+      `)
     } else {
       leafletLayer.bindPopup(`
         <div style="font-family:-apple-system,sans-serif;min-width:170px">
@@ -270,6 +416,90 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
       if (viewModeRef.current === 'prediction') return
       leafletLayer.setStyle(styleFeatureRef.current(feature))
     })
+  }
+
+  function renderPredictionZone(zone) {
+    return (
+      <Circle
+        key={`pred-zone-${zone.key}`}
+        center={zone.center}
+        radius={zone.radiusMeters}
+        pathOptions={{
+          color: '#2563eb',
+          weight: 2,
+          fillColor: '#60a5fa',
+          fillOpacity: 0.08,
+          dashArray: '6 6',
+        }}
+      >
+        <Popup>
+          <div style={{ fontFamily: '-apple-system,sans-serif', minWidth: 200 }}>
+            <div style={{ fontWeight: 700, marginBottom: 4, color: 'var(--popup-title)', fontSize: '0.9rem' }}>
+              📍 {zone.label}
+            </div>
+            <div style={{ color: 'var(--popup-muted)', fontSize: '0.8rem', lineHeight: 1.45 }}>
+              Bu alan, tahmini tek bir yol pimine değil bölgesel bir odak noktasına yerleştirir.
+            </div>
+          </div>
+        </Popup>
+      </Circle>
+    )
+  }
+
+  function renderFloatingPredictionMarker(entry, horizon, center) {
+    const pct = Math.round((entry.density ?? 0) * 100)
+    const color = densityColor(entry.density)
+    const speedTxt = entry.predictedSpeed != null ? `~${Math.round(entry.predictedSpeed)} km/h` : '—'
+    const isDonus = entry.code.endsWith('_DONUS')
+    const directionLabel = isDonus ? 'Dönüş' : 'Gidiş'
+
+    return (
+      <CircleMarker
+        key={`pred-marker-${entry.code}`}
+        center={center}
+        radius={10}
+        pathOptions={{
+          color: '#0b1220',
+          weight: 2,
+          fillColor: color,
+          fillOpacity: 0.95,
+        }}
+      >
+        <Popup>
+          <div style={{ fontFamily: '-apple-system,sans-serif', minWidth: 190 }}>
+            <div style={{ fontWeight: 700, marginBottom: 4, color: 'var(--popup-title)', fontSize: '0.9rem' }}>
+              📊 Tahmin · {directionLabel}
+            </div>
+            <div style={{ color: 'var(--popup-muted)', fontSize: '0.75rem', marginBottom: 10 }}>
+              {entry.name || entry.code}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+              <span style={{ color: 'var(--popup-muted)', fontSize: '0.8rem' }}>Ufuk</span>
+              <span style={{ color: '#60a5fa', fontWeight: 600, fontSize: '0.8rem' }}>
+                {horizon} saat sonra
+              </span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+              <span style={{ color: 'var(--popup-muted)', fontSize: '0.8rem' }}>Yoğunluk</span>
+              <span style={{ color, fontWeight: 600, fontSize: '0.8rem' }}>%{pct}</span>
+            </div>
+            {entry.predictedCount != null && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                <span style={{ color: 'var(--popup-muted)', fontSize: '0.8rem' }}>Araç tahmini</span>
+                <span style={{ color: 'var(--popup-body)', fontSize: '0.8rem' }}>{entry.predictedCount}</span>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+              <span style={{ color: 'var(--popup-muted)', fontSize: '0.8rem' }}>Hız tahmini</span>
+              <span style={{ color: 'var(--popup-body)', fontSize: '0.8rem' }}>{speedTxt}</span>
+            </div>
+            <div style={{ height: 5, borderRadius: 3, background: 'var(--popup-track)', overflow: 'hidden' }}>
+              <div style={{ height: '100%', borderRadius: 3, background: color, width: `${pct}%` }} />
+            </div>
+          </div>
+        </Popup>
+      </CircleMarker>
+    )
   }
 
   function renderLayerSwitcher(placement) {
@@ -364,11 +594,80 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
         />
       )}
 
+      {viewMode === 'prediction' && predResult && predSegmentId == null && (() => {
+        const entry = {
+          code: predResult.locationCode,
+          name: predResult.locationName,
+          lat: predResult.lat ?? null,
+          lon: predResult.lon ?? null,
+          density: predResult.result?.density_index ?? null,
+          predictedSpeed: predResult.result?.predicted_speed ?? null,
+          predictedCount: predResult.result?.predicted_count ?? null,
+        }
+        const zone = buildPredictionZone([entry])
+        if (!zone) return null
+
+        return (
+          <>
+            {renderPredictionZone(zone)}
+            {renderFloatingPredictionMarker(
+              entry,
+              predResult.horizon,
+              getZoneMarkerCenter(entry, zone, zone.center[0], zone.center[1]),
+            )}
+          </>
+        )
+      })()}
+
+      {viewMode === 'prediction' && multiPredResult && (() => {
+        const markers = multiPredResult.entries
+          .filter(e => e.segmentId == null && Number.isFinite(e.lat) && Number.isFinite(e.lon))
+        const zonesByKey = buildPredictionZoneMap(markers)
+
+        // Aynı (lat,lon)'da kaç giriş var → çakışan çiftleri simetrik kaydır
+        const groupCounts = new Map()
+        for (const e of markers) {
+          const key = `${e.lat.toFixed(4)},${e.lon.toFixed(4)}`
+          groupCounts.set(key, (groupCounts.get(key) || 0) + 1)
+        }
+        // ~70m doğu/batı offset (Istanbul enleminde 0.0008° lon ≈ 67m)
+        const OFFSET = 0.0008
+
+        return (
+          <>
+            {Array.from(zonesByKey.values()).map(zone => renderPredictionZone(zone))}
+            {markers.map(e => {
+              const zone = zonesByKey.get(getPredictionZoneKey(e.code))
+              if (zone) {
+                return renderFloatingPredictionMarker(
+                  e,
+                  multiPredResult.horizon,
+                  getZoneMarkerCenter(e, zone, e.lat, e.lon),
+                )
+              }
+
+              const key = `${e.lat.toFixed(4)},${e.lon.toFixed(4)}`
+              const isDonus = e.code.endsWith('_DONUS')
+              let centerLon = e.lon
+              if ((groupCounts.get(key) || 0) > 1) {
+                centerLon += isDonus ? OFFSET : -OFFSET
+              }
+
+              return renderFloatingPredictionMarker(
+                e,
+                multiPredResult.horizon,
+                [e.lat, centerLon],
+              )
+            })}
+          </>
+        )
+      })()}
+
       {renderLayerSwitcher('map')}
       {renderLegend('map')}
       {mobileDrawerControls}
 
-      {predResult && (
+      {(predResult || multiPredResult) && (
         <div className="mode-toggle">
           <button
             className={`mode-btn${viewMode === 'live' ? ' active-live' : ''}`}
@@ -381,7 +680,8 @@ export default function TrafficMap({ viewMode, predResult, onViewModeChange, the
             className={`mode-btn${viewMode === 'prediction' ? ' active-pred' : ''}`}
             onClick={() => onViewModeChange('prediction')}
           >
-            📊 Tahmin · {predResult.horizon}s
+            📊 Tahmin · {(predResult?.horizon ?? multiPredResult?.horizon)}s
+            {multiPredResult && !predResult && ` · ${multiPredResult.count}/${multiPredResult.total} lokasyon`}
           </button>
         </div>
       )}

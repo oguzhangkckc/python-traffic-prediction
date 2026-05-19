@@ -24,8 +24,10 @@ class LocationOut(BaseModel):
 # Sadece bilinen dedektör-segment eşlemeleri. Diğer lokasyonlar için segment_id None döner →
 # harita o yolu boyamaz, /comparison endpoint'i 'actual' verisi olmadan döner.
 LOCATION_SEGMENT_MAP: dict[str, int] = {
-    "FSM_AVRUPA":        472,    # FSM Avrupa Girişi — gidiş (Avrupa → Anadolu)
-    "FSM_AVRUPA_DONUS":  10472,  # FSM Avrupa Girişi — dönüş (Anadolu → Avrupa)
+    "FSM_AVRUPA":                472,    # FSM Avrupa Girişi — gidiş (Avrupa → Anadolu)
+    "FSM_AVRUPA_DONUS":          10472,  # FSM Avrupa Girişi — dönüş (Anadolu → Avrupa)
+    "D100_15TEMMUZ_AVRUPA":      10444,  # D100 15 Temmuz Köprüsü Avrupa — gidiş
+    "D100_15TEMMUZ_AVRUPA_DONUS": 444,   # D100 15 Temmuz Köprüsü Avrupa — dönüş
 }
 
 

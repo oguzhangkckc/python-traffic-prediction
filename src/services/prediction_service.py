@@ -11,10 +11,7 @@ from typing import Callable
 import pandas as pd
 
 from src.core.entities.models import Prediction
-from src.core.exceptions import (
-    InsufficientDataError,
-    ModelNotTrainedError,
-)
+from src.core.exceptions import ModelNotTrainedError
 from src.core.interfaces import (
     IPredictionRepository,
     ITrafficModel,
@@ -103,22 +100,37 @@ class PredictionService:
                 )
                 logger.info(f"Lag icin predictions tablosundan {len(gap_preds)} satir kullaniliyor.")
             else:
-                # Son gercek veriye geri don (en kotu senaryo)
+                # Son gercek veriye geri don
                 latest = await self._traffic_repo.get_latest_measurement(location.id)
                 if not latest or latest.time is None:
-                    raise InsufficientDataError(required=1, available=0)
-                fallback_end = latest.time
-                fallback_start = fallback_end - timedelta(hours=HISTORY_HOURS)
-                old_measurements = await self._traffic_repo.get_measurements(
-                    location.id, fallback_start, fallback_end
-                )
-                if not old_measurements:
-                    raise InsufficientDataError(required=1, available=0)
-                y_history = pd.Series(
-                    {m.time: m.average_speed for m in old_measurements if m.average_speed is not None},
-                    dtype=float,
-                )
-                logger.warning("Lag icin eski gercek veriye dusuluyor, target_time yanlis olabilir.")
+                    # Hic veri yok (yeni eklenmis lokasyon). Bos y_history ile devam et;
+                    # feature_engineer lag/rolling icin seasonal_mean fallback'ini kullanir.
+                    logger.warning(
+                        f"{location_code}: hic gecmis veri yok, seasonal-mean fallback ile "
+                        "tahmin uretiliyor."
+                    )
+                    y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+                else:
+                    fallback_end = latest.time
+                    fallback_start = fallback_end - timedelta(hours=HISTORY_HOURS)
+                    old_measurements = await self._traffic_repo.get_measurements(
+                        location.id, fallback_start, fallback_end
+                    )
+                    if not old_measurements:
+                        logger.warning(
+                            f"{location_code}: en yakin gecmis veri bulunamadi, seasonal-mean "
+                            "fallback ile tahmin uretiliyor."
+                        )
+                        y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+                    else:
+                        y_history = pd.Series(
+                            {m.time: m.average_speed for m in old_measurements if m.average_speed is not None},
+                            dtype=float,
+                        )
+                        logger.warning(
+                            f"{location_code}: lag icin eski gercek veriye dusuluyor, "
+                            "target_time yanlis olabilir."
+                        )
 
         y_history = y_history.sort_index()
         current_time = now

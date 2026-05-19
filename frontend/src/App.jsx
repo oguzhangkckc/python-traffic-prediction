@@ -16,6 +16,7 @@ export default function App() {
   const [modalOpen, setModalOpen]   = useState(false)
   const [preselect, setPreselect]   = useState(null)
   const [predResult, setPredResult] = useState(null)   // { result, locationName, locationCode, horizon }
+  const [multiPredResult, setMultiPredResult] = useState(null) // { horizon, count, total, bySegmentId: { [id]: { density, code, name } } }
   const [predictionError, setPredictionError] = useState(null)
   const [loading, setLoading]       = useState(false)
   const [viewMode, setViewMode]     = useState('live') // 'live' | 'prediction'
@@ -59,6 +60,7 @@ export default function App() {
     setModalOpen(false)
     setLoading(true)
     setPredResult(null)
+    setMultiPredResult(null)
     setPredictionError(null)
     setViewMode('live')
     try {
@@ -67,19 +69,66 @@ export default function App() {
         const data = await fetchPredictions(location, horizon)
         const result = Array.isArray(data) ? data[0] : data
         const loc = locations.find(l => l.code === location)
-        setPredResult({ result, locationName: loc?.name || location, locationCode: location, horizon, segmentId: loc?.segment_id ?? null })
+        setPredResult({
+          result,
+          locationName: loc?.name || location,
+          locationCode: location,
+          horizon,
+          segmentId: loc?.segment_id ?? null,
+          lat: loc?.lat ?? null,
+          lon: loc?.lon ?? null,
+        })
         setViewMode('prediction')
       } else {
-        // Tüm lokasyonlar: paralel istek at, cache + DB'yi doldur, panel açma
+        // Tüm lokasyonlar: paralel istek at, sonuçları segment_id → density map'ine topla
         const results = await Promise.allSettled(
-          locations.map(l => fetchPredictions(l.code, horizon))
+          locations.map(async (l) => {
+            const data = await fetchPredictions(l.code, horizon)
+            const result = Array.isArray(data) ? data[0] : data
+            return { loc: l, result }
+          })
         )
-        const failed = results.filter(r => r.status === 'rejected')
-        if (failed.length === results.length) {
+
+        const entries = []
+        const bySegmentId = {}
+        let success = 0
+        for (const r of results) {
+          if (r.status !== 'fulfilled') continue
+          const { loc, result } = r.value
+          if (result?.density_index == null) continue
+          success += 1
+          const entry = {
+            code: loc.code,
+            name: loc.name,
+            lat: loc.lat,
+            lon: loc.lon,
+            segmentId: loc.segment_id ?? null,
+            density: result.density_index,
+            predictedSpeed: result.predicted_speed ?? null,
+            predictedCount: result.predicted_count ?? null,
+            confidence: result.confidence ?? null,
+            targetTime: result.target_time ?? null,
+          }
+          entries.push(entry)
+          if (loc.segment_id != null) {
+            bySegmentId[loc.segment_id] = entry
+          }
+        }
+
+        if (success === 0) {
           throw new Error('Hiçbir lokasyon için tahmin üretilemedi.')
         }
-        if (failed.length > 0) {
-          setPredictionError(`${results.length - failed.length}/${results.length} lokasyon için tahmin üretildi.`)
+
+        setMultiPredResult({
+          horizon,
+          count: success,
+          total: results.length,
+          bySegmentId,
+          entries,
+        })
+        setViewMode('prediction')
+        if (success < results.length) {
+          setPredictionError(`${success}/${results.length} lokasyon için tahmin üretildi.`)
         }
       }
     } catch (e) {
@@ -92,6 +141,7 @@ export default function App() {
 
   function handlePanelClose() {
     setPredResult(null)
+    setMultiPredResult(null)
     setPredictionError(null)
     setViewMode('live')
   }
@@ -226,6 +276,7 @@ export default function App() {
           <TrafficMap
             viewMode={viewMode}
             predResult={predResult}
+            multiPredResult={multiPredResult}
             onViewModeChange={setViewMode}
             themeMode={sunTheme.mode}
             sunThemeLabel={sunTheme.label}

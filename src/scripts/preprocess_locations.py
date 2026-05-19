@@ -56,10 +56,10 @@ class LocationSpec:
 DETECTORS = {
     90:  ("FSM_AVRUPA",            "FSM_AVRUPA_DONUS",            "FSM Avrupa Girişi",                              41.0879, 29.0544),
     60:  ("D100_15TEMMUZ_AVRUPA",  "D100_15TEMMUZ_AVRUPA_DONUS",  "D100 15 Temmuz Şehitler Köprüsü Avrupa Girişi", 41.0419, 29.0344),
-    558: ("D100_KARTAL",           "D100_KARTAL_DONUS",           "D100 Kartal Kavşağı",                            40.9100, 29.1908),
-    499: ("D100_KOZYATAGI",        "D100_KOZYATAGI_DONUS",        "D100 Kozyatağı",                                 40.9772, 29.1042),
-    188: ("KUMKAPI",               "KUMKAPI_DONUS",               "Kumkapı Sahil",                                  41.0030, 28.9710),
-    529: ("CAGLAYAN",              "CAGLAYAN_DONUS",              "Çağlayan SSK",                                   41.0699, 28.9710),
+    558: ("D100_KARTAL",           "D100_KARTAL_DONUS",           "D100 Kartal Kavşağı",                            40.9075, 29.1925),
+    499: ("D100_KOZYATAGI",        "D100_KOZYATAGI_DONUS",        "D100 Kozyatağı",                                 40.9809, 29.1043),
+    188: ("KUMKAPI",               "KUMKAPI_DONUS",               "Kumkapı Sahil",                                  41.0005, 28.9685),
+    529: ("CAGLAYAN",              "CAGLAYAN_DONUS",              "Çağlayan SSK",                                   41.0698, 28.9685),
 }
 
 
