@@ -187,14 +187,14 @@ class TrafficFeatureEngineer:
 
     def _get_history_value(self, y_history: pd.Series, ts: datetime) -> float | None:
         """Gecmis serisinden en yakin degeri al."""
-        if ts in y_history.index:
-            return float(y_history[ts])
-        # En yakin zamani bul (1 saatlik tolerans)
         idx = y_history.index
         if len(idx) == 0:
             return self.seasonal_mean.get((ts.hour, ts.weekday()), self.global_mean)
-        nearest_idx = idx.get_indexer([ts], method="nearest")[0]
-        if nearest_idx >= 0 and abs((idx[nearest_idx] - ts).total_seconds()) < 3600:
+        ts_pd = pd.Timestamp(ts)
+        if ts_pd in idx:
+            return float(y_history[ts_pd])
+        nearest_idx = idx.get_indexer([ts_pd], method="nearest")[0]
+        if nearest_idx >= 0 and abs((idx[nearest_idx] - ts_pd).total_seconds()) < 3600:
             return float(y_history.iloc[nearest_idx])
         return self.seasonal_mean.get((ts.hour, ts.weekday()), self.global_mean)
 

@@ -75,7 +75,7 @@ class PredictionService:
 
         # 1. Son 168 saatlik trafik verisini cek (lag feature'lar icin)
         from datetime import timezone as _tz
-        now = datetime.now(_tz.utc)
+        now = datetime.now(_tz.utc).replace(microsecond=0)
         history_start = now - timedelta(hours=HISTORY_HOURS)
         measurements = await self._traffic_repo.get_measurements(
             location.id, history_start, now
