@@ -153,6 +153,9 @@ class UnifiedWorkerSettings:
     cron_jobs = [job.cron_job for job in JOB_REGISTRY.values()]
     on_startup = _unified_startup
     on_shutdown = _unified_shutdown
+    # 12 lokasyon × (weather fetch + DB + model) için yeterli süre.
+    # ARQ default 300s → 12 lokasyonda zaman zaman timeout'a düşüyor.
+    job_timeout = 900  # 15 dakika
     redis_settings = RedisSettings(
         host=_settings.redis.host,
         port=_settings.redis.port,
