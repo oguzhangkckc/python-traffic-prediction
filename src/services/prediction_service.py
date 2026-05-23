@@ -109,7 +109,7 @@ class PredictionService:
                         f"{location_code}: hic gecmis veri yok, seasonal-mean fallback ile "
                         "tahmin uretiliyor."
                     )
-                    y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+                    y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
                 else:
                     fallback_end = latest.time
                     fallback_start = fallback_end - timedelta(hours=HISTORY_HOURS)
@@ -121,7 +121,7 @@ class PredictionService:
                             f"{location_code}: en yakin gecmis veri bulunamadi, seasonal-mean "
                             "fallback ile tahmin uretiliyor."
                         )
-                        y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+                        y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
                     else:
                         y_history = pd.Series(
                             {m.time: m.average_speed for m in old_measurements if m.average_speed is not None},
