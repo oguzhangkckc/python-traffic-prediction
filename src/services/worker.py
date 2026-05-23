@@ -34,40 +34,34 @@ async def generate_predictions(ctx: dict) -> None:
     from src.services.prediction_service import PredictionService
 
     settings = get_settings()
+    weather_client = OpenMeteoWeatherClient(timezone=settings.weather.timezone)
+    cache = await get_cache_manager()
 
-    async with AsyncSessionLocal() as session:
-        try:
-            traffic_repo = TrafficRepository(session)
-            weather_repo = WeatherRepository(session)
-            prediction_repo = PredictionRepository(session)
-            weather_client = OpenMeteoWeatherClient(timezone=settings.weather.timezone)
-            cache = await get_cache_manager()
+    # Aktif lokasyonları ayrı bir session ile çek (sonraki session'lardan izole)
+    async with AsyncSessionLocal() as list_session:
+        locations = await TrafficRepository(list_session).get_all_active_locations()
 
-            # PredictionService kendi içinde per-location model loader kullanır
-            prediction_service = PredictionService(
-                traffic_repo=traffic_repo,
-                weather_repo=weather_repo,
-                prediction_repo=prediction_repo,
-                weather_client=weather_client,
-                cache=cache,
-            )
+    horizons = settings.prediction.horizons
 
-            locations = await traffic_repo.get_all_active_locations()
-            horizons = settings.prediction.horizons
-
-            for loc in locations:
-                try:
-                    await prediction_service.generate_predictions_for_location(
-                        location_code=loc.code, horizons=horizons
-                    )
-                    logger.info(f"Tahminler uretildi: {loc.code}")
-                except Exception as e:
-                    logger.error(f"Tahmin hatasi ({loc.code}): {e}")
-
-            await session.commit()
-        except Exception as e:
-            logger.error(f"generate_predictions kritik hata: {e}")
-            await session.rollback()
+    # Her lokasyon için AYRI session: bir lokasyondaki DB hatası diğerlerini etkilemez.
+    for loc in locations:
+        async with AsyncSessionLocal() as session:
+            try:
+                prediction_service = PredictionService(
+                    traffic_repo=TrafficRepository(session),
+                    weather_repo=WeatherRepository(session),
+                    prediction_repo=PredictionRepository(session),
+                    weather_client=weather_client,
+                    cache=cache,
+                )
+                await prediction_service.generate_predictions_for_location(
+                    location_code=loc.code, horizons=horizons
+                )
+                await session.commit()
+                logger.info(f"Tahminler uretildi: {loc.code}")
+            except Exception as e:
+                logger.error(f"Tahmin hatasi ({loc.code}): {e}")
+                await session.rollback()
 
 
 async def collect_weather(ctx: dict) -> None:
@@ -78,31 +72,25 @@ async def collect_weather(ctx: dict) -> None:
     from src.infrastructure.database.connection import AsyncSessionLocal
 
     settings = get_settings()
+    weather_client = OpenMeteoWeatherClient(timezone=settings.weather.timezone)
 
-    async with AsyncSessionLocal() as session:
-        try:
-            traffic_repo = TrafficRepository(session)
-            weather_repo = WeatherRepository(session)
-            weather_client = OpenMeteoWeatherClient(timezone=settings.weather.timezone)
+    async with AsyncSessionLocal() as list_session:
+        locations = await TrafficRepository(list_session).get_all_active_locations()
 
-            locations = await traffic_repo.get_all_active_locations()
-
-            for loc in locations:
-                try:
-                    forecasts = await weather_client.fetch_forecast(
-                        lat=loc.lat, lon=loc.lon, hours_ahead=24
-                    )
-                    for f in forecasts:
-                        f.location_id = loc.id
-                    await weather_repo.save_weather_bulk(forecasts)
-                    logger.info(f"Hava durumu guncellendi: {loc.code} ({len(forecasts)} saat)")
-                except Exception as e:
-                    logger.error(f"Hava durumu hatasi ({loc.code}): {e}")
-
-            await session.commit()
-        except Exception as e:
-            logger.error(f"collect_weather kritik hata: {e}")
-            await session.rollback()
+    for loc in locations:
+        async with AsyncSessionLocal() as session:
+            try:
+                forecasts = await weather_client.fetch_forecast(
+                    lat=loc.lat, lon=loc.lon, hours_ahead=24
+                )
+                for f in forecasts:
+                    f.location_id = loc.id
+                await WeatherRepository(session).save_weather_bulk(forecasts)
+                await session.commit()
+                logger.info(f"Hava durumu guncellendi: {loc.code} ({len(forecasts)} saat)")
+            except Exception as e:
+                logger.error(f"Hava durumu hatasi ({loc.code}): {e}")
+                await session.rollback()
 
 
 async def startup(ctx: dict) -> None:

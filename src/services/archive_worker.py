@@ -77,11 +77,16 @@ async def archive_segment_traffic(ctx: dict) -> None:
 
 
 async def cleanup_archived_data(ctx: dict) -> None:
-    """status='verified' olan ve retention süresi dolmuş saatleri DB'den temizler."""
+    """status='verified' olan ve retention süresi dolmuş saatleri DB'den temizler.
+
+    Önce drop_chunks ile toplu fiziksel silme dener (anında disk alanı açar).
+    Arşivlenmemiş saatlerden oluşan boşluklar varsa o saatler için satır DELETE'e
+    düşülür — böylece yarım arşivlenmiş veri asla kaybolmaz.
+    """
     from config.settings import get_settings
     from src.infrastructure.database.connection import AsyncSessionLocal
     from src.scripts.archive import state as arc_state
-    from src.scripts.archive.cleanup import delete_archived_rows
+    from src.scripts.archive.cleanup import delete_archived_rows, drop_chunks_before
 
     settings = get_settings()
     if not settings.archive.enabled:
@@ -92,19 +97,59 @@ async def cleanup_archived_data(ctx: dict) -> None:
 
     async with AsyncSessionLocal() as session:
         hours = await arc_state.list_verified_unclean(session, TABLE, before)
+        # drop_chunks için güvenli üst sınır: tablodaki en eski arşivlenmemiş saat.
+        # Bu saatten önce biten tüm chunk'lar güvenle kaldırılabilir.
+        safe_boundary = await arc_state.oldest_unarchived_hour(session, TABLE, before)
 
     if not hours:
         return
 
     logger.info("cleanup_archived_data: %d saat temizlenecek", len(hours))
 
-    for hour in hours:
+    # safe_boundary: arşivlenmemiş ilk saat → ondan önceki chunk'lar güvenli
+    # safe_boundary=None → tüm veriler arşivlenmiş, hepsi drop edilebilir
+    if safe_boundary is not None:
+        drop_hours = [h for h in hours if h < safe_boundary]
+        fallback_hours = [h for h in hours if h >= safe_boundary]
+    else:
+        drop_hours = hours
+        fallback_hours = []
+
+    # ── Toplu drop_chunks (TimescaleDB chunk fiziksel silme) ─────────────────
+    if drop_hours:
+        older_than = max(drop_hours) + timedelta(hours=1)
+        try:
+            async with AsyncSessionLocal() as session:
+                n_chunks = await drop_chunks_before(session, TABLE, older_than)
+                for hour in drop_hours:
+                    await arc_state.mark_cleaned(session, TABLE, hour)
+                await session.commit()
+            logger.info(
+                "cleanup_archived_data: drop_chunks — %d chunk kaldırıldı "
+                "(older_than=%s, %d saat)",
+                n_chunks,
+                older_than.isoformat(),
+                len(drop_hours),
+            )
+        except Exception as exc:
+            logger.error(
+                "cleanup_archived_data: drop_chunks başarısız (%s) — "
+                "satır DELETE'e geçiliyor",
+                exc,
+            )
+            # drop_chunks hatası durumunda tüm saatler için satır DELETE yap
+            fallback_hours = hours
+
+    # ── Fallback: satır DELETE (arşiv boşluğu veya drop_chunks hatası) ───────
+    for hour in fallback_hours:
         try:
             async with AsyncSessionLocal() as session:
                 deleted = await delete_archived_rows(session, TABLE, hour)
                 await session.commit()
             logger.info(
-                "cleanup_archived_data: %s — %d satır silindi", hour.isoformat(), deleted
+                "cleanup_archived_data: %s — %d satır silindi (row-delete)",
+                hour.isoformat(),
+                deleted,
             )
         except Exception as exc:
             logger.error(

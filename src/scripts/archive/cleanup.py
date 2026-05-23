@@ -2,6 +2,9 @@
 
 Kritik kural: delete_archived_rows yalnızca archive_state.status == 'verified'
 olan saatler için çalışır. Diğer durumlarda RuntimeError fırlatır.
+
+drop_chunks_before: TimescaleDB chunk'larını fiziksel olarak kaldırır.
+Caller, older_than öncesindeki TÜM saatlerin verified olduğunu garantilemelidir.
 """
 
 from __future__ import annotations
@@ -9,7 +12,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.infrastructure.database.models import ArchiveStateDB, SegmentTrafficDB
@@ -65,6 +68,29 @@ async def delete_archived_rows(
         deleted,
     )
     return deleted
+
+
+async def drop_chunks_before(
+    session: AsyncSession,
+    table: str,
+    older_than: datetime,
+) -> int:
+    """TimescaleDB drop_chunks ile chunk'ları fiziksel olarak kaldırır.
+
+    older_than: Bu zamandan önce BITEN chunk'lar silinir
+    (TimescaleDB koşulu: range_end <= older_than).
+
+    Caller, [table_min_time, older_than) aralığındaki tüm saatlerin
+    verified olduğunu garantilemelidir — aksi takdirde arşivlenmemiş
+    veri geri dönüşü olmadan silinir.
+
+    Silinen chunk sayısını döner.
+    """
+    result = await session.execute(
+        text("SELECT drop_chunks(:table::regclass, older_than => :older_than)"),
+        {"table": table, "older_than": older_than},
+    )
+    return len(result.fetchall())
 
 
 def _get_model(table: str):
