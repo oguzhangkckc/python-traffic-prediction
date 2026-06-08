@@ -127,7 +127,13 @@ CREATE TABLE IF NOT EXISTS segment_traffic (
     data_time           VARCHAR(10)                  -- segmentin saat bilgisi, ör. "14:44" (D)
 );
 
-SELECT create_hypertable('segment_traffic', 'collected_at', if_not_exists => TRUE);
+-- chunk_time_interval=1 saat: retention 24 saat olduğundan, eskiyen veri tek tek
+-- DELETE edilmek yerine komple chunk olarak drop_chunks ile silinir (bloat önlenir).
+SELECT create_hypertable(
+    'segment_traffic', 'collected_at',
+    chunk_time_interval => INTERVAL '1 hour',
+    if_not_exists => TRUE
+);
 ALTER TABLE segment_traffic ADD CONSTRAINT uq_segment_traffic_pk UNIQUE (collected_at, segment_id);
 CREATE INDEX IF NOT EXISTS idx_segment_traffic_segment_time
     ON segment_traffic (segment_id, collected_at DESC);
