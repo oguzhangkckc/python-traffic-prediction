@@ -4,6 +4,8 @@ services:
     image: timescale/timescaledb:latest-pg16
     container_name: traffic_timescaledb
     restart: unless-stopped
+    mem_limit: 2g
+    shm_size: 256mb
     environment:
       POSTGRES_USER: ${DB_USER:-traffic_user}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-traffic_pass_dev}
