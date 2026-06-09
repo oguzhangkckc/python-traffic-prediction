@@ -219,7 +219,13 @@ export default function App() {
     <div className={`app theme-${sunTheme.mode}`}>
       {/* Header */}
       <div className="header">
-        <h1>İstanbul <span>Trafik Tahmin</span></h1>
+        <div className="brand">
+          <img src="/logo.svg" alt="" className="brand-logo" width="36" height="36" />
+          <div className="brand-text">
+            <h1>İstanbul <span>Trafik Tahmin</span></h1>
+            <p className="brand-tagline">Saatlik yoğunluk öngörüsü</p>
+          </div>
+        </div>
         <button
           type="button"
           className={`mobile-menu-btn${isMobileMenuOpen ? ' open' : ''}`}

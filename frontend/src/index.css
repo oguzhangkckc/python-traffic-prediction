@@ -110,6 +110,29 @@ html, body, #root {
   color: var(--text-strong);
 }
 .header h1 span { color: #3b82f6; }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.brand-logo {
+  flex-shrink: 0;
+  border-radius: 10px;
+  filter: drop-shadow(0 4px 10px rgba(59, 130, 246, 0.35));
+}
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.brand-tagline {
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--text-muted);
+}
 .header-actions {
   display: flex;
   align-items: center;
@@ -410,6 +433,15 @@ html, body, #root {
   }
 
   .header-actions {
+    display: none;
+  }
+
+  .brand-logo {
+    width: 32px;
+    height: 32px;
+  }
+
+  .brand-tagline {
     display: none;
   }
 
