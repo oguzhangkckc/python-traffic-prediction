@@ -138,13 +138,13 @@ volumes:
   traffic_archive:       # geçici parquet export dosyaları (verify sonrası silinir)
   rclone_config:         # rclone B2 kimlik bilgileri — ilk deploy sonrası elle doldurulur
 
-# ─── Ağ: MTU 1400 ─────────────────────────────────────────────────────────────
-# Pi'nin internet bağlantısının path MTU'su ~1400 (1500'lük DF paketleri sessizce
-# düşüyor). Docker köprüsü default 1500 kullanırsa container'lar B2 veri host'una
-# (fXXX.backblazeb2.com) TLS handshake'inde kara deliğe düşüyordu → arşiv upload'ı
-# timeout. MTU'yu 1400'e düşürmek container trafiğini path'e sığdırır.
+# ─── Ağ: MTU 1280 ─────────────────────────────────────────────────────────────
+# Pi'nin internet bağlantısı PPPoE (path MTU 1492) + B2 veri host'larına
+# (fXXX.backblazeb2.com) giden son segmentte daha dar bir MTU var; 1500'lük DF
+# paketleri sessizce düşüyordu → TLS/read timeout → arşiv upload'ı çalışmıyordu.
+# 1280 (IPv6 minimumu) neredeyse her PPPoE/tünel kombinasyonundan güvenle geçer.
 networks:
   default:
     driver: bridge
     driver_opts:
-      com.docker.network.driver.mtu: "1400"
+      com.docker.network.driver.mtu: "1280"
