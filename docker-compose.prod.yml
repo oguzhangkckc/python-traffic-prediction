@@ -1,9 +1,19 @@
+# ─── Ortak log rotation ───────────────────────────────────────────────────────
+# Docker json-file driver default'u SINIRSIZ büyür → ikinci bir disk doluş kaynağı.
+# Her servis max 3×10MB = 30MB log tutar.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
 
   # ─── TimescaleDB ─────────────────────────────────────────────────────────────
   timescaledb:
     image: timescale/timescaledb:latest-pg16
     container_name: traffic_timescaledb
+    logging: *default-logging
     restart: unless-stopped
     # ─── OOM koruması: konteyner en fazla 2GB RAM kullanır ────────────────────
     # Limit aşılırsa SADECE bu konteyner öldürülür (sistem geneli OOM olmaz),
@@ -48,6 +58,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: traffic_redis
+    logging: *default-logging
     restart: unless-stopped
     mem_limit: 384m
     volumes:
@@ -63,6 +74,7 @@ services:
   api:
     image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
     container_name: traffic_api
+    logging: *default-logging
     restart: unless-stopped
     mem_limit: 1g
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
@@ -84,6 +96,7 @@ services:
   worker:
     image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
     container_name: traffic_worker
+    logging: *default-logging
     restart: unless-stopped
     mem_limit: 1536m
     command: arq src.services.job_manager.UnifiedWorkerSettings
@@ -111,6 +124,7 @@ services:
   frontend:
     image: ghcr.io/${GITHUB_REPOSITORY}/traffic-frontend:latest
     container_name: traffic_frontend
+    logging: *default-logging
     restart: unless-stopped
     mem_limit: 128m
     ports:

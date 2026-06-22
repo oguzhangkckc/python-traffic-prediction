@@ -95,7 +95,15 @@ async def upload_dir(
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             last_error = e
             wait = 2 ** attempt
-            logger.warning("upload_dir: deneme %d başarısız — %ds bekleniyor", attempt, wait)
+            # TimeoutExpired'da stderr bytes olabilir; CalledProcessError'da str.
+            stderr = getattr(e, "stderr", "") or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", "replace")
+            kind = "timeout" if isinstance(e, subprocess.TimeoutExpired) else "hata"
+            logger.warning(
+                "upload_dir: deneme %d başarısız (%s) — %s — %ds bekleniyor",
+                attempt, kind, stderr[:300], wait,
+            )
             await asyncio.sleep(wait)
 
     raise RuntimeError(f"rclone upload_dir başarısız (3 deneme): {local_dir}") from last_error

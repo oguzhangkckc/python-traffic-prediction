@@ -18,6 +18,13 @@ logger = logging.getLogger(__name__)
 
 TABLE = "segment_traffic"
 
+# Catch-up döngüsü için graceful wall-clock bütçesi (saniye).
+# ARQ job_timeout=900s; tek bir takılı saat 3×300s upload retry ile tüm bütçeyi
+# yiyip job'u mid-transaction HARD-KILL ettiriyordu (CancelledError → tutarsız state).
+# Bu yumuşak sınır, job_timeout'tan önce temiz çıkmayı garanti eder; kalan saatler
+# bir sonraki cron run'da işlenir.
+_CATCHUP_BUDGET_SECONDS = 600
+
 
 async def archive_segment_traffic(ctx: dict) -> None:
     """Bir önceki saati arşivler; geride kalmış saatler varsa en eskiden yakalar."""
@@ -59,7 +66,19 @@ async def archive_segment_traffic(ctx: dict) -> None:
             hours_to_process[-1].isoformat(),
         )
 
+    loop = asyncio.get_event_loop()
+    started = loop.time()
     for hour in hours_to_process:
+        # Graceful bütçe: job_timeout'a (900s) çarpıp hard-kill olmadan temiz çık.
+        elapsed = loop.time() - started
+        if elapsed > _CATCHUP_BUDGET_SECONDS:
+            logger.warning(
+                "archive_segment_traffic: %.0fs bütçe doldu — kalan saatler "
+                "sonraki run'a bırakıldı (%s'den itibaren)",
+                elapsed,
+                hour.isoformat(),
+            )
+            break
         try:
             async with AsyncSessionLocal() as session:
                 await archive_one_hour(session, settings.archive, hour)

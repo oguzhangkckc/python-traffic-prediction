@@ -138,6 +138,14 @@ ALTER TABLE segment_traffic ADD CONSTRAINT uq_segment_traffic_pk UNIQUE (collect
 CREATE INDEX IF NOT EXISTS idx_segment_traffic_segment_time
     ON segment_traffic (segment_id, collected_at DESC);
 
+-- ─── Native retention BACKSTOP (savunma katmanı 2) ────────────────────────────
+-- Asıl silme app-seviyesinde yapılır: archive → B2 → verify → drop_chunks @24h.
+-- Ancak o yol B2 upload'ına bağlı; B2 günlerce bozuk kalırsa disk dolardı.
+-- Bu native policy, B2'den TAMAMEN bağımsız olarak 10 günden eski chunk'ları
+-- koşulsuz düşürür → disk asla dolmaz. Normal koşulda 24h cleanup çok daha
+-- önce sildiği için bu policy nadiren (yalnızca arşiv bozukken) devreye girer.
+SELECT add_retention_policy('segment_traffic', INTERVAL '10 days', if_not_exists => TRUE);
+
 -- ─── Tünel Segment ID Listesi ─────────────────────────────────────────────────
 -- tkmservices.ibb.gov.tr/web/api/TrafficData/v1/TunnelSegments kaynağından beslenir.
 -- Yeni ID'ler geldikçe upsert ile eklenir; var olanlar güncellenmez.
