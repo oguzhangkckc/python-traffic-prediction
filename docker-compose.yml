@@ -41,7 +41,10 @@ services:
     build: .
     container_name: traffic_api
     restart: unless-stopped
-    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    command:
+      - /bin/sh
+      - -c
+      - python -m src.scripts.wait_for_service postgres "$DB_HOST" "$DB_PORT" && python -m src.scripts.wait_for_service redis "$REDIS_HOST" "$REDIS_PORT" && exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
     env_file: .env
@@ -49,7 +52,9 @@ services:
       DB_HOST: timescaledb
       DB_PORT: 5432
       REDIS_HOST: redis
+      REDIS_PORT: 6379
       REDIS_PASSWORD: ""
+      WAIT_TIMEOUT_SECONDS: "120"
       CORS_ORIGINS: "http://localhost,http://localhost:80,http://localhost:3000,http://localhost:5173"
     volumes:
       - ./models_saved:/app/models_saved
@@ -67,15 +72,16 @@ services:
     command:
       - /bin/sh
       - -c
-      - python -m src.scripts.wait_for_redis && exec arq src.services.job_manager.UnifiedWorkerSettings
+      - python -m src.scripts.wait_for_service postgres "$DB_HOST" "$DB_PORT" && python -m src.scripts.wait_for_service redis "$REDIS_HOST" "$REDIS_PORT" && exec arq src.services.job_manager.UnifiedWorkerSettings
     env_file: .env
     environment:
       DB_HOST: timescaledb
       DB_PORT: 5432
       REDIS_HOST: redis
+      REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       DEBUG: "false"
-      REDIS_WAIT_TIMEOUT_SECONDS: "120"
+      WAIT_TIMEOUT_SECONDS: "120"
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone
       ARCHIVE_RCLONE_CONFIG: /root/.config/rclone/rclone.conf

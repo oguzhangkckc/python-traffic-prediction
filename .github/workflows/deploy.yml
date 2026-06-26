@@ -163,9 +163,10 @@ jobs:
             # can resolve the image names correctly on the server.
             export GITHUB_REPOSITORY="${{ github.repository }}"
 
-            # Bring up all services (timescaledb + redis remain running, api/worker/frontend restart)
+            # Bring up application services with forced recreation so the freshly pulled
+            # image and updated command/env definitely take effect.
             cd "${DEPLOY_DIR}"
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate api worker frontend
 
             # Clean up old images
             docker image prune -af || true
@@ -191,6 +192,10 @@ jobs:
             WORKER_STATUS="$(docker inspect -f '{{.State.Status}}' traffic_worker 2>/dev/null || true)"
             if [ "${WORKER_STATUS}" != "running" ]; then
               echo "Worker is not running (status=${WORKER_STATUS:-unknown})"
+              docker inspect traffic_worker --format 'worker_cmd={{json .Config.Cmd}}' || true
+              docker inspect traffic_worker --format 'worker_networks={{json .NetworkSettings.Networks}}' || true
+              docker inspect traffic_redis --format 'redis_networks={{json .NetworkSettings.Networks}}' || true
+              docker compose -f docker-compose.prod.yml logs redis --tail=40 || true
               docker compose -f docker-compose.prod.yml logs worker --tail=80 || true
               exit 1
             fi

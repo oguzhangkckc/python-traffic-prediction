@@ -77,7 +77,10 @@ services:
     logging: *default-logging
     restart: unless-stopped
     mem_limit: 1g
-    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    command:
+      - /bin/sh
+      - -c
+      - python -m src.scripts.wait_for_service postgres "$DB_HOST" "$DB_PORT" && python -m src.scripts.wait_for_service redis "$REDIS_HOST" "$REDIS_PORT" && exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000
     ports:
       - "8001:8000"
     env_file: .env
@@ -85,7 +88,9 @@ services:
       DB_HOST: timescaledb
       DB_PORT: 5432
       REDIS_HOST: redis
+      REDIS_PORT: 6379
       REDIS_PASSWORD: ""
+      WAIT_TIMEOUT_SECONDS: "120"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -102,15 +107,16 @@ services:
     command:
       - /bin/sh
       - -c
-      - python -m src.scripts.wait_for_redis && exec arq src.services.job_manager.UnifiedWorkerSettings
+      - python -m src.scripts.wait_for_service postgres "$DB_HOST" "$DB_PORT" && python -m src.scripts.wait_for_service redis "$REDIS_HOST" "$REDIS_PORT" && exec arq src.services.job_manager.UnifiedWorkerSettings
     env_file: .env
     environment:
       DB_HOST: timescaledb
       DB_PORT: 5432
       REDIS_HOST: redis
+      REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       DEBUG: "false"
-      REDIS_WAIT_TIMEOUT_SECONDS: "120"
+      WAIT_TIMEOUT_SECONDS: "120"
       # Archive path'leri container içi sabit — .env override etmesin
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone
