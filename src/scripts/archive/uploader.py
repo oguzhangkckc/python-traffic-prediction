@@ -21,6 +21,19 @@ def _rclone_base(settings: ArchiveSettings) -> list[str]:
         settings.rclone_bin,
         "--config", settings.rclone_config,
         "--no-check-certificate",
+        # Hızlı-başarısız ağ ayarları: B2 host'una takılan bir TLS handshake'i
+        # 60s (default --contimeout) yerine 15s'de iptal et; böylece low-level
+        # retry'lar timeout bütçesi içinde hızlıca döner, job hard-kill olmaz.
+        "--contimeout", "15s",
+        "--timeout", "120s",
+        "--low-level-retries", "20",
+        "--retries", "3",
+        # Pi + küçük dosyalar: paralel handshake açma, tek akışta yükle.
+        "--transfers", "1",
+        "--checkers", "1",
+        # Non-TTY log: --progress binlerce satır basıyordu; tek-satır stats yeter.
+        "--stats-one-line",
+        "--stats", "30s",
     ]
     cmd.extend(settings.rclone_extra_argv)
     return cmd
@@ -88,7 +101,6 @@ async def upload_file(
         "copy",
         str(local_path),
         b2_dir,
-        "--progress",
     ]
 
     last_error: Exception | None = None
@@ -127,7 +139,6 @@ async def upload_dir(
         "copy",
         str(local_dir),
         b2_dir,
-        "--progress",
     ]
 
     last_error: Exception | None = None
