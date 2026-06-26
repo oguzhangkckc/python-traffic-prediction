@@ -44,7 +44,7 @@ services:
     command:
       - /bin/sh
       - -c
-      - python -m src.scripts.wait_for_service postgres "$DB_HOST" "$DB_PORT" && python -m src.scripts.wait_for_service redis "$REDIS_HOST" "$REDIS_PORT" && exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+      - python -m src.scripts.wait_for_service postgres "$$DB_HOST" "$$DB_PORT" && python -m src.scripts.wait_for_service redis "$$REDIS_HOST" "$$REDIS_PORT" && exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
     env_file: .env
@@ -72,7 +72,7 @@ services:
     command:
       - /bin/sh
       - -c
-      - python -m src.scripts.wait_for_service postgres "$DB_HOST" "$DB_PORT" && python -m src.scripts.wait_for_service redis "$REDIS_HOST" "$REDIS_PORT" && exec arq src.services.job_manager.UnifiedWorkerSettings
+      - python -m src.scripts.wait_for_service postgres "$$DB_HOST" "$$DB_PORT" && python -m src.scripts.wait_for_service redis "$$REDIS_HOST" "$$REDIS_PORT" && exec arq src.services.job_manager.UnifiedWorkerSettings
     env_file: .env
     environment:
       DB_HOST: timescaledb
