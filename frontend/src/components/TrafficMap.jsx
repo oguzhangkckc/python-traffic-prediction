@@ -1,13 +1,23 @@
 /* eslint-disable react/prop-types */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { MapContainer, TileLayer, GeoJSON, Circle, CircleMarker, Popup } from 'react-leaflet'
+import { MapContainer, TileLayer, GeoJSON, Circle, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
+import { getIbbMinVisibleZoom } from '../utils/ibbZoomSegments'
 import { getAutomaticLayerForMode } from '../utils/istanbulSunTheme'
 
 const ISTANBUL_CENTER = [41.081, 29.057]
 const ISTANBUL_ZOOM = 14
+// Kullanıcı İstanbul dışına çıkamasın / aşırı uzaklaştıramasın
+const ISTANBUL_MIN_ZOOM = 11
+// İlk açılışta güvenli bir bölge veriyoruz; gerçek sınır segment verisi gelince tamponlu hesaplanıyor.
+const DEFAULT_MAP_BOUNDS = [
+  [40.72, 27.90],
+  [41.48, 30.12],
+]
+const MAP_BOUNDS_PADDING = { south: 0.08, west: 0.12, north: 0.05, east: 0.12 }
+const MAP_BOUNDS_CLAMP = { south: 40.76, east: 29.98 }
 
 const LAYERS = {
   dark: {
@@ -72,6 +82,50 @@ function densityColor(density) {
   return congestionColor(cls)
 }
 
+// Segment uzunluğu (metre) — GeoJSON koordinatları [lon, lat] sırasında geliyor.
+function segmentLengthMeters(coordinates) {
+  let total = 0
+  for (let i = 1; i < coordinates.length; i++) {
+    const [lon1, lat1] = coordinates[i - 1]
+    const [lon2, lat2] = coordinates[i]
+    const dLat = (lat2 - lat1) * 111_320
+    const dLon = (lon2 - lon1) * 111_320 * Math.cos((lat1 * Math.PI) / 180)
+    total += Math.hypot(dLat, dLon)
+  }
+  return total
+}
+
+// IBB kovası dışında kalan segmentler için uzunluğa göre fallback zoom seviyesi.
+function minZoomForLength(meters) {
+  if (meters >= 1600) return 11
+  if (meters >= 800) return 12
+  if (meters >= 320) return 13
+  if (meters >= 140) return 14
+  if (meters >= 60) return 15
+  return 16
+}
+
+function minZoomForSegment(segmentId, coordinates) {
+  return getIbbMinVisibleZoom(segmentId) ?? minZoomForLength(segmentLengthMeters(coordinates))
+}
+
+function ZoomWatcher({ onZoomChange }) {
+  const map = useMapEvents({
+    zoomend: () => onZoomChange(map.getZoom()),
+  })
+  return null
+}
+
+function MaxBoundsController({ bounds }) {
+  const map = useMap()
+
+  useEffect(() => {
+    map.setMaxBounds(bounds)
+  }, [map, bounds])
+
+  return null
+}
+
 function normalizeCoordinates(coordinates) {
   if (!Array.isArray(coordinates)) return null
 
@@ -83,6 +137,39 @@ function normalizeCoordinates(coordinates) {
   ))
 
   return validPoints.length >= 2 ? validPoints : null
+}
+
+function computeMapBounds(geoMap) {
+  let minLat = Infinity
+  let minLon = Infinity
+  let maxLat = -Infinity
+  let maxLon = -Infinity
+
+  for (const geo of geoMap.values()) {
+    const coordinates = geo?.coordinates ?? []
+    for (const [lat, lon] of coordinates) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue
+      minLat = Math.min(minLat, lat)
+      minLon = Math.min(minLon, lon)
+      maxLat = Math.max(maxLat, lat)
+      maxLon = Math.max(maxLon, lon)
+    }
+  }
+
+  if (![minLat, minLon, maxLat, maxLon].every(Number.isFinite)) {
+    return DEFAULT_MAP_BOUNDS
+  }
+
+  return [
+    [
+      Math.max(MAP_BOUNDS_CLAMP.south, Math.min(DEFAULT_MAP_BOUNDS[0][0], minLat - MAP_BOUNDS_PADDING.south)),
+      Math.min(DEFAULT_MAP_BOUNDS[0][1], minLon - MAP_BOUNDS_PADDING.west),
+    ],
+    [
+      Math.max(DEFAULT_MAP_BOUNDS[1][0], maxLat + MAP_BOUNDS_PADDING.north),
+      Math.min(MAP_BOUNDS_CLAMP.east, Math.max(DEFAULT_MAP_BOUNDS[1][1], maxLon + MAP_BOUNDS_PADDING.east)),
+    ],
+  ]
 }
 
 function getPredictionZoneKey(code) {
@@ -177,6 +264,7 @@ function buildGeoJSON(geoMap, trafficMap) {
         congestion_class: t.congestion_class ?? null,
         speed_kmh:       t.speed_kmh ?? null,
         data_time:       t.data_time ?? null,
+        min_zoom:        minZoomForSegment(segId, coordinates),
       },
       geometry: { type: 'LineString', coordinates },
     })
@@ -191,6 +279,8 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
   const [isLegendOpen, setIsLegendOpen] = useState(true)
   const [geojson, setGeojson]           = useState(null)
   const [geojsonKey, setGeojsonKey]     = useState(0)
+  const [mapBounds, setMapBounds]       = useState(DEFAULT_MAP_BOUNDS)
+  const [zoom, setZoom]                 = useState(ISTANBUL_ZOOM)
   const [updatedAt, setUpdatedAt]       = useState(null)
   const layer       = LAYERS[activeLayer]
   const geojsonRef  = useRef(null)
@@ -249,6 +339,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
         }
 
         geoMapRef.current = map
+        setMapBounds(computeMapBounds(map))
         loadTraffic()
         intervalId = setInterval(loadTraffic, 60 * 1000)
       })
@@ -281,9 +372,13 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
     if (isPred) {
       return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
     }
+    // Zoom-bağlı render: bu zoom için fazla "ince" olan yollar gizlensin
+    if ((feature.properties.min_zoom ?? 0) > zoom) {
+      return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
+    }
     const color = congestionColor(feature.properties.congestion_class)
     return { color, weight: 3, opacity: 0.85 }
-  }, [viewMode, predResult, predSegmentId, multiBySegmentId])
+  }, [viewMode, predResult, predSegmentId, multiBySegmentId, zoom])
 
   // Hover handler'ları onEachFeature'da stale closure yakalıyor → ref ile her zaman güncel oku
   const viewModeRef    = useRef(viewMode)
@@ -579,10 +674,15 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
     <MapContainer
       center={ISTANBUL_CENTER}
       zoom={ISTANBUL_ZOOM}
+      minZoom={ISTANBUL_MIN_ZOOM}
+      maxBounds={DEFAULT_MAP_BOUNDS}
+      maxBoundsViscosity={0.85}
       style={{ height: '100%', width: '100%' }}
       ref={mapRef}
     >
       <TileLayer attribution={layer.attribution} url={layer.url} key={activeLayer} />
+      <MaxBoundsController bounds={mapBounds} />
+      <ZoomWatcher onZoomChange={setZoom} />
 
       {geojson && (
         <GeoJSON
