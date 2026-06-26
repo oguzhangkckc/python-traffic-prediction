@@ -163,27 +163,35 @@ jobs:
             # can resolve the image names correctly on the server.
             export GITHUB_REPOSITORY="${{ github.repository }}"
 
-            # Bring up application services with forced recreation so the freshly pulled
-            # image and updated command/env definitely take effect.
+            # Static IP/subnet changes require the compose network to be recreated.
+            # `down` does not remove named volumes, so DB data persists.
             cd "${DEPLOY_DIR}"
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate api worker frontend
+            docker compose -f docker-compose.prod.yml down --remove-orphans
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate
 
             # Clean up old images
             docker image prune -af || true
 
-            # Health check — wait up to 120s for API
+            # Health check — API now waits for DB and Redis before uvicorn starts,
+            # so give it a bit more room.
             echo "Waiting for API to be healthy..."
-            for i in $(seq 1 12); do
+            for i in $(seq 1 18); do
               if curl -sf http://localhost:8001/api/v1/health > /dev/null 2>&1; then
                 echo "Health check passed!"
                 break
               fi
-              if [ "$i" -eq 12 ]; then
-                echo "Health check failed after 120s"
+              if [ "$i" -eq 18 ]; then
+                echo "Health check failed after 180s"
+                docker inspect traffic_api --format 'api_cmd={{json .Config.Cmd}}' || true
+                docker inspect traffic_api --format 'api_networks={{json .NetworkSettings.Networks}}' || true
+                docker inspect traffic_timescaledb --format 'timescaledb_networks={{json .NetworkSettings.Networks}}' || true
+                docker inspect traffic_redis --format 'redis_networks={{json .NetworkSettings.Networks}}' || true
+                docker compose -f docker-compose.prod.yml logs timescaledb --tail=40 || true
+                docker compose -f docker-compose.prod.yml logs redis --tail=40 || true
                 docker compose -f docker-compose.prod.yml logs api --tail=50
                 exit 1
               fi
-              echo "Attempt $i/12 — waiting 10s..."
+              echo "Attempt $i/18 — waiting 10s..."
               sleep 10
             done
 

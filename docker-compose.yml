@@ -19,6 +19,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      default:
+        ipv4_address: 172.29.0.10
 
   # ─── Redis ───────────────────────────────────────────────────────────────────
   redis:
@@ -35,6 +38,9 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
+    networks:
+      default:
+        ipv4_address: 172.29.0.11
 
   # ─── FastAPI ─────────────────────────────────────────────────────────────────
   api:
@@ -49,9 +55,9 @@ services:
       - "8000:8000"
     env_file: .env
     environment:
-      DB_HOST: timescaledb
+      DB_HOST: 172.29.0.10
       DB_PORT: 5432
-      REDIS_HOST: redis
+      REDIS_HOST: 172.29.0.11
       REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       WAIT_TIMEOUT_SECONDS: "120"
@@ -75,9 +81,9 @@ services:
       - python -m src.scripts.wait_for_service postgres "$$DB_HOST" "$$DB_PORT" && python -m src.scripts.wait_for_service redis "$$REDIS_HOST" "$$REDIS_PORT" && exec arq src.services.job_manager.UnifiedWorkerSettings
     env_file: .env
     environment:
-      DB_HOST: timescaledb
+      DB_HOST: 172.29.0.10
       DB_PORT: 5432
-      REDIS_HOST: redis
+      REDIS_HOST: 172.29.0.11
       REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       DEBUG: "false"
@@ -113,3 +119,10 @@ volumes:
   redis_data:
   traffic_archive:
   rclone_config:
+
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
