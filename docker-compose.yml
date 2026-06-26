@@ -64,7 +64,10 @@ services:
     build: .
     container_name: traffic_worker
     restart: unless-stopped
-    command: arq src.services.job_manager.UnifiedWorkerSettings
+    command:
+      - /bin/sh
+      - -c
+      - python -m src.scripts.wait_for_redis && exec arq src.services.job_manager.UnifiedWorkerSettings
     env_file: .env
     environment:
       DB_HOST: timescaledb
@@ -72,6 +75,7 @@ services:
       REDIS_HOST: redis
       REDIS_PASSWORD: ""
       DEBUG: "false"
+      REDIS_WAIT_TIMEOUT_SECONDS: "120"
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone
       ARCHIVE_RCLONE_CONFIG: /root/.config/rclone/rclone.conf

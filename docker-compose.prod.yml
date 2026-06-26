@@ -99,7 +99,10 @@ services:
     logging: *default-logging
     restart: unless-stopped
     mem_limit: 1536m
-    command: arq src.services.job_manager.UnifiedWorkerSettings
+    command:
+      - /bin/sh
+      - -c
+      - python -m src.scripts.wait_for_redis && exec arq src.services.job_manager.UnifiedWorkerSettings
     env_file: .env
     environment:
       DB_HOST: timescaledb
@@ -107,6 +110,7 @@ services:
       REDIS_HOST: redis
       REDIS_PASSWORD: ""
       DEBUG: "false"
+      REDIS_WAIT_TIMEOUT_SECONDS: "120"
       # Archive path'leri container içi sabit — .env override etmesin
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone
