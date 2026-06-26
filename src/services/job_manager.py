@@ -15,6 +15,7 @@ Her yeni job şu adımlarla eklenir:
 """
 
 from __future__ import annotations
+import logging
 import sys
 from dataclasses import dataclass
 from typing import Callable, Any
@@ -43,6 +44,7 @@ from src.services.archive_worker import (
 )
 
 _settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 # ── Job tanımı ────────────────────────────────────────────────────────────────
@@ -135,12 +137,21 @@ JOB_REGISTRY: dict[str, JobDefinition] = {
 async def _unified_startup(ctx: dict) -> None:
     from src.infrastructure.logging.setup import setup_logging
     setup_logging()
-    await _prediction_startup(ctx)
-    await _segment_startup(ctx)
+    try:
+        await _prediction_startup(ctx)
+        await _segment_startup(ctx)
+    except Exception:
+        logger.exception("Unified worker startup failed; continuing without startup tasks")
 
 async def _unified_shutdown(ctx: dict) -> None:
-    await _prediction_shutdown(ctx)
-    await _segment_shutdown(ctx)
+    try:
+        await _prediction_shutdown(ctx)
+    except Exception:
+        logger.exception("Prediction worker shutdown failed")
+    try:
+        await _segment_shutdown(ctx)
+    except Exception:
+        logger.exception("Segment worker shutdown failed")
 
 # ── ARQ UnifiedWorkerSettings ─────────────────────────────────────────────────
 class UnifiedWorkerSettings:
@@ -160,6 +171,7 @@ class UnifiedWorkerSettings:
         host=_settings.redis.host,
         port=_settings.redis.port,
         database=_settings.redis.db,
+        password=_settings.redis.password or None,
     )
 
 # ── CLI: python -m src.services.job_manager ───────────────────────────────────

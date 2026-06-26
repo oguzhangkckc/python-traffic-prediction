@@ -188,3 +188,10 @@ jobs:
 
             docker compose -f docker-compose.prod.yml ps
             docker compose -f docker-compose.prod.yml logs api --tail=20
+            WORKER_STATUS="$(docker inspect -f '{{.State.Status}}' traffic_worker 2>/dev/null || true)"
+            if [ "${WORKER_STATUS}" != "running" ]; then
+              echo "Worker is not running (status=${WORKER_STATUS:-unknown})"
+              docker compose -f docker-compose.prod.yml logs worker --tail=80 || true
+              exit 1
+            fi
+            docker compose -f docker-compose.prod.yml logs worker --tail=20

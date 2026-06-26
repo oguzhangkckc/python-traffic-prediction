@@ -121,4 +121,5 @@ class WorkerSettings:
         host=_settings.redis.host,
         port=_settings.redis.port,
         database=_settings.redis.db,
+        password=_settings.redis.password or None,
     )

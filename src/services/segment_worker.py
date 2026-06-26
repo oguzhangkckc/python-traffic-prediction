@@ -203,4 +203,5 @@ class SegmentWorkerSettings:
         host=_s.redis.host,
         port=_s.redis.port,
         database=_s.redis.db,
+        password=_s.redis.password or None,
     )
