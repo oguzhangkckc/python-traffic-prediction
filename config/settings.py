@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import shlex
 from typing import Literal
 
 from pydantic import Field, computed_field
@@ -160,9 +161,16 @@ class ArchiveSettings(BaseSettings):
     parquet_row_group: int = Field(default=100_000, ge=1000)
     rclone_bin: str = Field(default="/usr/bin/rclone")
     rclone_config: str = Field(default="/home/oguzhan/.config/rclone/rclone.conf")
+    rclone_timeout_seconds: int = Field(default=300, ge=30)
+    rclone_extra_args: str = Field(default="")
     # Backfill CLI parametreleri
     backfill_batch_size: int = Field(default=24, ge=1)
     backfill_delay_seconds: float = Field(default=2.0, ge=0)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def rclone_extra_argv(self) -> list[str]:
+        return shlex.split(self.rclone_extra_args)
 
 
 class AdminSettings(BaseSettings):

@@ -7,7 +7,6 @@ Verify: rclone lsjson ile boyut ve varlık kontrolü
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import subprocess
 from pathlib import Path
@@ -16,25 +15,67 @@ from config.settings import ArchiveSettings
 
 logger = logging.getLogger(__name__)
 
-_UPLOAD_TIMEOUT = 300   # saniye — tek dosya için max bekleme
-
 
 def _rclone_base(settings: ArchiveSettings) -> list[str]:
-    return [
+    cmd = [
         settings.rclone_bin,
         "--config", settings.rclone_config,
         "--no-check-certificate",
     ]
+    cmd.extend(settings.rclone_extra_argv)
+    return cmd
 
 
-def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=True,
+async def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
+
+    output_lines: list[str] = []
+
+    async def _drain_output() -> None:
+        if proc.stdout is None:
+            return
+
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+
+            line = raw_line.decode("utf-8", "replace").rstrip()
+            output_lines.append(line)
+            logger.info("rclone: %s", line)
+
+    drain_task = asyncio.create_task(_drain_output())
+
+    try:
+        return_code = await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        await drain_task
+        output = "\n".join(output_lines)
+        raise subprocess.TimeoutExpired(
+            cmd=cmd,
+            timeout=timeout,
+            output=output,
+            stderr=output,
+        ) from exc
+
+    await drain_task
+
+    output = "\n".join(output_lines)
+    if return_code != 0:
+        raise subprocess.CalledProcessError(
+            returncode=return_code,
+            cmd=cmd,
+            output=output,
+            stderr=output,
+        )
+
+    return subprocess.CompletedProcess(cmd, return_code, output, output)
 
 
 async def upload_file(
@@ -53,9 +94,14 @@ async def upload_file(
     last_error: Exception | None = None
     for attempt in range(1, 4):
         try:
-            await asyncio.get_event_loop().run_in_executor(
-                None, lambda c=cmd: _run(c, _UPLOAD_TIMEOUT)
+            logger.info(
+                "upload_file: başlatılıyor — %s → %s (deneme %d, timeout=%ds)",
+                local_path.name,
+                b2_dir,
+                attempt,
+                settings.rclone_timeout_seconds,
             )
+            await _run(cmd, settings.rclone_timeout_seconds)
             logger.info("upload_file: %s → %s (deneme %d)", local_path.name, b2_dir, attempt)
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
@@ -87,9 +133,14 @@ async def upload_dir(
     last_error: Exception | None = None
     for attempt in range(1, 4):
         try:
-            await asyncio.get_event_loop().run_in_executor(
-                None, lambda c=cmd: _run(c, _UPLOAD_TIMEOUT)
+            logger.info(
+                "upload_dir: başlatılıyor — %s → %s (deneme %d, timeout=%ds)",
+                local_dir,
+                b2_dir,
+                attempt,
+                settings.rclone_timeout_seconds,
             )
+            await _run(cmd, settings.rclone_timeout_seconds)
             logger.info("upload_dir: %s → %s (deneme %d)", local_dir, b2_dir, attempt)
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
