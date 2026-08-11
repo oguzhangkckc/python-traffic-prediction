@@ -100,7 +100,6 @@ def _default_sort(model: Any) -> str:
     pks = list(model.__table__.primary_key.columns)
     return pks[0].name if pks else _columns(model)[0]
 
-
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @router.post("/login", response_model=TokenResponse)
