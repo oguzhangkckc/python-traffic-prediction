@@ -1,3 +1,7 @@
+# Project adı klasör adından türerse deploy dizinini taşımak volume isimlerini
+# değiştirir (DB verisi orphan kalır) — bu yüzden sabitlendi.
+name: traffic-prediction
+
 # ─── Ortak log rotation ───────────────────────────────────────────────────────
 # Docker json-file driver default'u SINIRSIZ büyür → ikinci bir disk doluş kaynağı.
 # Her servis max 3×10MB = 30MB log tutar.

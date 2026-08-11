@@ -113,6 +113,8 @@ jobs:
     needs: [build-backend, build-frontend]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
+    env:
+      DEPLOY_DIR: ${{ vars.RPI_DEPLOY_DIR || '/home/www/traffic-prediction' }}
 
     steps:
       - name: Checkout repository
@@ -135,7 +137,7 @@ jobs:
           key: ${{ secrets.RPI_SSH_KEY }}
           port: ${{ secrets.RPI_PORT || 22 }}
           source: "docker-compose.prod.yml,docker/init.sql"
-          target: "/home/${{ secrets.RPI_USER }}/projects/traffic-prediction/"
+          target: "${{ env.DEPLOY_DIR }}/"
 
       - name: Deploy to server
         uses: appleboy/ssh-action@v1.0.3
@@ -149,7 +151,7 @@ jobs:
           script: |
             set -euo pipefail
 
-            DEPLOY_DIR="/home/${{ secrets.RPI_USER }}/projects/traffic-prediction"
+            DEPLOY_DIR="${{ env.DEPLOY_DIR }}"
             API_IMAGE="ghcr.io/${{ env.BACKEND_IMAGE }}:latest"
             FRONTEND_IMAGE="ghcr.io/${{ env.FRONTEND_IMAGE }}:latest"
 
