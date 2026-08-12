@@ -169,7 +169,13 @@ jobs:
             # `down` does not remove named volumes, so DB data persists.
             cd "${DEPLOY_DIR}"
             docker compose -f docker-compose.prod.yml down --remove-orphans
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate
+            # `migrate` servisi (tek seferlik) şemayı head'e taşır; api/worker onun
+            # başarıyla bitmesini bekler, başarısız olursa deploy burada durur.
+            if ! docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate; then
+              docker compose -f docker-compose.prod.yml logs migrate --tail=80 || true
+              exit 1
+            fi
+            docker compose -f docker-compose.prod.yml logs migrate --tail=30 || true
 
             # Clean up old images
             docker image prune -af || true

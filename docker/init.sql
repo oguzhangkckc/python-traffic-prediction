@@ -1,3 +1,8 @@
+-- DİKKAT: Bu dosya yalnızca BOŞ bir postgres volume'ünde bir kez çalışır ve sadece
+-- çekirdek şemayı kurar. Şemanın tek doğruluk kaynağı alembic migration'larıdır;
+-- her deploy'da `migrate` servisi (python -m src.scripts.migrate) eksik olan her
+-- şeyi uygular. Yeni tablo/kolon eklerken buraya DEĞİL, migrations/versions/ altına yaz.
+
 -- TimescaleDB uzantısını aktif et
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 

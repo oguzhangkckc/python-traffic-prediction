@@ -80,6 +80,29 @@ services:
       default:
         ipv4_address: 172.29.0.11
 
+  # ─── DB Migration (tek seferlik) ─────────────────────────────────────────────
+  # Şemanın tek doğruluk kaynağı alembic. init.sql yalnızca boş volume'de bir kez
+  # çalıştığı için (DB reset/yeni sunucu = eksik tablo), her deploy'da burada
+  # `upgrade head` koşulur. Migration'lar idempotent — eksik olan neyse o uygulanır.
+  migrate:
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
+    container_name: traffic_migrate
+    logging: *default-logging
+    restart: "no"
+    mem_limit: 512m
+    command:
+      - /bin/sh
+      - -c
+      - python -m src.scripts.wait_for_service postgres "$$DB_HOST" "$$DB_PORT" && python -m src.scripts.migrate
+    env_file: .env
+    environment:
+      DB_HOST: 172.29.0.10
+      DB_PORT: 5432
+      WAIT_TIMEOUT_SECONDS: "120"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
   # ─── FastAPI ─────────────────────────────────────────────────────────────────
   api:
     image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
@@ -108,6 +131,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # ─── ARQ Worker ──────────────────────────────────────────────────────────────
   worker:
@@ -141,6 +166,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # ─── Frontend ────────────────────────────────────────────────────────────────
   frontend:

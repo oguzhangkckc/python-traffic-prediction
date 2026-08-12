@@ -154,13 +154,53 @@ async def sync_segment_geometry(ctx: dict) -> None:
             logger.info("sync_segment_geometry: sayfa %d — %d segment işlendi", page, len(rows))
             page += 1
 
+    if total:
+        await _align_locations_to_segments()
+
     logger.info("sync_segment_geometry tamamlandı — toplam %d satır", total)
+
+
+async def _align_locations_to_segments() -> None:
+    """0011 migration'ının hizalaması: taze DB'de geometri henüz yokken no-op
+    olduğu için geometri dolduktan sonra burada tekrar çalıştırılır."""
+    from sqlalchemy import text
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.infrastructure.database.location_alignment import alignment_statements
+
+    async with AsyncSessionLocal() as session:
+        try:
+            for stmt in alignment_statements():
+                await session.execute(text(stmt))
+            await session.commit()
+            logger.info("Lokasyon koordinatları segment orta noktalarına hizalandı")
+        except Exception as e:
+            await session.rollback()
+            logger.error("Lokasyon hizalama hatası: %s", e)
+
+
+async def _ensure_segment_geometry(ctx: dict) -> None:
+    """Geometri tablosu boşsa (DB sıfırlanmış olabilir) haftalık cron'u bekleme."""
+    from sqlalchemy import text
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        count = await session.scalar(text("SELECT count(*) FROM segment_geometry"))
+
+    if count:
+        return
+
+    logger.warning("segment_geometry boş — geometri senkronu şimdi başlatılıyor")
+    await sync_segment_geometry(ctx)
 
 
 async def startup(ctx: dict) -> None:
     logger.info("Segment Worker başlatılıyor...")
     # Worker ayağa kalktığında tünel listesini hemen senkronize et
     await sync_tunnel_segments(ctx)
+    try:
+        await _ensure_segment_geometry(ctx)
+    except Exception:
+        logger.exception("segment_geometry kontrolü başarısız")
 
 
 async def shutdown(ctx: dict) -> None:

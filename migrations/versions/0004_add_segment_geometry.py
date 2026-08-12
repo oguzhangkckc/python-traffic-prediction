@@ -6,8 +6,6 @@ Create Date: 2026-04-26
 """
 
 from alembic import op
-import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import JSONB
 
 revision = "0004"
 down_revision = "0003"
@@ -16,14 +14,15 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        "segment_geometry",
-        sa.Column("segment_id", sa.Integer(), primary_key=True, nullable=False),
-        sa.Column("coordinates", JSONB(), nullable=False),   # [[lat,lon], ...]
-        sa.Column("district", sa.String(100), nullable=True),
-        sa.Column("fetched_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-    )
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS segment_geometry (
+            segment_id  INTEGER PRIMARY KEY,
+            coordinates JSONB NOT NULL,          -- [[lat, lon], ...]
+            district    VARCHAR(100),
+            fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+    """)
 
 
 def downgrade() -> None:
-    op.drop_table("segment_geometry")
+    op.execute("DROP TABLE IF EXISTS segment_geometry")

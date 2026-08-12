@@ -1,7 +1,7 @@
 """Set segment_traffic chunk_time_interval to 1 hour
 
-Revision ID: 0004
-Revises: 0003
+Revision ID: 0013
+Revises: 0012
 Create Date: 2026-06-08
 
 Neden: segment_traffic retention'ı 24 saat (ARCHIVE_RETENTION_HOURS), ama chunk
@@ -18,8 +18,8 @@ mevcut 7 günlük chunk'lar kendi hâllerinde yaşlanıp retention ile düşer.
 
 from alembic import op
 
-revision = "0004"
-down_revision = "0003"
+revision = "0013"
+down_revision = "0012"
 branch_labels = None
 depends_on = None
 

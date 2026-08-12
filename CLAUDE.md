@@ -108,9 +108,24 @@ arq src.services.job_manager.UnifiedWorkerSettings
 # Kayıtlı job'ları ve zamanlamalarını listele
 python -m src.services.job_manager
 
-# Migrations
-alembic upgrade head
+# Migrations (şema drift kontrolü + upgrade head; deploy'da otomatik koşar)
+python -m src.scripts.migrate
 ```
+
+## Şema Yönetimi
+- Şemanın tek doğruluk kaynağı **alembic migration'larıdır**. `docker/init.sql` yalnızca
+  boş bir postgres volume'ünde bir kez çalışır (çekirdek şema) — yeni tablo/kolon
+  oraya değil, `migrations/versions/` altına yazılır.
+- Compose'daki tek seferlik `migrate` servisi her deploy'da `src.scripts.migrate`
+  çalıştırır; `api` ve `worker` onun başarıyla bitmesini bekler.
+- Tüm migration'lar idempotent (`IF NOT EXISTS` / guard'lı) — init.sql ile kurulmuş
+  DB üzerinde de baştan koşabilir.
+- `src.scripts.migrate` ORM metadata'sındaki tabloları DB ile karşılaştırır; eksik
+  tablo varsa `alembic_version` yanlış revision'da takılı kalmış demektir → `stamp base`
+  + tüm zincir yeniden koşar (self-heal).
+- `segment_geometry` verisi worker başlangıcında boşsa otomatik doldurulur
+  (`_ensure_segment_geometry`), ardından lokasyon koordinatları segment orta
+  noktalarına hizalanır.
 
 ## API Endpoints
 - `GET /api/v1/health` - Health check

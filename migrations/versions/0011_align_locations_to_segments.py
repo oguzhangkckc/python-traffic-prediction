@@ -10,39 +10,19 @@ Create Date: 2026-05-17
 
 from alembic import op
 
+from src.infrastructure.database.location_alignment import alignment_statements
+
 revision = "0011"
 down_revision = "0010"
 branch_labels = None
 depends_on = None
 
 
-# (location_codes_to_update, segment_id_reference)
-MAPPINGS = [
-    (["CAGLAYAN",       "CAGLAYAN_DONUS"],       11746),
-    (["KUMKAPI",        "KUMKAPI_DONUS"],         2091),
-    (["D100_KOZYATAGI", "D100_KOZYATAGI_DONUS"], 10314),
-    (["D100_KARTAL",    "D100_KARTAL_DONUS"],      325),
-]
-
-
 def upgrade() -> None:
-    for codes, seg_id in MAPPINGS:
-        code_list = ",".join(f"'{c}'" for c in codes)
-        op.execute(f"""
-            UPDATE traffic_locations
-            SET lat = m.mid_lat, lon = m.mid_lon
-            FROM (
-                SELECT
-                    AVG((coord->>0)::float) AS mid_lat,
-                    AVG((coord->>1)::float) AS mid_lon
-                FROM segment_geometry,
-                     jsonb_array_elements(coordinates) AS coord
-                WHERE segment_id = {seg_id}
-            ) m
-            WHERE code IN ({code_list})
-              AND m.mid_lat IS NOT NULL
-              AND m.mid_lon IS NOT NULL
-        """)
+    # segment_geometry boşsa (taze DB) hepsi no-op olur; geometri senkronu
+    # tamamlandığında sync_segment_geometry aynı UPDATE'leri tekrar çalıştırır.
+    for stmt in alignment_statements():
+        op.execute(stmt)
 
 
 def downgrade() -> None:

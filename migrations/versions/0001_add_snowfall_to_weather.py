@@ -6,7 +6,6 @@ Create Date: 2026-03-06
 """
 
 from alembic import op
-import sqlalchemy as sa
 
 revision = "0001"
 down_revision = None
@@ -15,7 +14,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("weather_data", sa.Column("snowfall", sa.Float(), nullable=True))
+    # init.sql sıfırdan kurulan DB'de bu kolonu zaten oluşturuyor; migration'lar
+    # her deploy'da baştan koşabilsin diye idempotent.
+    op.execute("ALTER TABLE weather_data ADD COLUMN IF NOT EXISTS snowfall DOUBLE PRECISION")
 
 
 def downgrade() -> None:

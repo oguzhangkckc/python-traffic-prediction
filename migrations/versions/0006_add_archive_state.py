@@ -5,7 +5,6 @@ Revises: 0005
 Create Date: 2026-05-02
 """
 
-import sqlalchemy as sa
 from alembic import op
 
 revision = "0006"
@@ -15,31 +14,31 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        "archive_state",
-        sa.Column("table_name", sa.String(50), nullable=False),
-        sa.Column("hour_bucket", sa.DateTime(timezone=True), nullable=False),
-        # pending → exported → uploaded → verified → cleaned  (or failed at any step)
-        sa.Column("status", sa.String(20), nullable=False, server_default="pending"),
-        sa.Column("row_count", sa.BigInteger(), nullable=True),
-        sa.Column("file_size_bytes", sa.BigInteger(), nullable=True),
-        sa.Column("sha256", sa.String(64), nullable=True),
-        sa.Column("b2_path", sa.Text(), nullable=True),
-        sa.Column("exported_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("uploaded_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("cleaned_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("error", sa.Text(), nullable=True),
-        sa.Column("retry_count", sa.SmallInteger(), nullable=False, server_default="0"),
-        sa.PrimaryKeyConstraint("table_name", "hour_bucket", name="pk_archive_state"),
-    )
-    op.create_index(
-        "idx_archive_state_status",
-        "archive_state",
-        ["table_name", "status", "hour_bucket"],
-    )
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS archive_state (
+            table_name      VARCHAR(50) NOT NULL,
+            hour_bucket     TIMESTAMPTZ NOT NULL,
+            -- pending → exported → uploaded → verified → cleaned (or failed at any step)
+            status          VARCHAR(20) NOT NULL DEFAULT 'pending',
+            row_count       BIGINT,
+            file_size_bytes BIGINT,
+            sha256          VARCHAR(64),
+            b2_path         TEXT,
+            exported_at     TIMESTAMPTZ,
+            uploaded_at     TIMESTAMPTZ,
+            verified_at     TIMESTAMPTZ,
+            cleaned_at      TIMESTAMPTZ,
+            error           TEXT,
+            retry_count     SMALLINT NOT NULL DEFAULT 0,
+            CONSTRAINT pk_archive_state PRIMARY KEY (table_name, hour_bucket)
+        )
+    """)
+    op.execute("""
+        CREATE INDEX IF NOT EXISTS idx_archive_state_status
+            ON archive_state (table_name, status, hour_bucket)
+    """)
 
 
 def downgrade() -> None:
-    op.drop_index("idx_archive_state_status", table_name="archive_state")
-    op.drop_table("archive_state")
+    op.execute("DROP INDEX IF EXISTS idx_archive_state_status")
+    op.execute("DROP TABLE IF EXISTS archive_state")

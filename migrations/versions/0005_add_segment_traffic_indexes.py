@@ -15,20 +15,17 @@ depends_on = None
 
 def upgrade() -> None:
     # MAX(collected_at) sorgusunu hızlandırır
-    op.create_index(
-        "idx_segment_traffic_collected_at",
-        "segment_traffic",
-        ["collected_at"],
-        postgresql_ops={"collected_at": "DESC"},
-    )
+    op.execute("""
+        CREATE INDEX IF NOT EXISTS idx_segment_traffic_collected_at
+            ON segment_traffic (collected_at DESC)
+    """)
     # JOIN: collected_at + segment_id
-    op.create_index(
-        "idx_segment_traffic_join",
-        "segment_traffic",
-        ["collected_at", "segment_id"],
-    )
+    op.execute("""
+        CREATE INDEX IF NOT EXISTS idx_segment_traffic_join
+            ON segment_traffic (collected_at, segment_id)
+    """)
 
 
 def downgrade() -> None:
-    op.drop_index("idx_segment_traffic_join", table_name="segment_traffic")
-    op.drop_index("idx_segment_traffic_collected_at", table_name="segment_traffic")
+    op.execute("DROP INDEX IF EXISTS idx_segment_traffic_join")
+    op.execute("DROP INDEX IF EXISTS idx_segment_traffic_collected_at")
