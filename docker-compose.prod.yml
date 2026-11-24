@@ -24,6 +24,9 @@ services:
     # restart: unless-stopped sayesinde de anında yeniden ayağa kalkar.
     mem_limit: 2g
     shm_size: 256mb
+    # Kapanış checkpoint'i SD kartta 10s'yi (Docker default) aşabiliyor; SIGKILL
+    # yiyen Postgres açılışta WAL recovery'ye giriyor ve deploy'u düşürüyordu.
+    stop_grace_period: 2m
     environment:
       POSTGRES_USER: ${DB_USER:-traffic_user}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
@@ -57,6 +60,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      # Crash recovery 2026-11-24'te ~51s sürdü; retries'ın 50s'lik bütçesi yetmedi.
+      start_period: 3m
     networks:
       default:
         ipv4_address: 172.29.0.10
