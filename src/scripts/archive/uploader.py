@@ -26,8 +26,15 @@ def _rclone_base(settings: ArchiveSettings) -> list[str]:
         # retry'lar timeout bütçesi içinde hızlıca döner, job hard-kill olmaz.
         "--contimeout", "15s",
         "--timeout", "120s",
-        "--low-level-retries", "20",
+        # B2'nin indirme host'u (f00X.backblazeb2.com) bu ağdan gelen bağlantıları
+        # resetliyor; 20 low-level retry + B2 pacer backoff 300s'lik upload
+        # bütçesini tek başına tüketiyordu.
+        "--low-level-retries", "3",
         "--retries", "3",
+        # B2'de aynı içerikli dosya zaten varsa rclone mtime'ı güncellemek için
+        # o indirme host'una HEAD atıyor ve takılıyor; yeniden export edilen bir
+        # saat bu yüzden her saatlik job'ı 900s'de düşürüyordu.
+        "--no-update-modtime",
         # Pi + küçük dosyalar: paralel handshake açma, tek akışta yükle.
         "--transfers", "1",
         "--checkers", "1",
