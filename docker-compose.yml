@@ -129,6 +129,7 @@ services:
       context: ./frontend
       args:
         VITE_API_URL: http://localhost:8000
+        VITE_CARTO_API_KEY: ${VITE_CARTO_API_KEY:-}
     container_name: traffic_frontend
     restart: unless-stopped
     ports:

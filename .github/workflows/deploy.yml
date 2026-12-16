@@ -107,6 +107,7 @@ jobs:
           cache-to: type=gha,scope=frontend,mode=max
           build-args: |
             VITE_API_URL=${{ secrets.VITE_API_URL }}
+            VITE_CARTO_API_KEY=${{ secrets.VITE_CARTO_API_KEY }}
 
   # ─── Deploy ──────────────────────────────────────────────────────────────────
   deploy:

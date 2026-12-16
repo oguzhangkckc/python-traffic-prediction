@@ -19,15 +19,21 @@ const DEFAULT_MAP_BOUNDS = [
 const MAP_BOUNDS_PADDING = { south: 0.08, west: 0.12, north: 0.05, east: 0.12 }
 const MAP_BOUNDS_CLAMP = { south: 40.76, east: 29.98 }
 
+const CARTO_API_KEY = import.meta.env.VITE_CARTO_API_KEY
+// CARTO watermarks every tile requested without a key ("API KEY REQUIRED") since Aug 2026.
+const cartoTileUrl = (style) =>
+  `https://basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}{r}.png` +
+  (CARTO_API_KEY ? `?key=${encodeURIComponent(CARTO_API_KEY)}` : '')
+
 const LAYERS = {
   dark: {
     label: '🌆 Akşam',
-    url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+    url: cartoTileUrl('dark_all'),
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
   },
   standard: {
     label: '🌤️ Gündüz',
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+    url: cartoTileUrl('voyager'),
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
   },
   satellite: {
