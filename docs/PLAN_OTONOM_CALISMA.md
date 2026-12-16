@@ -1080,7 +1080,8 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
   bildirimini de açık tut**. Telegram'ın kendisi bozulduğunda (E2) haber oradan gelir.
 
 ### Faz 2 — Otomatik takvim (tatil, arife, Ramazan, elle istisnalar)
-- **Branch / PR:** `faz-2-takvim` (`main` @ `7d882e8`'den) · PR linki aşağıda
+- **Branch / PR:** `faz-2-takvim` (`main` @ `7d882e8`'den) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/7
 - **Yapılanlar:**
   - 2.1 `src/data/preprocessors/holiday_calendar.py` baştan yazıldı. Artık tek takvim kaynağı;
     CSV okumuyor.
