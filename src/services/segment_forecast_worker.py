@@ -2,10 +2,10 @@
 Tüm segmentler için canlı trafik tahmini — ARQ job'ları.
 
 Job'lar (zamanlamalar job_manager.py'de):
-  aggregate_segment_bins      :01 :16 :31 :46  segment_traffic → segment_traffic_15m (son 2 bin, upsert)
+  aggregate_segment_bins      :01 :16 :31 :46  segment_traffic → segment_traffic_15m (son 2 bin, upsert)  [bağlı]
+  export_daily_segment_bins   her gece 00:40   dünün 15 dk özetleri → bin parquet deposu                  [bağlı]
   generate_segment_forecasts  :03 :18 :33 :48  son 7 günlük panel → tüm segmentler × ufuklar → Redis
   evaluate_segment_forecasts  her saat :52     önceki saatin tahminlerini gerçekleşenle karşılaştır → DB
-  export_daily_segment_bins   her gece 00:40   dünün 15 dk özetleri → bin parquet deposu
   refresh_segment_profile     Pazartesi 02:40  haftalık profili son 56 günle yenile (yeniden eğitim yok)
 
 Redis anahtarları:
@@ -217,28 +217,57 @@ async def _weather_for(panel, max_k: int):
 
 # ── Job: 15 dk toplama ────────────────────────────────────────────────────────
 
-async def aggregate_segment_bins(ctx: dict, lookback_bins: int = 2) -> int:
-    """Son tamamlanmış `lookback_bins` bin'i segment_traffic'ten özetle (idempotent upsert)."""
+async def _aggregate_window(lo: datetime, hi: datetime) -> int:
     from sqlalchemy import text
 
     from src.infrastructure.database.connection import AsyncSessionLocal
 
-    s = _settings()
-    bm = s.bin_minutes
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(text(_AGG_SQL), {"bin_s": _settings().bin_minutes * 60, "lo": lo, "hi": hi})
+        await session.commit()
+    return res.rowcount or 0
+
+
+async def aggregate_segment_bins(ctx: dict, lookback_bins: int = 2) -> int | bool:
+    """Son tamamlanmış `lookback_bins` bin'i segment_traffic'ten özetle (idempotent upsert)."""
+    bm = _settings().bin_minutes
     hi = _floor(datetime.now(timezone.utc), bm)
     lo = hi - timedelta(minutes=bm * lookback_bins)
     t0 = time.time()
-    async with AsyncSessionLocal() as session:
-        try:
-            res = await session.execute(text(_AGG_SQL), {"bin_s": bm * 60, "lo": lo, "hi": hi})
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            logger.exception("aggregate_segment_bins başarısız (%s → %s)", lo, hi)
-            return 0
-    n = res.rowcount or 0
+    try:
+        n = await _aggregate_window(lo, hi)
+    except Exception:
+        logger.exception("aggregate_segment_bins başarısız (%s → %s)", lo, hi)
+        return False
     logger.info("aggregate_segment_bins: %s → %s, %d satır (%.1fs)", lo.isoformat(), hi.isoformat(), n, time.time() - t0)
     return n
+
+
+async def aggregate_segment_bins_catchup(max_hours: int = 24) -> int:
+    """Son mevcut bin'den (en çok max_hours geriye; ham veri ~24 saat tutuluyor) bugüne kadar
+    olan bin'leri saat saat özetler. Kısa bir kesintide yalnız boşluk, ilk kurulumda son gün
+    işlenir. Hata yukarı fırlar (çağıran loglar)."""
+    from sqlalchemy import text
+
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    bm = _settings().bin_minutes
+    hi = _floor(datetime.now(timezone.utc), bm)
+    floor_lo = hi - timedelta(hours=max_hours)
+    async with AsyncSessionLocal() as session:
+        last = await session.scalar(
+            text("SELECT max(bin_start) FROM segment_traffic_15m WHERE bin_start >= :lo"), {"lo": floor_lo}
+        )
+    # son bin, worker durduğunda yarım kalmış olabilir → onu da yeniden özetle
+    lo = max(floor_lo, last - timedelta(minutes=bm)) if last else floor_lo
+    total = 0
+    cur = lo
+    while cur < hi:
+        nxt = min(hi, cur + timedelta(hours=1))
+        total += await _aggregate_window(cur, nxt)
+        cur = nxt
+    logger.info("aggregate_segment_bins_catchup: %s → %s, %d satır", lo.isoformat(), hi.isoformat(), total)
+    return total
 
 
 # ── Job: tahmin üret ──────────────────────────────────────────────────────────
@@ -298,10 +327,10 @@ async def generate_segment_forecasts(ctx: dict) -> dict | None:
             "horizon_min": h,
             "target_start": tgt.isoformat(),
             "target_end": (tgt + pd.Timedelta(minutes=bm)).isoformat(),
-            "segments": [[sid, v, c] for sid, v, c in zip(seg_list, sp, cl)],
+            "segments": [[sid, v, c] for sid, v, c in zip(seg_list, sp, cl, strict=True)],
         }
         pipe.setex(f"segfc:h:{h}", s.latest_ttl_seconds, json.dumps(payload, separators=(",", ":")))
-        for sid, v, c in zip(seg_list, sp, cl):
+        for sid, v, c in zip(seg_list, sp, cl, strict=True):
             per_seg[sid].append([h, v, c])
     pipe.delete("segfc:seg")
     mapping = {str(sid): json.dumps(vals, separators=(",", ":")) for sid, vals in per_seg.items()}
@@ -456,15 +485,3 @@ async def refresh_segment_profile(ctx: dict) -> dict | None:
     return info
 
 
-# ── Startup ───────────────────────────────────────────────────────────────────
-
-async def segment_forecast_startup(ctx: dict) -> None:
-    """Worker açılırken: son 6 saatin bin'lerini tamamla, eksik günlük parquet'leri yaz."""
-    try:
-        await aggregate_segment_bins(ctx, lookback_bins=6 * 60 // _settings().bin_minutes)
-    except Exception:
-        logger.exception("segment_forecast_startup: aggregate catch-up başarısız")
-    try:
-        await export_daily_segment_bins(ctx)
-    except Exception:
-        logger.exception("segment_forecast_startup: günlük export başarısız")

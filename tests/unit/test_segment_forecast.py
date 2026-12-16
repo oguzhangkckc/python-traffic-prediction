@@ -46,7 +46,7 @@ def _write_raw(root, hour_ts: pd.Timestamp, rows: list[tuple]):
          / f"day={hour_ts.day:02d}" / f"hour={hour_ts.hour:02d}"
          / f"segment_traffic_{hour_ts.strftime('%Y-%m-%d_%H')}.parquet")
     p.parent.mkdir(parents=True, exist_ok=True)
-    coll, sid, spd, cc = zip(*rows)
+    coll, sid, spd, cc = zip(*rows, strict=True)
     t = pa.table({
         "collected_at": pa.array(pd.DatetimeIndex(coll).tz_convert("UTC"), type=pa.timestamp("us", tz="UTC")),
         "segment_id": pa.array(sid, pa.int32()),
@@ -78,8 +78,24 @@ def test_ingest_median_and_filters(tmp_path):
     assert r.segment_id == 7 and r.bin_start == pd.Timestamp("2026-11-05T13:00Z")
     assert r.speed_kmh == pytest.approx(40.0)  # medyan(40, 50, 10)
     assert r.congestion_class == 1 and r.n_obs == 3
+
     assert df.iloc[1].bin_start == pd.Timestamp("2026-11-05T13:15Z")
     assert set(df.segment_id) == {7, 9}
+
+
+def test_aggregate_files_with_pi_limits_matches_default(tmp_path):
+    from src.segment_forecast.ingest import aggregate_files, day_files
+
+    h = pd.Timestamp("2026-11-05T13:00Z")
+    _write_raw(tmp_path / "arch", h, [
+        ("2026-11-05T13:01Z", 7, 40.0, 1), ("2026-11-05T13:05Z", 7, 50.0, 2),
+        ("2026-11-05T13:16Z", 7, 30.0, 2), ("2026-11-05T13:02Z", 9, 20.0, None),
+    ])
+    files = day_files(tmp_path / "arch", date(2026, 11, 5))
+    spill = tmp_path / "spill"
+    limited = aggregate_files(files, BM, threads=2, memory_limit="64MB", spill_dir=spill)
+    assert limited.equals(aggregate_files(files, BM))
+    assert spill.is_dir()
 
 
 # ── profil / eşikler ────────────────────────────────────────────────────────

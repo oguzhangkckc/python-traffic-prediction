@@ -140,7 +140,11 @@ def test_registry_names_unchanged_and_wrapped():
 
     names = list(JOB_REGISTRY)
     assert names[: len(PRE_FAZ1_JOBS)] == PRE_FAZ1_JOBS
-    assert names[len(PRE_FAZ1_JOBS):] == ["monitor_system", "daily_summary", "refresh_calendar_overrides"]
+    assert names[len(PRE_FAZ1_JOBS):] == [
+        "monitor_system", "daily_summary", "refresh_calendar_overrides",
+        "aggregate_segment_bins", "materialize_location_measurements",
+        "backfill_location_measurements", "export_daily_segment_bins",
+    ]
     for name, job in JOB_REGISTRY.items():
         assert job.name == name
         assert job.fn.__qualname__ == name
@@ -148,7 +152,10 @@ def test_registry_names_unchanged_and_wrapped():
         assert job.cron_job.coroutine is job.fn
         assert hasattr(job.fn, "__wrapped__"), f"{name} heartbeat ile sarılmamış"
         assert job.max_silence > timedelta(0)
-    assert [f.__qualname__ for f in UnifiedWorkerSettings.functions] == names
+    # cron olmayan, açılışta kuyruğa atılan tek job
+    from src.services.location_worker import STARTUP_CATCHUP_JOB
+
+    assert [f.__qualname__ for f in UnifiedWorkerSettings.functions] == [*names, STARTUP_CATCHUP_JOB]
     assert [c.name for c in UnifiedWorkerSettings.cron_jobs] == [f"cron:{n}" for n in names]
 
 
@@ -161,6 +168,25 @@ def test_max_silence_values():
     assert silence["generate_predictions"] == timedelta(hours=2)
     assert silence["write_daily_manifest"] == timedelta(hours=26)
     assert silence["backup_schema_metadata"] == timedelta(days=8)
+    assert silence["aggregate_segment_bins"] == timedelta(minutes=30)
+    assert silence["materialize_location_measurements"] == timedelta(hours=3)
+    assert silence["backfill_location_measurements"] == timedelta(hours=3)
+    assert silence["export_daily_segment_bins"] == timedelta(hours=26)
+
+
+def test_location_jobs_schedule():
+    from src.services.job_manager import JOB_REGISTRY
+
+    def minutes(name):
+        return JOB_REGISTRY[name].cron_job.minute
+
+    assert minutes("aggregate_segment_bins") == {1, 16, 31, 46}
+    assert minutes("materialize_location_measurements") == 5
+    assert minutes("backfill_location_measurements") == 25
+    # tahmin, :05'te yazılan ölçümden sonra koşmalı
+    assert minutes("generate_predictions") > minutes("materialize_location_measurements")
+    export = JOB_REGISTRY["export_daily_segment_bins"].cron_job
+    assert (export.hour, export.minute) == (0, 40)
 
 
 # ── TKM metrikleri ────────────────────────────────────────────────────────────

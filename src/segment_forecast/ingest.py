@@ -49,8 +49,19 @@ def day_files(archive_root: Path, day: date) -> list[Path]:
     return sorted(base.glob("hour=*/*.parquet"))
 
 
-def aggregate_files(files: list[Path], bin_minutes: int = 15, threads: int | None = None) -> pa.Table:
-    """Ham parquet dosyalarını bin'lere özetle (DuckDB)."""
+def aggregate_files(
+    files: list[Path],
+    bin_minutes: int = 15,
+    threads: int | None = None,
+    *,
+    memory_limit: str | None = None,
+    spill_dir: str | Path | None = None,
+) -> pa.Table:
+    """Ham parquet dosyalarını bin'lere özetle (DuckDB).
+
+    memory_limit/threads/spill_dir Pi'de worker konteynerinin bellek sınırını korumak için:
+    limit aşılınca DuckDB OOM yerine spill_dir'e taşar.
+    """
     import duckdb
 
     if not files:
@@ -60,6 +71,11 @@ def aggregate_files(files: list[Path], bin_minutes: int = 15, threads: int | Non
         con.execute("SET TimeZone='UTC'")
         if threads:
             con.execute(f"SET threads={int(threads)}")
+        if memory_limit:
+            con.execute(f"SET memory_limit='{_sql_literal(memory_limit)}'")
+        if spill_dir:
+            Path(spill_dir).mkdir(parents=True, exist_ok=True)
+            con.execute(f"SET temp_directory='{_sql_literal(str(spill_dir))}'")
         bin_s = int(bin_minutes) * 60
         file_list = [str(f) for f in files]
         q = f"""
@@ -81,8 +97,12 @@ def aggregate_files(files: list[Path], bin_minutes: int = 15, threads: int | Non
         con.close()
 
 
+def _sql_literal(value: str) -> str:
+    return value.replace("'", "''")
+
+
 def _sql_list(items: list[str]) -> str:
-    return "[" + ", ".join("'" + i.replace("'", "''") + "'" for i in items) + "]"
+    return "[" + ", ".join("'" + _sql_literal(i) + "'" for i in items) + "]"
 
 
 def _to_arrow(result) -> pa.Table:
@@ -110,6 +130,9 @@ def ingest_local(
     bin_minutes: int = 15,
     overwrite: bool = False,
     threads: int | None = None,
+    *,
+    memory_limit: str | None = None,
+    spill_dir: str | Path | None = None,
 ) -> dict:
     """Yerel arşiv kopyasından [start_day, end_day] (UTC günleri, dahil) aralığını özetle."""
     archive_root = Path(archive_root)
@@ -127,7 +150,7 @@ def ingest_local(
         missing = sorted(set(range(24)) - hours)
         if missing:
             stats["missing_hours"][day.isoformat()] = missing
-        table = aggregate_files(files, bin_minutes, threads)
+        table = aggregate_files(files, bin_minutes, threads, memory_limit=memory_limit, spill_dir=spill_dir)
         store.write_day(day, table)
         stats["days_written"] += 1
         stats["rows"] += table.num_rows
@@ -185,6 +208,8 @@ def ingest_from_b2(
     bin_minutes: int = 15,
     overwrite: bool = False,
     threads: int | None = None,
+    *,
+    memory_limit: str | None = None,
 ) -> dict:
     """Her günü B2'den geçici klasöre indir, özetle, ham dosyaları sil (disk dostu)."""
     stats = {"days_written": 0, "days_skipped": 0, "days_missing": 0, "rows": 0, "missing_hours": {}}
@@ -196,7 +221,10 @@ def ingest_from_b2(
         work = base_tmp / day.isoformat()
         try:
             rclone_copy_days(archive_settings, work, [day])
-            s = ingest_local(work, store, day, day, bin_minutes, overwrite=True, threads=threads)
+            s = ingest_local(
+                work, store, day, day, bin_minutes, overwrite=True, threads=threads,
+                memory_limit=memory_limit, spill_dir=work / "duckdb_spill",
+            )
             for k in ("days_written", "days_missing", "rows"):
                 stats[k] += s[k]
             stats["missing_hours"].update(s["missing_hours"])
