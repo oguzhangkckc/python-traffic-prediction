@@ -37,12 +37,16 @@
   ORM metadata'sına bakıyor).
 - Yeni bağımlılık → `requirements.txt` (alt sınır) **ve** `constraints.txt` (tam pin).
 - Yeni davranışlar env ile kapatılabilir olsun (feature flag), varsayılan güvenli olsun.
-  Tüm yeni env değişkenlerini `.env.example`'a açıklamasıyla ekle.
+  Tüm yeni env değişkenlerini `.env.example`'a açıklamasıyla ekle. `.env.example` her fazda
+  o fazın değişkenleriyle büyür; Faz 7 sonunda mevcut tüm değişkenler (`DB_*`, `REDIS_*`,
+  `TKM_*`, `ARCHIVE_*`, `ADMIN_*`, `PREDICTION_*` …) sır içermeyen örneklerle listelenmiş olur.
 - Sır (token, şifre) asla repoya girmez.
 - Arşiv güvenlik prensipleri (`TODO.md` başı) **değiştirilemez**; Faz 4 bunları güçlendirir.
 - Her faz testleriyle gelir: DB gerektirmeyen birim testleri `tests/unit/`, DB gerektirenler
   `tests/integration/` (dev compose ile; `pytest -m integration`). Çalıştır:
   `pytest tests/unit -q` ve değişen dosyalarda `ruff check`.
+- Ruff: mevcut borç ayrı iş. Faz 1'den itibaren yazılan/değiştirilen kodda
+  `ruff check --select F,E9,B <dosyalar>` temiz olmalı; komutun çıktısı faz raporuna girer.
 - Raspberry Pi kısıtları: worker `mem_limit: 1536m`, api `1g`. Ağır işleri buna göre tasarla
   (parça parça işleme, akış halinde okuma).
 - Zaman: DB'de her şey **UTC timestamptz**. Takvim özellikleri (saat, gün, tatil) **her zaman
@@ -121,24 +125,26 @@ Bugün toplama durursa, TKM API değişirse, B2 yüklemesi bozulursa kimse haber
 kendi kontrollerini bu altyapıya ekler.
 
 ### 1.1 Bildirim katmanı — `src/infrastructure/notify/`
-- [ ] `Notifier` arayüzü + iki uygulama:
+- [x] `Notifier` arayüzü + iki uygulama:
   - **Telegram** (birincil): `NOTIFY_TELEGRAM_BOT_TOKEN`, `NOTIFY_TELEGRAM_CHAT_ID`. httpx ile
     `sendMessage`, 10 sn timeout, 3 deneme.
   - **E-posta** (opsiyonel): `NOTIFY_SMTP_HOST/PORT/USER/PASSWORD/FROM/TO`.
   - Hiçbiri tanımlı değilse no-op + açılışta tek seferlik `logger.warning`.
-- [ ] Seviyeler: `info`, `warning`, `critical`. Mesaj formatı: emoji + başlık + kısa detay +
+- [x] Seviyeler: `info`, `warning`, `critical`. Mesaj formatı: emoji + başlık + kısa detay +
       ilk görülme zamanı (İstanbul saati).
-- [ ] **Tekrar bastırma:** aynı `alert_key` için Redis'te `alert:state:{key}` tutulur;
+- [x] **Tekrar bastırma:** aynı `alert_key` için Redis'te `alert:state:{key}` tutulur;
       `warning` en fazla 6 saatte bir, `critical` en fazla 1 saatte bir tekrar gönderilir.
-- [ ] **Düzelme mesajı:** daha önce açık olan bir alarm koşulu düzeldiğinde
+- [x] **Düzelme mesajı:** daha önce açık olan bir alarm koşulu düzeldiğinde
       "✅ düzeldi (süre: X dk)" mesajı gönderilir ve state silinir.
-- [ ] `NOTIFY_ENABLED=true|false` ana anahtarı.
+- [x] `NOTIFY_ENABLED=true|false` ana anahtarı.
 
 ### 1.2 Job sağlık kaydı (heartbeat)
-- [ ] `JobDefinition`'a `max_silence: timedelta` alanı ekle (örn. `collect_segment_traffic`: 10 dk,
+- [x] `JobDefinition`'a `max_silence: timedelta` alanı ekle (örn. `collect_segment_traffic`: 10 dk,
       `archive_segment_traffic`: 3 saat, `generate_predictions`: 2 saat, günlük job'lar: 26 saat,
       haftalık: 8 gün).
-- [ ] `JOB_REGISTRY`'deki her fonksiyonu saran bir decorator: başarıda
+- [x] `JOB_REGISTRY`'deki her fonksiyonu saran bir decorator (`functools.wraps` zorunlu: ARQ job
+      ve cron adını `__qualname__`'den türetir; ad değişirse cron kayıtları ve Redis'teki job
+      kimlikleri değişir — `python -m src.services.job_manager` çıktısı aynı adları göstermeli): başarıda
       `job:last_ok:{name}` (ISO zaman + süre), hatada `job:last_err:{name}` (zaman + kısa hata)
       Redis'e yazar; exception'ı yutmaz (ARQ davranışı korunur). Mevcut job'lar içeride hatayı
       yakalayıp `return` ediyor (`collect_segment_traffic` gibi): bunlar başarısızlıkta
@@ -148,49 +154,51 @@ kendi kontrollerini bu altyapıya ekler.
 ### 1.3 `monitor_system` job'u (her 5 dk)
 Yeni dosya `src/services/monitor_worker.py`. Her kontrol bağımsız (biri hata verirse diğerleri
 çalışır), sonuçlar `alert_key` ile bildirim katmanına gider.
-- [ ] **Veri tazeliği:** `max(segment_traffic.collected_at)` 10 dk'dan eskiyse `critical`
+- [x] **Veri tazeliği:** `max(segment_traffic.collected_at)` 10 dk'dan eskiyse `critical`
       (`data_stale`).
-- [ ] **Donmuş TKM verisi:** `max(data_date)` son 20 dk'dır değişmiyorsa `warning`
+- [x] **Donmuş TKM verisi:** `max(data_date)` son 20 dk'dır değişmiyorsa `warning`
       (`tkm_frozen`) — API cevap veriyor ama veri güncellenmiyor durumu.
-- [ ] **Format değişikliği / kayıt düşüşü:** `collect_segment_traffic` her çalıştırmada kayıt
+- [x] **Format değişikliği / kayıt düşüşü:** `collect_segment_traffic` her çalıştırmada kayıt
       sayısını ve atlanan (parse edilemeyen) kayıt sayısını Redis'e yazsın
       (`tkm:last_count`, `tkm:last_skipped`). Kayıt sayısı son 24 saatin medyanının %50'sinin
       altına düşerse veya atlanan oranı > %5 ise `critical` (`tkm_schema`).
-- [ ] **Job heartbeat:** her job için `now - last_ok > max_silence` ise `warning`; 2×'i aşarsa
+- [x] **Job heartbeat:** her job için `now - last_ok > max_silence` ise `warning`; 2×'i aşarsa
       `critical` (`job_stale:{name}`).
-- [ ] **Arşiv:** `archive_state`'te `failed` sayısı > 0 → `warning`; en eski arşivlenmemiş saat
+- [x] **Arşiv:** `archive_state`'te `failed` sayısı > 0 → `warning`; en eski arşivlenmemiş saat
       6 saatten eski → `warning`, 72 saatten eski → `critical` (`archive_backlog`);
       `retry_count > 3` olan saat → `critical`.
-- [ ] **Disk:** `shutil.disk_usage('/var/lib/traffic-archive')` ve
+- [x] **Disk:** `shutil.disk_usage('/var/lib/traffic-archive')` ve
       `pg_database_size(current_database())` + DB volume kullanımı; %80 → `warning`,
       %90 → `critical` (`disk`).
-- [ ] **Tahmin tazeliği:** `predictions` tablosunda son `created_at` 2 saatten eskiyse `warning`.
-- [ ] **Sır son kullanma tarihleri:** `SECRET_EXPIRY_<AD>=YYYY-MM-DD` biçimindeki tüm env'leri
+- [x] **Tahmin tazeliği:** `predictions` tablosunda son `created_at` 2 saatten eskiyse `warning`.
+- [x] **Sır son kullanma tarihleri:** `SECRET_EXPIRY_<AD>=YYYY-MM-DD` biçimindeki tüm env'leri
       oku (örn. `SECRET_EXPIRY_GHCR_PAT`, `SECRET_EXPIRY_B2_KEY`); 30 gün kala `warning`,
       7 gün kala `critical`.
 
 ### 1.4 Dış "ölü adam anahtarı" (zorunlu)
 Pi tamamen kapanırsa ya da worker ölürse içeriden alarm gönderilemez.
-- [ ] `HEALTHCHECK_PING_URL` env'i (healthchecks.io ücretsiz plan önerilir). `monitor_system`
+- [x] `HEALTHCHECK_PING_URL` env'i (healthchecks.io ücretsiz plan önerilir). `monitor_system`
       her başarılı turda bu URL'ye GET atar; `critical` alarm varken `<url>/fail` atar.
-- [ ] `docs/ops.md`'ye kurulum adımlarını yaz: healthchecks.io'da 5 dk periyot / 15 dk tolerans,
+- [x] `docs/ops.md`'ye kurulum adımlarını yaz: healthchecks.io'da 5 dk periyot / 15 dk tolerans,
       Telegram entegrasyonu. Ayrıca UptimeRobot (ücretsiz) ile
       `https://traffic.oguzhangokcekoca.com/api/v1/health` HTTP + SSL sertifika süresi takibi.
 
 ### 1.5 Günlük özet (her gün 09:00 İstanbul = 06:00 UTC)
-- [ ] Telegram'a tek mesaj: son 24 saatte toplanan snapshot sayısı ve kapsama (%), arşivlenen
+- [x] Telegram'a tek mesaj: son 24 saatte toplanan snapshot sayısı ve kapsama (%), arşivlenen
       saat / eksik saat, disk kullanımı, açık alarmlar, (Faz 5/6'dan sonra) dünkü tahmin doğruluğu.
 
 ### 1.6 `/api/v1/health` genişletme (geriye uyumlu)
-- [ ] Mevcut alanlar aynen kalsın; ekle: `data_age_seconds`, `archive_backlog_hours`,
+- [x] Mevcut alanlar aynen kalsın; ekle: `data_age_seconds`, `archive_backlog_hours`,
       `open_alerts` (sayı), `jobs` (ad → son başarı zamanı). Veri 10 dk'dan eskiyse
       `status="degraded"`. Sorgular hafif olmalı (Redis'ten oku, monitor job'u yazsın).
 
 ### 1.7 Testler
-- [ ] Birim: tekrar bastırma ve düzelme mantığı (sahte saat), her kontrolün eşik mantığı
+- [x] Birim: tekrar bastırma ve düzelme mantığı (sahte saat), her kontrolün eşik mantığı
       (fixture verisiyle), bildirim kanalı yokken no-op.
-- [ ] Entegrasyon (dev): toplayıcıyı durdur (`TKM_BASE_URL`'i geçersiz yap) → 15 dk içinde
-      `data_stale` alarmı; geri al → düzelme mesajı.
+- [x] Entegrasyon (dev): toplayıcıyı durdur (`TKM_BASE_URL`'i geçersiz yap) → 15 dk içinde
+      `data_stale` alarmı; geri al → düzelme mesajı. Yerelde 6379 başka bir projenin Redis'iyle
+      dolu olabilir: dev Redis'i `docker/docker-compose.dev.redis6380.yml` override'ıyla 6380'de
+      aç ve `REDIS_PORT=6380` ile çalıştır; o container'a dokunma.
 
 **Kabul kriterleri:** yukarıdaki entegrasyon senaryosunun log/mesaj kanıtı; aynı alarm 1 saat
 içinde tekrar gönderilmiyor; env yokken sistem hatasız çalışıyor; health endpoint yeni alanları
@@ -444,6 +452,12 @@ tetiklenip champion/challenger kararını vermiş.
 - [ ] 7.6 **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
       (`/api/v1/health` 200 + `data_age_seconds < 600`, 5 dk bekleyerek); başarısızsa önceki SHA
       etiketine geri dön ve Telegram'a bildir.
+      **Geri dönüşte DB koddan ileride olabilir:** önceki imaja dönülünce DB, kodun bilmediği
+      daha yeni bir migration'da kalır (örn. `alembic_version=0017`, eski imajda 0017 dosyası
+      yok). Bugün `src.scripts.migrate` bu durumda "Can't locate revision" ile çöker; `api` ve
+      `worker` `migrate`'in başarısını beklediği için geri dönüş tam kesintiye dönüşür.
+      `migrate.py` DB'nin koddan ileride olduğunu tanımalı, uyarı loglayıp **şemayı geri
+      almadan** exit 0 ile devam etmeli. Birim testiyle gelir.
 - [ ] 7.7 `docs/ops.md` runbook: her alarm anahtarı ne demek, ne yapılır; sır yenileme tarihleri;
       B2'den geri yükleme; model geri alma; trainer'ı elle çalıştırma.
 
@@ -666,3 +680,401 @@ açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runboo
   - Yerel geliştirme venv'i prod pinlerine (pandas 3.x, numpy 2.4) yükseltildi. Bu
     pinlerle test edilmemiş eski notebook'lar yerelde etkilenebilir; prod etkilenmez, zaten
     bu pinlerle çalışıyor.
+
+### Faz 1 — İzleme ve alarm
+- **Branch / PR:** `faz-1-alarm` (`main` @ `adffc4b`'den) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/6
+- **Yapılanlar:**
+  - 1.1 Bildirim katmanı `src/infrastructure/notify/`:
+    - `base.py`: `Notifier` arayüzü, `NoopNotifier`, `CompositeNotifier`, seviyeler
+      (`info`/`warning`/`critical`), mesaj formatı (emoji + başlık + detay + İstanbul saatiyle
+      ilk görülme).
+    - `telegram.py`: httpx `sendMessage`, 10 sn timeout, 3 deneme (429/5xx/ağ hatası tekrar
+      denenir, diğer 4xx denenmez). Token içeren URL logda maskelenir (`httpx` logger filtresi;
+      hata logunda yalnızca exception türü).
+    - `email.py`: SMTP (465 SSL, diğer portlarda STARTTLS) — opsiyonel.
+    - `factory.py`: `build_notifier`; `NOTIFY_ENABLED=false` ya da kanal yoksa no-op +
+      tek seferlik uyarı.
+    - `alerts.py`: `AlertManager`. Redis `alert:state:{key}`; warning 6 sa / critical 1 sa
+      tekrar bastırma; seviye yükselince hemen gönderim; düzelince "✅ Düzeldi: … (süre: X dk)"
+      ve state silinir; gönderilemeyen alarm sonraki turda tekrar denenir.
+  - 1.2 Heartbeat:
+    - `src/services/job_heartbeat.py`: `with_heartbeat` (`functools.wraps`), `job:last_ok:{ad}`
+      / `job:last_err:{ad}` (30 gün TTL), exception yeniden fırlatılır.
+    - `job_manager.py`: `JobDefinition.max_silence`. Registry `_job()` yardımcısıyla kuruluyor;
+      her fonksiyon cron oluşturulmadan önce sarılıyor, yani `fn` ve `cron_job` aynı sarılı
+      fonksiyon. Açılışta `worker:started_at` yazılıyor ve kanal uyarısı loglanıyor.
+    - Başarısızlığı `False` ile bildirecek şekilde düzenlenen job'lar:
+      - `collect_segment_traffic`: çekme/DB hatası ve boş yanıt;
+      - `sync_tunnel_segments`, `sync_segment_geometry`;
+      - `generate_predictions`, `collect_weather`: hiçbir lokasyon başarılı değilse;
+      - `archive_segment_traffic`: denenen saatlerin hepsi başarısızsa;
+      - `cleanup_archived_data`: temizlenemeyen saat kalırsa;
+      - `backup_schema_metadata`: herhangi bir adım başarısızsa.
+  - 1.3 `src/services/monitor_worker.py` (`monitor_system`, her 5 dk :02/:07/…) ve
+    `src/services/monitor_checks.py` (saf eşik fonksiyonları):
+    - Kontroller: `data_stale`, `tkm_frozen`, `tkm_schema`, `job_stale:{ad}`, `archive_failed`,
+      `archive_backlog`, `archive_retry`, `disk`, `predictions_stale`, `secret_expiry:{AD}`.
+    - Her kontrol ayrı `try` içinde; kontrolün kendisi hata verirse `check_error:{ad}` uyarısı
+      üretilir, diğerleri çalışmaya devam eder.
+    - TKM kayıt/atlanan sayıları için `src/services/tkm_metrics.py` eklendi: `tkm:last_count`,
+      `tkm:last_skipped`, 24 saatlik sayım zset'i, `Date` değişim zamanı.
+    - Collector artık parse edilemeyen kayıtları sayıyor: `SegmentDataResponse.skipped`.
+  - 1.4 `HEALTHCHECK_PING_URL`: her turda GET; açık critical varken `<url>/fail`.
+    `docs/ops.md` yazıldı: healthchecks.io (5 dk / 15 dk), Telegram botu, UptimeRobot (health +
+    SSL), `SECRET_EXPIRY_*`, alarm anahtarı sözlüğü.
+  - 1.5 `daily_summary` (06:00 UTC): snapshot sayısı/kapsama, arşivlenen/eksik saat, disk + DB
+    boyutu, açık alarmlar. Tahmin doğruluğu satırı Faz 5/6'da eklenecek.
+  - 1.6 `/api/v1/health`: eski 4 alan aynen; eklenenler `data_age_seconds`,
+    `archive_backlog_hours`, `open_alerts`, `jobs`, `monitor_checked_at`. Yalnız Redis okunur
+    (`monitor:status` + `tkm:last_collected_at`); veri 600 sn'den eskiyse `degraded`.
+  - 1.7 Testler: `tests/unit/` altında 6 yeni dosya (90 test) ve `tests/integration/
+    test_monitor_integration.py` (2 test); `pyproject.toml`'a `integration` marker'ı eklendi.
+  - Dev Redis için `docker/docker-compose.dev.redis6380.yml` (`ports: !override ["6380:6379"]`).
+  - Plan güncellemeleri (reviewer notları): 7.6'ya "DB koddan ileride → migrate uyarı + exit 0"
+    maddesi (uygulama Faz 7'de); 0.2'ye `.env.example` büyütme ve `ruff --select F,E9,B`
+    kuralları; 1.2'ye `functools.wraps` gerekçesi; 1.7'ye 6380 notu.
+  - `.env.example` Faz 1 bölümü, `CLAUDE.md` (yeni modüller, komutlar, env'ler, `.env` yorum
+    tuzağı).
+- **Plandan sapmalar ve nedenleri** (hepsi küçük; davranışı plandakinden geniş ya da güvenli tarafta):
+  1. **Heartbeat referansı `max(last_ok, worker:started_at)`.** Planda `now - last_ok`.
+     - Hiç başarısı olmayan job (yeni kurulum) için başlangıç noktası gerekiyordu.
+     - Worker uzun süre kapalı kalıp açıldığında eski `last_ok` yüzünden 11 job aynı anda
+       critical olmasın; o kesintiyi `data_stale` zaten raporluyor.
+     - *Review E1 ile daraltıldı:* bu kural artık yalnız başarısızlık kaydı yokken geçerli;
+       aşağıda "Review düzeltmeleri".
+  2. **`tkm_frozen`, `data_stale` açıkken bastırılır.** Toplama durunca `Date` de değişmez; aynı
+     arıza için iki alarm gitmesin.
+  3. **Arşiv birikmesi yalnız `archive_state`'ten hesaplanıyor.** En eski arşivlenmemiş saat =
+     min(bitmemiş en eski saat, son verified/cleaned + 1 sa).
+     - Mevcut `oldest_unarchived_hour()` cutoff öncesindeki tüm `segment_traffic` üzerinde
+       GROUP BY ve saat başına bir `archive_state` sorgusu yapıyor; 5 dakikada bir Pi'de koşmak
+       için ağır.
+     - `retry_count > 3` yalnız bitmemiş saatlerde sayılıyor: sayaç başarıdan sonra
+       sıfırlanmıyor, yoksa bir kez zorlanıp arşivlenen saat sonsuza dek alarm üretirdi.
+     - `ARCHIVE_ENABLED=false` iken arşiv kontrolleri atlanıyor.
+  4. **Disk kontrolü tek yol ölçüyor:** `MONITOR_DISK_PATH`, varsayılan
+     `/var/lib/traffic-archive`.
+     - Worker container'ı DB volume'ünü görmüyor. Named volume'ler aynı host diskinde olduğundan
+       bu yol DB'nin diskini de kapsıyor.
+     - `pg_database_size` alarm detayında ve `monitor:status`'ta. Ayrı bir "DB volume"
+       ölçümü yok.
+  5. **`tkm_schema` düşüş kuralı en az 30 örnek ister.** Deploy sonrası ilk dakikalarda medyan
+     anlamsız; atlanan oran kuralı (>%5) ilk turdan itibaren geçerli.
+  6. **Boş TKM yanıtı (0 kayıt) artık başarısızlık:** `False` dönüyor ve `tkm:last_collected_at`
+     tazelenmiyor. Önceden "0 kayıt kaydedildi" başarı gibi geçiyordu.
+  7. **Ek env'ler:** `NOTIFY_TELEGRAM_API_URL` (yerel sahte sunucu/test),
+     `NOTIFY_WARNING_REPEAT_HOURS` / `NOTIFY_CRITICAL_REPEAT_HOURS`, `MONITOR_ENABLED`,
+     `MONITOR_DISK_PATH`. Hepsinin varsayılanı planın davranışı.
+  8. **Health'te `data_age_seconds`** iki Redis kaydının tazesinden hesaplanır:
+     `tkm:last_collected_at` (her başarılı toplamada yazılır) ve monitörün DB'den okuduğu son
+     kayıt. Ek olarak `monitor_checked_at` alanı var. Monitör çalışmış ama son 24 saatte veri
+     bulamamışsa da `degraded`.
+  9. **`archive_worker.py` içindeki 2 eski ruff bulgusu düzeltildi:** kullanılmayan
+     `AsyncSessionLocal` importu ve `proc` değişkeni. Dosya değiştiği için yeni kural
+     (`ruff --select F,E9,B` temiz) gereği.
+  10. **Entegrasyon testi dev DB'yi kalıcı değiştirmiyor.** Her şey tek transaction'da yapılıp
+      geri alınıyor (son 24 saatlik veri transaction içinde gizleniyor); Redis'te db 15
+      kullanılıyor.
+- **Yeni env değişkenleri** (hepsi `.env.example`'da açıklamalı, sır içermiyor):
+  - Bildirim: `NOTIFY_ENABLED=true`, `NOTIFY_TELEGRAM_BOT_TOKEN`, `NOTIFY_TELEGRAM_CHAT_ID`,
+    `NOTIFY_TELEGRAM_API_URL=https://api.telegram.org`, `NOTIFY_SMTP_HOST`,
+    `NOTIFY_SMTP_PORT=587`, `NOTIFY_SMTP_USER`, `NOTIFY_SMTP_PASSWORD`, `NOTIFY_SMTP_FROM`,
+    `NOTIFY_SMTP_TO`, `NOTIFY_WARNING_REPEAT_HOURS=6`, `NOTIFY_CRITICAL_REPEAT_HOURS=1`.
+  - İzleme: `MONITOR_ENABLED=true`, `MONITOR_DISK_PATH=/var/lib/traffic-archive`,
+    `HEALTHCHECK_PING_URL`, `SECRET_EXPIRY_<AD>=YYYY-MM-DD` (örnekler yorum satırında).
+  - Hiçbiri tanımlı değilken sistem hatasız çalışıyor (kanıt aşağıda).
+- **Migration'lar:** yok. Durum Redis'te tutuluyor.
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  tests/unit/test_archive_uploader.py ....                                 [  3%]
+  tests/unit/test_health.py ......                                         [  9%]
+  tests/unit/test_job_heartbeat.py .............                           [ 21%]
+  tests/unit/test_migrate.py ...                                           [ 24%]
+  tests/unit/test_monitor_checks.py ..........................             [ 48%]
+  tests/unit/test_monitor_worker.py ..............                         [ 61%]
+  tests/unit/test_notify.py .........................                      [ 85%]
+  tests/unit/test_segment_forecast.py ..........                           [ 94%]
+  tests/unit/test_segment_worker_signals.py ......                         [100%]
+  ======================== 107 passed, 1 warning in 6.37s ========================
+  ```
+  Mevcut 17 + yeni 90. Tek uyarı, fastapi'nin TestClient'ının kütüphane içi deprecation uyarısı
+  (`StarletteDeprecationWarning: Using httpx with starlette.testclient …`).
+  ```
+  $ REDIS_PORT=6380 pytest tests/integration -m integration -q      # dev DB 5433 + Redis 6380
+  tests/integration/test_monitor_integration.py ..                         [100%]
+  ============================== 2 passed in 0.69s ===============================
+  ```
+  ```
+  $ ruff check --select F,E9,B <yeni/değişen 25 .py dosyası>
+  All checks passed!
+  ```
+  Dosyalar: `config/settings.py`, `src/api/v1/routes/health.py`,
+  `src/data/collectors/segment_collector.py`, `src/infrastructure/notify/*.py` (6),
+  `src/services/{archive_worker,job_heartbeat,job_manager,monitor_checks,monitor_worker,
+  segment_worker,tkm_metrics,worker}.py`, `tests/integration/test_monitor_integration.py`,
+  `tests/unit/{conftest,test_health,test_job_heartbeat,test_monitor_checks,test_monitor_worker,
+  test_notify,test_segment_worker_signals}.py`.
+- **Kabul kriterleri kanıtı:**
+  1. *Entegrasyon senaryosu (log/mesaj kanıtı).*
+     - Ortam: dev DB (5433) + dev Redis 6380'de, gerçek worker (`arq …UnifiedWorkerSettings`),
+       `ARCHIVE_ENABLED=false` (B2'ye dokunulmadı).
+     - Telegram ve healthchecks.io yerine localhost'ta sahte HTTP sunucusu
+       (`NOTIFY_TELEGRAM_API_URL=http://127.0.0.1:8765`, `HEALTHCHECK_PING_URL=…/hc/faz1-test`);
+       token sahte.
+     - Akış: 12:19 sağlıklı başlatma → 12:22:37 worker `TKM_BASE_URL=http://127.0.0.1:9` ile
+       yeniden başlatıldı (son kayıt 12:22:02) → 12:47:37 doğru URL'yle yeniden başlatıldı.
+
+     Sahte sunucunun aldığı her istek (İstanbul saati):
+     ```
+     12:22:00 telegram 🚨 CRITICAL: Disk doluyor | /: %93.9 dolu; veritabanı 0.03 GB. | İlk görülme: 16.12.2026 12:22 (İstanbul)
+     12:22:00 telegram ⚠️ WARNING: Lokasyon tahminleri üretilmiyor | predictions tablosunda hiç kayıt yok. | İlk görülme: …12:22
+     12:22:00 telegram ⚠️ WARNING: Sır süresi doluyor: TEST_PAT | 2026-12-26 — 10 gün kaldı. | İlk görülme: …12:22
+     12:22:00 healthcheck /hc/faz1-test/fail
+     12:27:00 telegram ✅ Düzeldi: Disk doluyor (süre: 5 dk)
+     12:27:00 healthcheck /hc/faz1-test
+     12:32:00 healthcheck /hc/faz1-test                       ← veri 9 dk 58 sn: henüz eşik altında
+     12:37:00 telegram 🚨 CRITICAL: Canlı veri toplanmıyor | Son kayıt 14 dk önce (16.12.2026 12:22). | İlk görülme: 16.12.2026 12:37 (İstanbul)
+     12:37:00 telegram ⚠️ WARNING: Job sessiz: collect_segment_traffic | 14 dk'dır başarılı çalışmadı (izin verilen 10 dk); worker 16.12.2026 12:22 açıldığından beri başarı yok; son hata 16.12.2026 12:36. | …
+     12:37:00 healthcheck /hc/faz1-test/fail
+     12:42:00 healthcheck /hc/faz1-test/fail                  ← data_stale tekrar gönderilmedi
+     12:47:00 telegram 🚨 CRITICAL: Job sessiz: collect_segment_traffic | 24 dk'dır … | İlk görülme: 16.12.2026 12:37 (İstanbul)   ← seviye yükseldi
+     12:47:00 healthcheck /hc/faz1-test/fail                  ← data_stale yine gönderilmedi
+     12:52:00 telegram ✅ Düzeldi: Canlı veri toplanmıyor (süre: 15 dk)
+     12:52:00 telegram ✅ Düzeldi: Job sessiz: collect_segment_traffic (süre: 15 dk)
+     12:52:00 healthcheck /hc/faz1-test
+     ```
+     - Toplayıcı bozulduktan 14,5 dk sonra alarm geldi (≤ 15 dk), düzeltildikten 4 dk sonra
+       düzelme mesajı.
+     - 12:22'deki disk alarmı gerçek: bu Mac'te `/` paylaşımlı APFS konteynerinde ve 460 GB'ın
+       yalnız 28 GB'ı boş (`df`'nin %32'si yalnız sistem volume'ü). Sonraki koşularda
+       `MONITOR_DISK_PATH=/Volumes/KINGSTON` (%67) verildi; düzelme mesajı da böylece görüldü.
+     - `predictions_stale`: dev DB'de hiç tahmin yok (beklenen).
+
+     Worker logundan:
+     ```
+     2026-12-16 12:27:04,395 INFO   4.03s ← cron:collect_segment_traffic ● False
+     2026-12-16 12:37:00,442 CRITICAL ALARM [critical] data_stale: Canlı veri toplanmıyor — Son kayıt 14 dk önce (16.12.2026 12:22).
+     2026-12-16 12:52:00,408 INFO ALARM düzeldi data_stale: Canlı veri toplanmıyor (15 dk)
+     $ redis-cli GET job:last_err:collect_segment_traffic
+     {"at": "2026-12-16T09:27:04.394435+00:00", "duration_s": 4.03, "error": "job başarısızlık bildirdi (False)"}
+     ```
+     Aynı senaryo otomatik testte: `tests/integration/test_monitor_integration.py`
+     (gerçek şema + Redis; alarm → 5 dk sonra tekrar yok → düzelme "süre: 10 dk").
+  2. *Aynı alarm 1 saat içinde tekrar gönderilmiyor.* Canlıda `alert:state:data_stale`:
+     ```
+     12:37  {"first_seen": "…09:37:00", "last_sent": "…09:37:00", "last_seen": "…09:37:00", "level": "critical", …}
+     12:42  {"first_seen": "…09:37:00", "last_sent": "…09:37:00", "last_seen": "…09:42:00", …}
+     12:47  {"first_seen": "…09:37:00", "last_sent": "…09:37:00", "last_seen": "…09:47:00", …}
+     ```
+     `last_seen` ilerliyor, `last_sent` sabit; sahte Telegram'a ikinci mesaj gitmedi. Saatin
+     tamamı sahte saatle birim testinde: `test_critical_repeats_at_most_hourly` (11 tur × 5 dk
+     sessiz, 60. dakikada tekrar), `test_warning_repeats_at_most_every_six_hours`,
+     `test_escalation_sends_immediately_and_keeps_first_seen`.
+  3. *Env yokken sistem hatasız çalışıyor.* Ortamda ve `.env`'de hiç `NOTIFY_*`/`HEALTHCHECK_*`
+     yokken:
+     ```
+     $ REDIS_PORT=6380 REDIS_DB=1 python -c "…asyncio.run(monitor_system({}))"
+     WARNING src.infrastructure.notify.factory: Bildirim kanalı tanımlı değil (NOTIFY_TELEGRAM_* / NOTIFY_SMTP_*) — alarmlar yalnızca loglanacak
+     CRITICAL src.infrastructure.notify.alerts: ALARM [critical] data_stale: Canlı veri toplanmıyor — Son kayıt 15 dk önce (16.12.2026 12:22).
+     WARNING src.infrastructure.notify.alerts: ALARM [warning] predictions_stale: Lokasyon tahminleri üretilmiyor — predictions tablosunda hiç kayıt yok.
+     INFO src.services.monitor_worker: monitor_system: 22 kontrol, 2 açık alarm
+     monitor_system dönüşü: True
+     ```
+     `/var/lib/traffic-archive` yerelde olmadığı için disk kontrolü atlandı (22 kontrol). Birim
+     testleri: `test_no_channel_is_noop_and_warns_once`, `test_disabled_overrides_channels`,
+     `test_runs_without_any_notify_env`.
+  4. *Health yeni alanları dönüyor, eski istemciler bozulmuyor.* Gerçek API (`uvicorn`, dev DB +
+     Redis 6380), toplayıcı bozukken 12:32:27:
+     ```
+     $ curl -s localhost:8001/api/v1/health
+     {"status": "degraded", "database": true, "cache": true, "version": "0.1.0",
+      "data_age_seconds": 626.7, "archive_backlog_hours": null, "open_alerts": 2,
+      "jobs": {"generate_predictions": null, "collect_weather": "2026-12-16T09:30:03…",
+               "collect_segment_traffic": "2026-12-16T09:22:02…", …, "daily_summary": null},
+      "monitor_checked_at": "2026-12-16T09:32:00.264100+00:00"}
+     ```
+     Eski 4 alan aynı ad ve tipte. Frontend yalnız `health.status === 'healthy'` okuyor
+     (`frontend/src/App.jsx:159`); veri durduğunda artık `degraded` görecek, planın istediği bu.
+     `archive_backlog_hours` arşiv kapalı olduğu için `null`. Birim: `tests/unit/test_health.py`
+     (monitor verisi yokken eski sözleşme, yeni alanlar, 600 sn eşiği, Redis yok, bozuk JSON).
+  5. *Reviewer notu 4: job adları değişmedi.* `python -m src.services.job_manager` çıktısının
+     Faz 1 öncesindeki 11 satırı, değişiklikten önce alınan çıktıyla `diff` ile birebir aynı
+     ("ilk 11 satır aynı"). Sona iki yeni satır eklendi:
+     ```
+     JOB ADI                 AÇIKLAMA                                                 ZAMANLAMA
+     generate_predictions    Aktif lokasyonlar için çok adımlı trafik hız tahmini ü…  Her saat başı (:00)
+     collect_weather         Open-Meteo'dan 24 saatlik hava durumu tahminini güncel…  Günde 4 kez (00:30, 06:30, 12:30, 18:30)
+     collect_segment_traffic  TKM API'den tüm İstanbul yol segmentlerinin anlık hız/…  Her 1 dakikada bir
+     sync_tunnel_segments    TKM API'den tünel segment ID listesini çeker; yeni ID'…  Günlük 03:00 + worker başlangıcında
+     sync_segment_geometry   TKM API'den tüm segment geometrilerini (koordinat) çek…  Haftalık Pazartesi 04:00
+     archive_segment_traffic  Saatlik segment_traffic verisini Parquet olarak B2'ye …  Her saat :10
+     cleanup_archived_data   B2'ye arşivlenmiş (verified) ve retention süresi dolmu…  Her saat :30
+     write_daily_manifest    Dünün 24 saatlik arşiv özet manifestini oluşturur ve B…  Her gece 00:20
+     backup_schema_metadata  Haftalık DB şeması ve küçük tabloların Parquet snapsho…  Haftalık Pazar 03:00
+     monitor_system          Veri tazeliği, TKM, job heartbeat, arşiv, disk, sır ko…  Her 5 dakikada bir (:02, :07, …)
+     daily_summary           Son 24 saatin özetini (snapshot, arşiv, disk, açık ala…  Her gün 06:00 UTC (09:00 İstanbul)
+     ```
+     ARQ'nun gördüğü adlar da aynı (önce/sonra):
+     ```
+     önce : ['cron:generate_predictions', …, 'cron:backup_schema_metadata']                       (9)
+     sonra: ['cron:generate_predictions', …, 'cron:backup_schema_metadata', 'cron:monitor_system', 'cron:daily_summary']
+     worker logu: Starting worker for 22 functions: generate_predictions, collect_weather, …, daily_summary, cron:generate_predictions, …, cron:daily_summary
+     ```
+     `test_registry_names_unchanged_and_wrapped` bunu kalıcı olarak denetliyor
+     (`__qualname__`, `cron:<ad>`, `__wrapped__`).
+  6. *Reviewer notu 5: dev Redis 6380.* `docker compose -f docker-compose.dev.yml -f
+     docker-compose.dev.redis6380.yml up -d timescaledb redis` ve tüm komutlar `REDIS_PORT=6380`
+     ile koştu; 6379'daki `morfy-redis` container'ı durdurulmadı, değiştirilmedi. İş bitince
+     açtığım `traffic_timescaledb` ve `traffic_redis` durduruldu.
+- **Canlıya alırken yapılacak tek seferlik işler** (adımlar `docs/ops.md`'de):
+  1. **Telegram:** @BotFather ile bot aç, chat id'yi al; Pi'deki `.env`'e
+     `NOTIFY_TELEGRAM_BOT_TOKEN` ve `NOTIFY_TELEGRAM_CHAT_ID` ekle. Worker'ı yeniden başlat ve
+     ops.md'deki tek satırlık test komutuyla `True` + mesaj gör.
+  2. **healthchecks.io:** check aç (Period 5 dk, Grace 15 dk, Telegram entegrasyonu); ping
+     URL'sini `.env`'e `HEALTHCHECK_PING_URL` olarak ekle.
+  3. **UptimeRobot:** `https://traffic.oguzhangokcekoca.com/api/v1/health` için HTTP(s) (ya da
+     `"status":"healthy"` keyword) monitörü + SSL bitiş uyarısı.
+  4. **Sır tarihleri:** Pi'deki `.env`'e gerçek tarihlerle `SECRET_EXPIRY_GHCR_PAT=…`,
+     `SECRET_EXPIRY_B2_KEY=…` (ve süreli diğer sırlar).
+  5. **Pi'deki `.env`'i kontrol et:** değerin yanında aynı satırda yorum olan satır
+     (`KEY=   # açıklama`) kalmasın. python-dotenv yorumu değer olarak okur (aşağıda risk 1).
+  6. Deploy sonrası 5 dk içinde `curl -s …/api/v1/health` çıktısında `monitor_checked_at` dolu
+     olmalı; en geç ertesi 09:00'da günlük özet gelmeli.
+- **Açık kalan riskler:**
+  1. **Yerel `.env` tuzağı (bulundu, dokunulmadı):** yerel `.env`'de `REDIS_PASSWORD` satırında
+     değer yerine yalnız yorum var.
+     - python-dotenv yorum metnini parola olarak okuyor (16 karakter).
+     - `redis_manager`'ın kurduğu URL'de `#` fragment başlattığı için istemci sessizce
+       `localhost:6379`'a, yani başka projenin Redis'ine bağlanıyor. ARQ ise 6380'de AUTH
+       hatasıyla açılmıyor.
+     - Canlı koşu `REDIS_PASSWORD=` (boş) env'iyle yapıldı.
+     - İlk bağlantı denemem (yalnız `PING` + `DBSIZE`, okuma) bu yüzden 6379'a gitti; oraya
+       hiçbir şey yazılmadı.
+     - Yerel `.env`'deki satırın düzeltilmesi sende. Pi'deki `.env`'de aynı kalıp varsa prod da
+       etkilenir (tek seferlik iş 5).
+  2. Dış ölü adam anahtarı healthchecks.io kurulmadan devrede değil. Worker ölürse içeriden
+     alarm gidemez.
+  3. Kontrolü artık çalışmayan alarmlar kendiliğinden düzelmez, `alert:state` TTL'iyle (7 gün)
+     kaybolur. Örnek: `ARCHIVE_ENABLED=false` yapılınca açık arşiv alarmı ya da silinen bir
+     `SECRET_EXPIRY_*`. O süre boyunca `open_alerts`'te görünür.
+  4. Düzelme anında Telegram'a ulaşılamazsa düzelme mesajı kaybolur (state yine silinir; logda
+     var).
+  5. ARQ cron'ları sistem saat dilimine göre çalışır. Prod container'ında TZ ayarı yok (UTC),
+     `daily_summary` 06:00 UTC = 09:00 İstanbul. Container'a ileride `TZ` verilirse tüm
+     cron'lar kayar. Yerel Mac'te cron'lar İstanbul saatiyle çalışıyor; mevcut job'larda da
+     böyle, değiştirilmedi.
+  6. ARQ `job_timeout` (900 sn) ile iptal edilen job `CancelledError` alır; heartbeat bunu
+     `last_err`'e yazmaz. `last_ok` da yazılmadığı için `job_stale` yine tetiklenir, yalnız
+     "son hata" bilgisi eksik kalır.
+  7. Disk kontrolü yalnız `MONITOR_DISK_PATH`'in diskini ölçer. DB volume'ü ileride başka bir
+     diske taşınırsa ayrıca izlenmeli.
+  8. Frontend'deki sağlık göstergesi veri 10 dk'dan eskiyse artık "degraded" gösterecek
+     (bilinçli).
+
+#### Review düzeltmeleri
+Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te düzeltildi.
+
+- **E1 — Seyrek job'ların başarısızlığı worker yeniden başlatmalarıyla maskeleniyordu.**
+  - `src/services/job_heartbeat.py`:
+    - Başarısızlıkta `job:failing_since:{ad}` SET NX ile yazılıyor (ilk başarısızlık zamanı,
+      aynı 30 gün TTL), başarıda siliniyor.
+    - Başarısızlık sürdükçe TTL tazeleniyor (`EXPIRE`); zaman değişmiyor. Böylece 30 günden uzun
+      süren başarısızlıkta referans sıfırlanmıyor.
+    - `read_heartbeats` artık `JobHeartbeat(last_ok, last_err, failing_since)` döndürüyor.
+  - `monitor_checks.check_job_heartbeat`:
+    - `failing_since` varsa sessizlik `worker_started`'a bakılmadan ölçülüyor: referans
+      `last_ok`, o yoksa `failing_since`.
+    - `failing_since` yoksa eski kural (`max(last_ok, worker_started)`) aynen geçerli; uzun
+      kesinti sonrası açılışta toplu alarm üretmeme korunuyor.
+  - Testler:
+    - `test_failing_weekly_job_not_masked_by_frequent_restarts`: reviewer senaryosu (son
+      başarı 1 Aralık, 8 Aralık'ta başarısız, son açılış kontrolden 1 saat önce). 9., 12. ve
+      15. günde warning, 17. ve 20. günde critical.
+    - `test_failing_job_without_any_success_alarms_despite_restarts`: hiç başarısı yok,
+      açılış 3 dk önce. Başarısızlığın 9. dakikasında alarm yok, 12. dakikada warning,
+      21. dakikada critical.
+    - `test_heartbeat_grace_after_worker_restart`: başarısızlık kaydı olmadan uzun kesinti
+      sonrası açılışta alarm yok.
+    - `test_failing_since_keeps_first_failure_and_clears_on_success` ve
+      `test_wrapper_sets_and_clears_failing_since`: NX ilk zamanı koruyor; başarı anahtarı
+      siliyor.
+    - `test_failing_weekly_job_alerts_across_worker_restarts`: Redis → `run_monitor` uçtan
+      uca; deploy 1 saat önce, son başarı 9 gün önce, başarısızlık 2 gün önce → warning.
+- **E2 — İletilemeyen alarmlar sessiz kalıyordu.**
+  - `src/services/monitor_worker.py`: `failing` artık iki durumda doğru.
+    - Açık bir critical alarm var.
+    - Açık bir alarmın `last_sent`'i None ve `first_seen`'i 30 dk'dan eski
+      (`undelivered_alerts`).
+  - Bu durumda ping `POST <url>/fail` olarak gidiyor. Gövde (`healthcheck_failure_reason`)
+    UTF-8 güvenli kesilerek en fazla 1 KB: `Açık critical alarm: <başlıklar>` ve/veya
+    `N alarm iletilemedi: <anahtarlar>`.
+  - İletilemeyen alarmlar ayrıca ERROR olarak loglanıyor. Normal ping GET olarak kaldı.
+    `NoopNotifier` True döndüğü için kanal yokken bu durum oluşmuyor.
+  - Testler:
+    - `test_undelivered_alert_fails_ping_after_30_min_then_recovers`: kanal sürekli False.
+      0. dakikada normal ping. 35. dakikada gövde `1 alarm iletilemedi: predictions_stale`
+      ve alarm her turda yeniden denendi. 40. dakikada kanal düzelince alarm iletildi ve
+      ping normale döndü.
+    - `test_noop_channel_is_not_undelivered`.
+    - `test_failure_reason_is_clipped_to_1kb`.
+    - `test_healthcheck_ping_ok_and_fail`: critical başlığı gövdede.
+    - `test_ping_healthcheck_url_and_errors`: GET/POST yöntemleri, `/fail` URL'si, gövde
+      baytları.
+- **3 — E-posta kimlik bilgisi açık metin gitmesin.** `src/infrastructure/notify/email.py`:
+  kullanıcı tanımlıyken bağlantı şifreli değilse (465 değil ve sunucu STARTTLS sunmuyorsa)
+  `login` yapılmıyor, mesaj gönderilmiyor, ERROR loglanıp False dönülüyor.
+  - Kimlik bilgisi yoksa düz relay'e gönderim aynen çalışıyor.
+  - Testler: `test_email_refuses_login_without_tls` (login/gönderim yok, şifre logda yok),
+    `test_email_without_credentials_may_send_plain`, `test_email_ssl_port_logs_in_without_starttls`.
+- **4 — `tkm:counts`'a yalnız kaydedilen turlar giriyor.** `src/services/tkm_metrics.py`: zset'e
+  ekleme, budama ve TTL `saved=True` koşulunda. `tkm:last_count` / `tkm:last_skipped` her turda
+  yazılmaya devam ediyor; böylece boş yanıt `tkm_schema` kuralına yine görünür. Test:
+  `test_unsaved_collection_does_not_refresh_last_collected` artık boş turun sayım serisine
+  girmediğini de denetliyor.
+- **Belgeler:** `docs/ops.md`:
+  - healthchecks.io davranışı (POST `/fail` + sebep; iletilemeyen alarm; e-posta bildirimini de
+    açık tutma önerisi);
+  - `job_stale` satırı (`failing_since` kuralı);
+  - e-posta TLS şartı.
+
+  `.env.example`: `HEALTHCHECK_PING_URL` ve `NOTIFY_SMTP_*` açıklamaları.
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  tests/unit/test_archive_uploader.py ....                                 [  3%]
+  tests/unit/test_health.py ......                                         [  8%]
+  tests/unit/test_job_heartbeat.py ...............                         [ 20%]
+  tests/unit/test_migrate.py ...                                           [ 22%]
+  tests/unit/test_monitor_checks.py ................................       [ 49%]
+  tests/unit/test_monitor_worker.py ..................                     [ 63%]
+  tests/unit/test_notify.py ............................                   [ 86%]
+  tests/unit/test_segment_forecast.py ..........                           [ 95%]
+  tests/unit/test_segment_worker_signals.py ......                         [100%]
+  ======================== 122 passed, 1 warning in 6.32s ========================
+  ```
+  107 → 122 (+15 review testi). Uyarı öncekiyle aynı (TestClient deprecation).
+  ```
+  $ REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/integration -m integration -q   # dev DB 5433 + Redis 6380
+  tests/integration/test_monitor_integration.py ..                         [100%]
+  ============================== 2 passed in 0.87s ===============================
+  $ ruff check --select F,E9,B <Faz 1'de yeni/değişen 25 .py dosyası>
+  All checks passed!
+  ```
+- **Job adları korunuyor:** `python -m src.services.job_manager` çıktısının ilk 11 satırı Faz 1
+  öncesindeki çıktıyla `diff` ile birebir aynı ("ilk 11 satır Faz 1 öncesiyle aynı"). Tüm çıktı
+  ilk PR'daki Faz 1 çıktısıyla da birebir aynı ("Faz 1 PR çıktısıyla birebir aynı").
+  ARQ'nun gördüğü adlar:
+  ```
+  ['cron:generate_predictions', 'cron:collect_weather', 'cron:collect_segment_traffic',
+   'cron:sync_tunnel_segments', 'cron:sync_segment_geometry', 'cron:archive_segment_traffic',
+   'cron:cleanup_archived_data', 'cron:write_daily_manifest', 'cron:backup_schema_metadata',
+   'cron:monitor_system', 'cron:daily_summary']
+  ```
+- **Canlı koşu:** E2 için canlı worker koşusu tekrarlanmadı. Davranış sahte saatle birim
+  testlerinde (30 dk eşiği, POST gövdesi, kanal düzelince dönüş) ve `_ping_healthcheck`'in HTTP
+  isteği `httpx.MockTransport` ile doğrulandı. Entegrasyon testleri dev DB + Redis 6380'de koştu;
+  container'lar sonra durduruldu.
+- **Canlıya alırken ek:** healthchecks.io check'inde Telegram entegrasyonunun yanında **e-posta
+  bildirimini de açık tut**. Telegram'ın kendisi bozulduğunda (E2) haber oradan gelir.

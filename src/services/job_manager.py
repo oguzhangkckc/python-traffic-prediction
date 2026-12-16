@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Any
 from arq import cron
 from arq.connections import RedisSettings
@@ -42,6 +43,8 @@ from src.services.archive_worker import (
     write_daily_manifest,
     backup_schema_metadata,
 )
+from src.services.job_heartbeat import mark_worker_started, with_heartbeat
+from src.services.monitor_worker import daily_summary, monitor_system
 
 _settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -55,6 +58,25 @@ class JobDefinition:
     schedule: str          # insan okunabilir zamanlama açıklaması
     fn: Callable[..., Any]
     cron_job: Any          # arq.CronJob instance
+    max_silence: timedelta  # son başarıdan bu kadar süre geçerse monitor_system alarm üretir
+
+
+def _job(
+    description: str,
+    schedule: str,
+    fn: Callable[..., Any],
+    max_silence: timedelta,
+    **cron_kwargs: Any,
+) -> JobDefinition:
+    wrapped = with_heartbeat(fn)
+    return JobDefinition(
+        name=fn.__name__,
+        description=description,
+        schedule=schedule,
+        fn=wrapped,
+        cron_job=cron(wrapped, **cron_kwargs),
+        max_silence=max_silence,
+    )
 
 
 # ── Cron job'ları oluştur ─────────────────────────────────────────────────────
@@ -62,86 +84,123 @@ def _segment_minutes() -> set[int]:
     interval = _settings.tkm.segment_collect_interval_minutes
     return set(range(0, 60, interval))
 
-JOB_REGISTRY: dict[str, JobDefinition] = {
-    "generate_predictions": JobDefinition(
-        name="generate_predictions",
-        description="Aktif lokasyonlar için çok adımlı trafik hız tahmini üretir (1-24h horizon).",
-        schedule="Her saat başı (:00)",
-        fn=generate_predictions,
-        cron_job=cron(
-            generate_predictions,
-            hour=set(range(24)),
-            minute=0,
-        ),
+
+_DAILY = timedelta(hours=26)
+_WEEKLY = timedelta(days=8)
+
+_JOBS = [
+    _job(
+        "Aktif lokasyonlar için çok adımlı trafik hız tahmini üretir (1-24h horizon).",
+        "Her saat başı (:00)",
+        generate_predictions,
+        timedelta(hours=2),
+        hour=set(range(24)),
+        minute=0,
     ),
-    "collect_weather": JobDefinition(
-        name="collect_weather",
-        description="Open-Meteo'dan 24 saatlik hava durumu tahminini günceller.",
-        schedule="Günde 4 kez (00:30, 06:30, 12:30, 18:30)",
-        fn=collect_weather,
-        cron_job=cron(collect_weather, hour={0, 6, 12, 18}, minute=30),
+    _job(
+        "Open-Meteo'dan 24 saatlik hava durumu tahminini günceller.",
+        "Günde 4 kez (00:30, 06:30, 12:30, 18:30)",
+        collect_weather,
+        timedelta(hours=7),
+        hour={0, 6, 12, 18},
+        minute=30,
     ),
-    "collect_segment_traffic": JobDefinition(
-        name="collect_segment_traffic",
-        description="TKM API'den tüm İstanbul yol segmentlerinin anlık hız/yoğunluk verisini çeker.",
-        schedule=f"Her {_settings.tkm.segment_collect_interval_minutes} dakikada bir",
-        fn=collect_segment_traffic,
-        cron_job=cron(collect_segment_traffic, minute=_segment_minutes()),
+    _job(
+        "TKM API'den tüm İstanbul yol segmentlerinin anlık hız/yoğunluk verisini çeker.",
+        f"Her {_settings.tkm.segment_collect_interval_minutes} dakikada bir",
+        collect_segment_traffic,
+        max(timedelta(minutes=10), 2 * timedelta(minutes=_settings.tkm.segment_collect_interval_minutes)),
+        minute=_segment_minutes(),
     ),
-    "sync_tunnel_segments": JobDefinition(
-        name="sync_tunnel_segments",
-        description="TKM API'den tünel segment ID listesini çeker; yeni ID'leri DB'ye ekler.",
-        schedule=f"Günlük {_settings.tkm.tunnel_sync_hour:02d}:00 + worker başlangıcında",
-        fn=sync_tunnel_segments,
-        cron_job=cron(sync_tunnel_segments, hour=_settings.tkm.tunnel_sync_hour, minute=0),
+    _job(
+        "TKM API'den tünel segment ID listesini çeker; yeni ID'leri DB'ye ekler.",
+        f"Günlük {_settings.tkm.tunnel_sync_hour:02d}:00 + worker başlangıcında",
+        sync_tunnel_segments,
+        _DAILY,
+        hour=_settings.tkm.tunnel_sync_hour,
+        minute=0,
     ),
-    "sync_segment_geometry": JobDefinition(
-        name="sync_segment_geometry",
-        description="TKM API'den tüm segment geometrilerini (koordinat) çekip DB'ye upsert eder.",
-        schedule="Haftalık Pazartesi 04:00",
-        fn=sync_segment_geometry,
-        cron_job=cron(sync_segment_geometry, weekday=0, hour=4, minute=0),
+    _job(
+        "TKM API'den tüm segment geometrilerini (koordinat) çekip DB'ye upsert eder.",
+        "Haftalık Pazartesi 04:00",
+        sync_segment_geometry,
+        _WEEKLY,
+        weekday=0,
+        hour=4,
+        minute=0,
     ),
     # ── Archive job'ları ──────────────────────────────────────────────────────
-    "archive_segment_traffic": JobDefinition(
-        name="archive_segment_traffic",
-        description="Saatlik segment_traffic verisini Parquet olarak B2'ye arşivler (catch-up dahil).",
-        schedule="Her saat :10",
-        fn=archive_segment_traffic,
-        cron_job=cron(archive_segment_traffic, minute=10),
+    _job(
+        "Saatlik segment_traffic verisini Parquet olarak B2'ye arşivler (catch-up dahil).",
+        "Her saat :10",
+        archive_segment_traffic,
+        timedelta(hours=3),
+        minute=10,
     ),
-    "cleanup_archived_data": JobDefinition(
-        name="cleanup_archived_data",
-        description="B2'ye arşivlenmiş (verified) ve retention süresi dolmuş saatleri DB'den temizler.",
-        schedule="Her saat :30",
-        fn=cleanup_archived_data,
-        cron_job=cron(cleanup_archived_data, minute=30),
+    _job(
+        "B2'ye arşivlenmiş (verified) ve retention süresi dolmuş saatleri DB'den temizler.",
+        "Her saat :30",
+        cleanup_archived_data,
+        timedelta(hours=3),
+        minute=30,
     ),
-    "write_daily_manifest": JobDefinition(
-        name="write_daily_manifest",
-        description="Dünün 24 saatlik arşiv özet manifestini oluşturur ve B2'ye yükler.",
-        schedule="Her gece 00:20",
-        fn=write_daily_manifest,
-        cron_job=cron(write_daily_manifest, hour=0, minute=20),
+    _job(
+        "Dünün 24 saatlik arşiv özet manifestini oluşturur ve B2'ye yükler.",
+        "Her gece 00:20",
+        write_daily_manifest,
+        _DAILY,
+        hour=0,
+        minute=20,
     ),
-    "backup_schema_metadata": JobDefinition(
-        name="backup_schema_metadata",
-        description="Haftalık DB şeması ve küçük tabloların Parquet snapshot'ını B2'ye yükler.",
-        schedule="Haftalık Pazar 03:00",
-        fn=backup_schema_metadata,
-        cron_job=cron(backup_schema_metadata, weekday=6, hour=3, minute=0),
+    _job(
+        "Haftalık DB şeması ve küçük tabloların Parquet snapshot'ını B2'ye yükler.",
+        "Haftalık Pazar 03:00",
+        backup_schema_metadata,
+        _WEEKLY,
+        weekday=6,
+        hour=3,
+        minute=0,
     ),
-}
+    # ── İzleme job'ları ───────────────────────────────────────────────────────
+    _job(
+        "Veri tazeliği, TKM, job heartbeat, arşiv, disk, sır kontrolleri → alarm + health.",
+        "Her 5 dakikada bir (:02, :07, …)",
+        monitor_system,
+        timedelta(minutes=15),
+        minute=set(range(2, 60, 5)),
+    ),
+    _job(
+        "Son 24 saatin özetini (snapshot, arşiv, disk, açık alarmlar) bildirim kanalına gönderir.",
+        "Her gün 06:00 UTC (09:00 İstanbul)",
+        daily_summary,
+        _DAILY,
+        hour=6,
+        minute=0,
+    ),
+]
+
+JOB_REGISTRY: dict[str, JobDefinition] = {job.name: job for job in _JOBS}
 
 # ── Birleşik startup / shutdown ───────────────────────────────────────────────
 async def _unified_startup(ctx: dict) -> None:
     from src.infrastructure.logging.setup import setup_logging
     setup_logging()
+    await _monitoring_startup()
     try:
         await _prediction_startup(ctx)
         await _segment_startup(ctx)
     except Exception:
         logger.exception("Unified worker startup failed; continuing without startup tasks")
+
+async def _monitoring_startup() -> None:
+    from src.infrastructure.cache.redis_manager import get_redis
+    from src.infrastructure.notify import build_notifier
+
+    build_notifier(_settings.notify)  # kanal yoksa uyarı açılışta bir kez loglansın
+    try:
+        await mark_worker_started(await get_redis(), datetime.now(timezone.utc))
+    except Exception as exc:
+        logger.warning("worker:started_at yazılamadı: %s", type(exc).__name__)
 
 async def _unified_shutdown(ctx: dict) -> None:
     try:

@@ -210,6 +210,42 @@ class AdminSettings(BaseSettings):
     jwt_secret: str = Field(default="change-me-in-production-32bytes!!")
 
 
+class NotifySettings(BaseSettings):
+    """Alarm bildirim kanalları (src/infrastructure/notify). Kanal yoksa no-op."""
+
+    model_config = SettingsConfigDict(env_prefix="NOTIFY_", env_file=".env", extra="ignore")
+
+    enabled: bool = Field(default=True)
+    telegram_bot_token: str | None = Field(default=None)
+    telegram_chat_id: str | None = Field(default=None)
+    telegram_api_url: str = Field(default="https://api.telegram.org")
+    smtp_host: str | None = Field(default=None)
+    smtp_port: int = Field(default=587)
+    smtp_user: str | None = Field(default=None)
+    smtp_password: str | None = Field(default=None)
+    smtp_from: str | None = Field(default=None)
+    smtp_to: str | None = Field(default=None)
+    warning_repeat_hours: float = Field(default=6, gt=0)
+    critical_repeat_hours: float = Field(default=1, gt=0)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def smtp_recipients(self) -> list[str]:
+        return [s.strip() for s in (self.smtp_to or "").split(",") if s.strip()]
+
+
+class MonitorSettings(BaseSettings):
+    """monitor_system / daily_summary job'ları ve dış ölü adam anahtarı."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="MONITOR_", env_file=".env", extra="ignore", populate_by_name=True
+    )
+
+    enabled: bool = Field(default=True)
+    disk_path: str = Field(default="/var/lib/traffic-archive")
+    healthcheck_ping_url: str | None = Field(default=None, alias="HEALTHCHECK_PING_URL")
+
+
 class Settings:
     """
     Tek nokta config erişimi — tüm alt konfigürasyonları birleştirir.
@@ -226,6 +262,8 @@ class Settings:
         self.admin = AdminSettings()
         self.archive = ArchiveSettings()
         self.segment_forecast = SegmentForecastSettings()
+        self.notify = NotifySettings()
+        self.monitor = MonitorSettings()
 
 
 @lru_cache

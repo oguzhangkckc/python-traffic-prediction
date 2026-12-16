@@ -21,7 +21,24 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 
-async def collect_segment_traffic(ctx: dict) -> None:
+async def _record_tkm_metrics(response, collected_at: datetime, saved: bool) -> None:
+    from src.infrastructure.cache.redis_manager import get_redis
+    from src.services.tkm_metrics import record_collection
+
+    try:
+        await record_collection(
+            await get_redis(),
+            len(response.records),
+            response.skipped,
+            response.data_date,
+            collected_at,
+            saved=saved,
+        )
+    except Exception as e:
+        logger.warning("collect_segment_traffic: TKM metrikleri Redis'e yazılamadı: %s", e)
+
+
+async def collect_segment_traffic(ctx: dict) -> bool:
     """TKM API'den anlık segment trafik verisini çek ve DB'ye kaydet."""
     from src.data.collectors.segment_collector import SegmentCollector
     from src.data.repositories.segment_repository import SegmentRepository
@@ -40,9 +57,15 @@ async def collect_segment_traffic(ctx: dict) -> None:
         response = await collector.fetch_segment_data()
     except Exception as e:
         logger.error("collect_segment_traffic: veri çekme hatası: %s", e)
-        return
+        return False
 
     collected_at = datetime.now(tz=timezone.utc)
+    if not response.records:
+        logger.error(
+            "collect_segment_traffic: API boş yanıt döndü (%d kayıt atlandı)", response.skipped
+        )
+        await _record_tkm_metrics(response, collected_at, saved=False)
+        return False
 
     async with AsyncSessionLocal() as session:
         try:
@@ -57,9 +80,13 @@ async def collect_segment_traffic(ctx: dict) -> None:
         except Exception as e:
             await session.rollback()
             logger.error("collect_segment_traffic: DB kayıt hatası: %s", e)
+            return False
+
+    await _record_tkm_metrics(response, collected_at, saved=True)
+    return True
 
 
-async def sync_tunnel_segments(ctx: dict) -> None:
+async def sync_tunnel_segments(ctx: dict) -> bool:
     """TKM API'den tünel segment ID listesini çek; yeni ID'leri DB'ye ekle."""
     from src.data.collectors.segment_collector import SegmentCollector
     from src.data.repositories.segment_repository import SegmentRepository
@@ -78,7 +105,7 @@ async def sync_tunnel_segments(ctx: dict) -> None:
         segment_ids = await collector.fetch_tunnel_segments()
     except Exception as e:
         logger.error("sync_tunnel_segments: veri çekme hatası: %s", e)
-        return
+        return False
 
     async with AsyncSessionLocal() as session:
         try:
@@ -93,9 +120,11 @@ async def sync_tunnel_segments(ctx: dict) -> None:
         except Exception as e:
             await session.rollback()
             logger.error("sync_tunnel_segments: DB kayıt hatası: %s", e)
+            return False
+    return True
 
 
-async def sync_segment_geometry(ctx: dict) -> None:
+async def sync_segment_geometry(ctx: dict) -> bool:
     """TKM API'den tüm segment geometrilerini çekip DB'ye upsert et (haftada bir)."""
     import json
     import httpx
@@ -107,6 +136,7 @@ async def sync_segment_geometry(ctx: dict) -> None:
     CHUNK_SIZE = 500
     total = 0
     page = 0
+    fetch_failed = False
 
     async with httpx.AsyncClient(timeout=30) as client:
         while True:
@@ -116,6 +146,7 @@ async def sync_segment_geometry(ctx: dict) -> None:
                 data = resp.json()
             except Exception as e:
                 logger.error("sync_segment_geometry: sayfa %d çekme hatası: %s", page, e)
+                fetch_failed = True
                 break
 
             if not data:
@@ -158,6 +189,7 @@ async def sync_segment_geometry(ctx: dict) -> None:
         await _align_locations_to_segments()
 
     logger.info("sync_segment_geometry tamamlandı — toplam %d satır", total)
+    return not fetch_failed
 
 
 async def _align_locations_to_segments() -> None:

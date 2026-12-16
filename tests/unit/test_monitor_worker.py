@@ -1,0 +1,316 @@
+"""monitor_system orkestrasyonu: kontrol izolasyonu, alarm akışı, health durumu (DB/ağ yok)."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from config.settings import NotifySettings
+from src.infrastructure.notify.alerts import AlertManager
+from src.infrastructure.notify.base import NoopNotifier
+from src.services import monitor_worker
+from src.services.job_heartbeat import mark_worker_started, record_job_result
+from src.services.monitor_checks import ArchiveStats
+from src.services.tkm_metrics import record_collection
+
+NOW = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+SILENCES = {"collect_segment_traffic": timedelta(minutes=10)}
+
+
+class World:
+    """monitor_worker'ın DB/disk/env okumalarının sahte karşılıkları."""
+
+    def __init__(self) -> None:
+        self.latest: datetime | None | Exception = NOW - timedelta(minutes=2)
+        self.prediction: datetime | None = NOW - timedelta(minutes=30)
+        self.db_size: int | Exception = 2 * 1024**3
+        self.archive: ArchiveStats | Exception = ArchiveStats(0, 0, None, NOW - timedelta(hours=2))
+        self.disk: float | None = 40.0
+        self.secrets: dict[str, str] = {}
+        self.pings: list[tuple[str, str | None]] = []
+
+    @staticmethod
+    def _value(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+@pytest.fixture
+def world(monkeypatch) -> World:
+    w = World()
+
+    async def latest():
+        return w._value(w.latest)
+
+    async def prediction():
+        return w.prediction
+
+    async def db_size():
+        return w._value(w.db_size)
+
+    async def archive():
+        return w._value(w.archive)
+
+    async def ping(url, failure_reason):
+        w.pings.append((url, failure_reason))
+
+    monkeypatch.setattr(monitor_worker, "latest_collected_at", latest)
+    monkeypatch.setattr(monitor_worker, "latest_prediction_at", prediction)
+    monkeypatch.setattr(monitor_worker, "database_size_bytes", db_size)
+    monkeypatch.setattr(monitor_worker, "archive_stats", archive)
+    monkeypatch.setattr(monitor_worker, "disk_used_pct", lambda path: w.disk)
+    monkeypatch.setattr(monitor_worker, "secret_env", lambda: w.secrets)
+    monkeypatch.setattr(monitor_worker, "_ping_healthcheck", ping)
+    return w
+
+
+def _settings(ping_url: str | None = None, archive_enabled: bool = True):
+    return SimpleNamespace(
+        archive=SimpleNamespace(enabled=archive_enabled),
+        monitor=SimpleNamespace(enabled=True, disk_path="/var/lib/traffic-archive", healthcheck_ping_url=ping_url),
+        notify=NotifySettings.model_construct(warning_repeat_hours=6, critical_repeat_hours=1),
+        tkm=SimpleNamespace(segment_collect_interval_minutes=5),
+    )
+
+
+async def _healthy_redis(redis) -> None:
+    await mark_worker_started(redis, NOW - timedelta(hours=1))
+    await record_job_result(redis, "collect_segment_traffic", True, 3.0, now=NOW - timedelta(minutes=1))
+    await record_collection(redis, 12000, 0, NOW, now=NOW - timedelta(minutes=1))
+
+
+async def _run(redis, notifier, settings=None, now=NOW) -> bool:
+    alerts = AlertManager(redis, notifier, clock=lambda: now)
+    return await monitor_worker.run_monitor(redis, settings or _settings(), alerts, now, SILENCES)
+
+
+async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    assert await _run(fake_redis, notifier) is True
+    assert notifier.sent == []
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["open_alerts"] == 0
+    assert status["data_latest_at"] == world.latest.isoformat()
+    assert status["archive_backlog_hours"] == 1.0  # NOW-2h saati arşivli → en eski eksik NOW-1h
+    assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
+    assert status["disk_used_pct"] == 40.0
+    assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
+
+
+async def test_stale_data_alerts_then_recovers(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.latest = NOW - timedelta(minutes=12)
+    await _run(fake_redis, notifier)
+    assert any(m.startswith("🚨 CRITICAL: Canlı veri toplanmıyor") for m in notifier.sent)
+
+    sent_before = len(notifier.sent)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    assert len(notifier.sent) == sent_before  # 1 saat dolmadan tekrar yok
+
+    world.latest = NOW + timedelta(minutes=29)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=30))
+    assert "✅ Düzeldi: Canlı veri toplanmıyor (süre: 30 dk)" in notifier.sent
+
+
+async def test_one_failing_check_does_not_stop_others(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.archive = RuntimeError("archive_state yok")
+    world.latest = NOW - timedelta(minutes=20)
+    assert await _run(fake_redis, notifier) is False
+    titles = "\n".join(notifier.sent)
+    assert "İzleme kontrolü çalışmadı: archive" in titles
+    assert "Canlı veri toplanmıyor" in titles
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert "disk_used_pct" in status and "jobs" in status
+
+
+async def test_check_error_resolves_when_check_works_again(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.archive = RuntimeError("x")
+    await _run(fake_redis, notifier)
+    world.archive = ArchiveStats(0, 0, None, NOW - timedelta(hours=1))
+    assert await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5)) is True
+    assert notifier.sent[-1].startswith("✅ Düzeldi: İzleme kontrolü çalışmadı: archive")
+
+
+async def test_db_down_reports_data_stale_once(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.latest = ConnectionRefusedError("db")
+    world.db_size = ConnectionRefusedError("db")
+    await _run(fake_redis, notifier)
+    open_keys = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["open_alert_keys"]
+    assert "data_stale" in open_keys
+    assert "check_error:data" not in open_keys and "check_error:disk" not in open_keys
+    assert any("Veritabanı sorgusu başarısız" in m for m in notifier.sent)
+
+
+async def test_archive_skipped_when_disabled(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.archive = RuntimeError("çağrılmamalı")
+    assert await _run(fake_redis, notifier, settings=_settings(archive_enabled=False)) is True
+    assert notifier.sent == []
+
+
+async def test_job_heartbeat_alert(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    await record_job_result(fake_redis, "collect_segment_traffic", True, 3.0, now=NOW - timedelta(minutes=25))
+    await _run(fake_redis, notifier)
+    assert any("Job sessiz: collect_segment_traffic" in m and "CRITICAL" in m for m in notifier.sent)
+
+
+async def test_secret_expiry_alert(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.secrets = {"SECRET_EXPIRY_GHCR_PAT": "2026-12-20"}
+    await _run(fake_redis, notifier)
+    assert any("Sır süresi doluyor: GHCR_PAT" in m for m in notifier.sent)
+
+
+async def test_healthcheck_ping_ok_and_fail(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    settings = _settings(ping_url="https://hc.test/abc")
+    await _run(fake_redis, notifier, settings=settings)
+    world.latest = NOW - timedelta(minutes=30)
+    await _run(fake_redis, notifier, settings=settings)
+    assert world.pings[0] == ("https://hc.test/abc", None)
+    url, reason = world.pings[1]
+    assert url == "https://hc.test/abc"
+    assert reason.startswith("Açık critical alarm: ") and "Canlı veri toplanmıyor" in reason
+
+
+async def _keep_fresh(redis, world, t: datetime) -> None:
+    """t anında toplama sağlıklı: veri, heartbeat ve TKM Date taze."""
+    world.latest = t - timedelta(minutes=1)
+    await record_job_result(redis, "collect_segment_traffic", True, 3.0, now=t - timedelta(minutes=1))
+    await record_collection(redis, 12000, 0, t, now=t - timedelta(minutes=1))
+
+
+async def test_undelivered_alert_fails_ping_after_30_min_then_recovers(world, fake_redis, notifier_cls):
+    await _healthy_redis(fake_redis)
+    world.prediction = NOW - timedelta(hours=3)  # yalnız predictions_stale (warning)
+    broken = notifier_cls(result=False)
+    settings = _settings(ping_url="https://hc.test/abc")
+
+    await _run(fake_redis, broken, settings=settings)
+    assert world.pings[-1] == ("https://hc.test/abc", None)  # henüz 30 dk olmadı
+
+    later = NOW + timedelta(minutes=35)
+    await _keep_fresh(fake_redis, world, later)
+    await _run(fake_redis, broken, settings=settings, now=later)
+    url, reason = world.pings[-1]
+    assert reason == "1 alarm iletilemedi: predictions_stale"
+    assert len(broken.sent) == 2  # her turda yeniden denendi
+
+    broken.result = True  # kanal düzeldi
+    recovered = NOW + timedelta(minutes=40)
+    await _keep_fresh(fake_redis, world, recovered)
+    await _run(fake_redis, broken, settings=settings, now=recovered)
+    assert broken.sent[-1].startswith("⚠️ WARNING: Lokasyon tahminleri üretilmiyor")
+    assert world.pings[-1] == ("https://hc.test/abc", None)
+
+
+async def test_noop_channel_is_not_undelivered(world, fake_redis):
+    await _healthy_redis(fake_redis)
+    world.prediction = NOW - timedelta(hours=3)
+    settings = _settings(ping_url="https://hc.test/abc")
+    for minutes in (0, 35):
+        t = NOW + timedelta(minutes=minutes)
+        await _keep_fresh(fake_redis, world, t)
+        alerts = AlertManager(fake_redis, NoopNotifier(), clock=lambda t=t: t)
+        await monitor_worker.run_monitor(fake_redis, settings, alerts, t, SILENCES)
+    assert world.pings == [("https://hc.test/abc", None), ("https://hc.test/abc", None)]
+
+
+def test_failure_reason_is_clipped_to_1kb():
+    open_alerts = {
+        f"k{i}": {"level": "critical", "title": "Çok uzun başlık " * 10, "last_sent": "x"}
+        for i in range(20)
+    }
+    reason = monitor_worker.healthcheck_failure_reason(open_alerts, [f"k{i}" for i in range(20)])
+    assert len(reason.encode("utf-8")) <= monitor_worker.PING_BODY_MAX_BYTES
+    assert reason.endswith("…")
+    assert monitor_worker.healthcheck_failure_reason({"w": {"level": "warning", "title": "t"}}, []) is None
+
+
+async def test_failing_weekly_job_alerts_across_worker_restarts(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    weekly = {"sync_segment_geometry": timedelta(days=8)}
+    await record_job_result(fake_redis, "sync_segment_geometry", True, 9.0, now=NOW - timedelta(days=9))
+    await record_job_result(fake_redis, "sync_segment_geometry", False, 9.0, "x", now=NOW - timedelta(days=2))
+    await mark_worker_started(fake_redis, NOW - timedelta(hours=1))  # yakın zamanda deploy
+    alerts = AlertManager(fake_redis, notifier, clock=lambda: NOW)
+    await monitor_worker.run_monitor(fake_redis, _settings(), alerts, NOW, weekly)
+    assert any(m.startswith("⚠️ WARNING: Job sessiz: sync_segment_geometry") for m in notifier.sent)
+
+
+async def test_no_ping_without_url(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    await _run(fake_redis, notifier)
+    assert world.pings == []
+
+
+async def test_ping_healthcheck_url_and_errors(monkeypatch, caplog):
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, str(request.url), request.content))
+        if request.url.path.endswith("/fail"):
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        monitor_worker.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    await monitor_worker._ping_healthcheck("https://hc.test/abc/", None)
+    await monitor_worker._ping_healthcheck("https://hc.test/abc", "1 alarm iletilemedi: disk")
+    assert seen == [
+        ("GET", "https://hc.test/abc", b""),
+        ("POST", "https://hc.test/abc/fail", "1 alarm iletilemedi: disk".encode()),
+    ]
+    assert "ConnectError" in caplog.text
+
+
+async def test_runs_without_any_notify_env(world, fake_redis, monkeypatch):
+    for var in ("NOTIFY_TELEGRAM_BOT_TOKEN", "NOTIFY_TELEGRAM_CHAT_ID", "NOTIFY_SMTP_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    settings = _settings()
+    settings.notify = NotifySettings(_env_file=None)
+    world.latest = None
+    alerts = monitor_worker._alert_manager(fake_redis, settings)
+    assert await monitor_worker.run_monitor(fake_redis, settings, alerts, NOW, SILENCES) is True
+    assert "data_stale" in json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["open_alert_keys"]
+
+
+async def test_read_health_status(fake_redis):
+    assert await monitor_worker.read_health_status(fake_redis, NOW) == {
+        "monitor_checked_at": None, "data_age_seconds": None, "archive_backlog_hours": None,
+        "open_alerts": None, "jobs": {},
+    }
+    await fake_redis.set(monitor_worker.STATUS_KEY, json.dumps({
+        "checked_at": NOW.isoformat(), "data_latest_at": (NOW - timedelta(minutes=4)).isoformat(),
+        "archive_backlog_hours": 1.5, "open_alerts": 2, "jobs": {"a": None},
+    }))
+    await record_collection(fake_redis, 1, 0, None, now=NOW - timedelta(seconds=30))
+    health = await monitor_worker.read_health_status(fake_redis, NOW)
+    assert health["data_age_seconds"] == 30.0  # Redis'teki son toplama daha taze
+    assert health["open_alerts"] == 2 and health["archive_backlog_hours"] == 1.5
+
+
+async def test_daily_summary_body(world, fake_redis):
+    for i in range(144):
+        await record_collection(fake_redis, 12000, 0, None, now=NOW - timedelta(minutes=5 * i))
+    open_alerts = {"disk": {"level": "warning", "title": "Disk doluyor"}}
+    world.disk = 81.5
+    body = await monitor_worker.build_daily_summary(
+        fake_redis, _settings(archive_enabled=False), NOW, open_alerts
+    )
+    assert "Toplanan snapshot (24 sa): 144/288 (kapsama %50.0)" in body
+    assert "Arşiv: kapalı" in body
+    assert "Disk: %81.5 · veritabanı 2.00 GB" in body
+    assert "Açık alarm: 1" in body and "[warning] Disk doluyor" in body

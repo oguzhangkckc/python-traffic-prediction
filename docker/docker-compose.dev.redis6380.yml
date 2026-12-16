@@ -1,0 +1,7 @@
+# 6379 başka bir projenin Redis'i tarafından tutuluyorsa dev Redis'i 6380'de aç:
+#   docker compose -f docker-compose.dev.yml -f docker-compose.dev.redis6380.yml up -d timescaledb redis
+#   REDIS_PORT=6380 ile uygulamayı/worker'ı/testleri çalıştır.
+services:
+  redis:
+    ports: !override
+      - "6380:6379"
