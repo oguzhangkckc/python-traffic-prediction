@@ -5,7 +5,7 @@ Prediction Service — Recursive multi-horizon trafik tahmini orchestre edici.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 import pandas as pd
@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 MAX_SPEED = 120.0
 HISTORY_HOURS = 168
+NORMAL_CONFIDENCE = 0.85
+DEGRADED_CONFIDENCE = 0.3
 
 # Her location_code için (model, feature_engineer) döndüren callable.
 ModelLoader = Callable[[str], tuple[ITrafficModel, TrafficFeatureEngineer]]
@@ -46,6 +48,7 @@ class PredictionService:
         weather_client: IWeatherClient,
         cache: CacheManager,
         model_loader: ModelLoader | None = None,
+        max_data_age_hours: int | None = None,
     ) -> None:
         self._traffic_repo = traffic_repo
         self._weather_repo = weather_repo
@@ -56,13 +59,22 @@ class PredictionService:
             from src.services.model_loader import load_model_for_location
             model_loader = load_model_for_location
         self._load_model = model_loader
+        if max_data_age_hours is None:
+            from config.settings import get_settings
+            max_data_age_hours = get_settings().prediction.max_data_age_hours
+        self._max_data_age = timedelta(hours=max_data_age_hours)
 
     async def generate_predictions_for_location(
-        self, location_code: str, horizons: list[int]
+        self, location_code: str, horizons: list[int], now: datetime | None = None,
     ) -> list[Prediction]:
         """
-        Recursive multi-horizon tahminler uretir.
-        Her adimda tahmin edilen deger, sonraki adimlarin lag feature'ina beslenir.
+        Recursive multi-horizon tahminler uretir. Lag kaynagi yalnizca traffic_measurements.
+
+        Ufuk h'nin hedefi `simdiki saat basi + h`. Ozyineleme son gercek olcumun ertesi
+        saatinden baslar; aradaki saatler ara adim olarak tahmin edilip lag'e beslenir.
+        Son gercek olcum max_data_age_hours'tan eskiyse (ya da hic yoksa) tahmin yine
+        uretilir: ozyineleme simdiki saatten baslar, eksik lag'ler seasonal_mean'e duser,
+        confidence dusuk ve degraded=True.
         """
         location = await self._traffic_repo.get_location_by_code(location_code)
         if not location or not location.id:
@@ -73,67 +85,36 @@ class PredictionService:
         except FileNotFoundError as e:
             raise ModelNotTrainedError(location_code) from e
 
-        # 1. Son 168 saatlik trafik verisini cek (lag feature'lar icin)
-        from datetime import timezone as _tz
-        now = datetime.now(_tz.utc).replace(microsecond=0)
-        history_start = now - timedelta(hours=HISTORY_HOURS)
+        now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        current_hour = now.replace(minute=0, second=0, microsecond=0)
         measurements = await self._traffic_repo.get_measurements(
-            location.id, history_start, now
+            location.id, current_hour - timedelta(hours=HISTORY_HOURS), now
         )
+        y_history = pd.Series(
+            {m.time: m.average_speed for m in measurements if m.average_speed is not None},
+            dtype=float,
+        )
+        if y_history.empty:
+            y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
+        y_history = y_history.sort_index()
 
-        if measurements:
-            # Guncel gercek veri mevcut
-            y_history = pd.Series(
-                {m.time: m.average_speed for m in measurements if m.average_speed is not None},
-                dtype=float,
+        last_real = y_history.index.max() if len(y_history) else None
+        data_age = (now - last_real.to_pydatetime()) if last_real is not None else None
+        degraded = data_age is None or data_age > self._max_data_age
+        if degraded:
+            first_step = current_hour
+            age_txt = "hic yok" if data_age is None else f"{data_age.total_seconds() / 3600:.1f} saat once"
+            logger.warning(
+                f"{location_code}: son gercek olcum {age_txt} — degraded tahmin "
+                "(seasonal fallback, dusuk guven)."
             )
         else:
-            # Gercek veri yok (eski DB) — predictions tablosundaki gap fill verisini lag icin kullan.
-            # now degismez: tahminler hala bugundan uretilir.
-            gap_preds = await self._prediction_repo.get_predictions_for_time_range(
-                location.id, history_start, now
+            first_step = last_real.to_pydatetime().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+            logger.info(
+                f"{location_code}: gerçek ölçüm kullanıldı — {len(y_history)} saat, "
+                f"son {last_real.isoformat()}"
             )
-            if gap_preds:
-                y_history = pd.Series(
-                    {p.target_time: p.predicted_speed for p in gap_preds if p.predicted_speed is not None},
-                    dtype=float,
-                )
-                logger.info(f"Lag icin predictions tablosundan {len(gap_preds)} satir kullaniliyor.")
-            else:
-                # Son gercek veriye geri don
-                latest = await self._traffic_repo.get_latest_measurement(location.id)
-                if not latest or latest.time is None:
-                    # Hic veri yok (yeni eklenmis lokasyon). Bos y_history ile devam et;
-                    # feature_engineer lag/rolling icin seasonal_mean fallback'ini kullanir.
-                    logger.warning(
-                        f"{location_code}: hic gecmis veri yok, seasonal-mean fallback ile "
-                        "tahmin uretiliyor."
-                    )
-                    y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
-                else:
-                    fallback_end = latest.time
-                    fallback_start = fallback_end - timedelta(hours=HISTORY_HOURS)
-                    old_measurements = await self._traffic_repo.get_measurements(
-                        location.id, fallback_start, fallback_end
-                    )
-                    if not old_measurements:
-                        logger.warning(
-                            f"{location_code}: en yakin gecmis veri bulunamadi, seasonal-mean "
-                            "fallback ile tahmin uretiliyor."
-                        )
-                        y_history = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
-                    else:
-                        y_history = pd.Series(
-                            {m.time: m.average_speed for m in old_measurements if m.average_speed is not None},
-                            dtype=float,
-                        )
-                        logger.warning(
-                            f"{location_code}: lag icin eski gercek veriye dusuluyor, "
-                            "target_time yanlis olabilir."
-                        )
-
-        y_history = y_history.sort_index()
-        current_time = now
+        confidence = DEGRADED_CONFIDENCE if degraded else NORMAL_CONFIDENCE
 
         # 2. Ileri tarihli hava durumunu cek
         max_horizon = max(horizons)
@@ -157,9 +138,10 @@ class PredictionService:
         predictions: list[Prediction] = []
         horizon_set = set(horizons)
 
-        for step in range(1, max_horizon + 1):
-            target_time = current_time + timedelta(hours=step)
-
+        target_time = first_step
+        last_target = current_hour + timedelta(hours=max_horizon)
+        while target_time <= last_target:
+            step = int((target_time - current_hour) / timedelta(hours=1))
             weather = weather_forecasts.get(target_time, {})
             holiday = is_holiday(target_time)
 
@@ -178,7 +160,7 @@ class PredictionService:
                 raise ModelNotTrainedError(location_code) from e
 
             # Recursive feedback
-            y_rec[target_time] = speed_pred
+            y_rec[pd.Timestamp(target_time)] = speed_pred
 
             if step in horizon_set:
                 density = max(0.0, min(1.0, 1.0 - speed_pred / MAX_SPEED))
@@ -189,12 +171,14 @@ class PredictionService:
                     horizon_hours=step,
                     predicted_speed=round(speed_pred, 2),
                     density_index=density,
-                    confidence=0.85,
+                    confidence=confidence,
                     model_name=model.name,
                     model_version=model.version,
                     features_used=X_row.iloc[0].to_dict(),
+                    degraded=degraded,
                 )
                 predictions.append(pred)
+            target_time += timedelta(hours=1)
 
         # 4. DB'ye kaydet
         await self._prediction_repo.save_predictions_bulk(predictions)
@@ -206,6 +190,6 @@ class PredictionService:
 
         logger.info(
             f"{len(predictions)} tahmin uretildi: {location_code} "
-            f"(horizons={[p.horizon_hours for p in predictions]})"
+            f"(horizons={[p.horizon_hours for p in predictions]}, degraded={degraded})"
         )
         return predictions

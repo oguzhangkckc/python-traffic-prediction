@@ -1,4 +1,9 @@
 """
+KULLANIMDAN KALDIRILDI (Faz 3): PredictionService artık predictions tablosunu lag olarak
+okumuyor; lag'lerin tek kaynağı traffic_measurements. Eksik saatleri gerçek veriyle
+`backfill_location_measurements` job'u (ya da aynı adlı CLI) doldurur. Bu script'in yazdığı
+gap-fill satırları hiçbir tahmini etkilemez; yalnız tarihsel referans için duruyor.
+
 DB'deki son gerçek veri tarihinden bugüne kadarki eksik saatleri
 LightGBM modeliyle tahmin ederek predictions tablosuna yazar.
 

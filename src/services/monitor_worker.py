@@ -1,7 +1,8 @@
 """İzleme job'ları.
 
 monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv,
-                  disk, tahmin tazeliği, sır son kullanma tarihleri → alarm + health durumu
+                  disk, tahmin tazeliği, lokasyon ölçüm yaşı (degraded tahmin), takvim paketi,
+                  sır son kullanma tarihleri → alarm + health durumu
                   + dış ölü adam anahtarı (HEALTHCHECK_PING_URL) ping'i
 daily_summary   — her gün 06:00 UTC (09:00 İstanbul): tek mesajlık günlük özet
 
@@ -32,6 +33,7 @@ from src.services.monitor_checks import (
     check_disk,
     check_job_heartbeat,
     check_predictions,
+    check_predictions_degraded,
     check_secret_expiry,
     check_tkm_frozen,
     check_tkm_schema,
@@ -76,6 +78,28 @@ async def latest_collected_at() -> datetime | None:
 
 async def latest_prediction_at() -> datetime | None:
     return await _scalar("SELECT max(created_at) FROM predictions")
+
+
+_LOCATION_DATA_SQL = text("""
+    SELECT l.code,
+           coalesce(cardinality(l.segment_ids), 0) > 0 AS mapped,
+           max(m.time)                                 AS latest
+    FROM traffic_locations l
+    LEFT JOIN traffic_measurements m ON m.location_id = l.id AND m.time >= :since
+    WHERE l.is_active
+    GROUP BY l.code, mapped
+    ORDER BY l.code
+""")
+LOCATION_DATA_WINDOW = timedelta(days=8)
+
+
+async def location_data_latest(now: datetime) -> list[tuple[str, bool, datetime | None]]:
+    """Aktif lokasyonlar: (kod, segment eşlemesi var mı, son ölçüm zamanı)."""
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(_LOCATION_DATA_SQL, {"since": now - LOCATION_DATA_WINDOW})).all()
+    return [(r.code, bool(r.mapped), r.latest) for r in rows]
 
 
 async def database_size_bytes() -> int | None:
@@ -254,6 +278,19 @@ async def run_checks(
     async def predictions() -> None:
         results.append(check_predictions(await latest_prediction_at(), now))
 
+    async def location_data() -> None:
+        # Eşlemesiz lokasyonların canlı kaynağı yok (Faz 3b'ye kadar tasarım gereği degraded);
+        # alarm yalnız eşlemelilerde, eşlemesizler health durumunda listelenir.
+        rows = await location_data_latest(now)
+        ages = {code: (now - latest) if latest else None for code, mapped, latest in rows if mapped}
+        max_age = timedelta(hours=settings.prediction.max_data_age_hours)
+        results.append(check_predictions_degraded(ages, max_age))
+        status["location_data_age_hours"] = {
+            code: round(age.total_seconds() / 3600, 2) if age is not None else None
+            for code, age in ages.items()
+        }
+        status["unmapped_locations"] = [code for code, mapped, _ in rows if not mapped]
+
     async def secrets() -> None:
         results.extend(check_secret_expiry(secret_env(), now.date()))
 
@@ -272,6 +309,7 @@ async def run_checks(
     await guarded("archive", archive)
     await guarded("disk", disk)
     await guarded("predictions", predictions)
+    await guarded("location_data", location_data)
     await guarded("secrets", secrets)
     await guarded("calendar", calendar)
     return results, status

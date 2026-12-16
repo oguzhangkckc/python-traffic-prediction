@@ -32,6 +32,10 @@ class World:
         self.disk: float | None = 40.0
         self.secrets: dict[str, str] = {}
         self.pings: list[tuple[str, str | None]] = []
+        self.locations: list[tuple[str, bool, datetime | None]] = [
+            ("FSM_AVRUPA", True, NOW - timedelta(hours=1)),
+            ("KUMKAPI", False, None),
+        ]
 
     @staticmethod
     def _value(value):
@@ -59,6 +63,9 @@ def world(monkeypatch) -> World:
     async def ping(url, failure_reason):
         w.pings.append((url, failure_reason))
 
+    async def locations(now):
+        return w.locations
+
     monkeypatch.setattr(monitor_worker, "latest_collected_at", latest)
     monkeypatch.setattr(monitor_worker, "latest_prediction_at", prediction)
     monkeypatch.setattr(monitor_worker, "database_size_bytes", db_size)
@@ -66,6 +73,7 @@ def world(monkeypatch) -> World:
     monkeypatch.setattr(monitor_worker, "disk_used_pct", lambda path: w.disk)
     monkeypatch.setattr(monitor_worker, "secret_env", lambda: w.secrets)
     monkeypatch.setattr(monitor_worker, "_ping_healthcheck", ping)
+    monkeypatch.setattr(monitor_worker, "location_data_latest", locations)
     return w
 
 
@@ -75,6 +83,7 @@ def _settings(ping_url: str | None = None, archive_enabled: bool = True):
         monitor=SimpleNamespace(enabled=True, disk_path="/var/lib/traffic-archive", healthcheck_ping_url=ping_url),
         notify=NotifySettings.model_construct(warning_repeat_hours=6, critical_repeat_hours=1),
         tkm=SimpleNamespace(segment_collect_interval_minutes=5),
+        prediction=SimpleNamespace(max_data_age_hours=3),
     )
 
 
@@ -100,6 +109,34 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
     assert status["disk_used_pct"] == 40.0
     assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
+
+
+async def test_unmapped_location_is_listed_but_does_not_alarm(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["unmapped_locations"] == ["KUMKAPI"]
+    assert status["location_data_age_hours"] == {"FSM_AVRUPA": 1.0}
+    assert "predictions_degraded" not in status["open_alert_keys"]
+
+
+async def test_stale_locations_raise_one_degraded_warning(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.locations = [
+        ("FSM_AVRUPA", True, NOW - timedelta(hours=5)),
+        ("FSM_AVRUPA_DONUS", True, None),
+        ("D100_15TEMMUZ_AVRUPA", True, NOW - timedelta(hours=1)),
+        ("KUMKAPI", False, None),
+    ]
+    await _run(fake_redis, notifier)
+    degraded = [m for m in notifier.sent if "Tahminler gerçek ölçüm olmadan üretiliyor" in m]
+    assert len(degraded) == 1
+    assert "FSM_AVRUPA (5.0 sa)" in degraded[0] and "FSM_AVRUPA_DONUS (hiç ölçüm yok)" in degraded[0]
+    assert "D100_15TEMMUZ_AVRUPA" not in degraded[0] and "KUMKAPI" not in degraded[0]
+
+    world.locations = [(code, mapped, NOW) for code, mapped, _ in world.locations]
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    assert any(m.startswith("✅ Düzeldi: Tahminler gerçek ölçüm olmadan üretiliyor") for m in notifier.sent)
 
 
 async def test_stale_data_alerts_then_recovers(world, fake_redis, notifier):
