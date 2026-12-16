@@ -21,11 +21,16 @@ src/
       weather_collector.py  # Open-Meteo API client (free, no key)
       segment_collector.py  # TKM API client (httpx+tenacity) → SegmentCollector
     preprocessors/   # Feature engineering & holiday calendar
+      holiday_calendar.py   # TEK takvim kaynağı: holidays paketi (yıl yıl, lazy) + calendar_overrides
+                            #   cache'i. is_holiday = resmi ∪ Ramazan/Kurban arifesi (28 Ekim hariç,
+                            #   eğitimle aynı); is_half_day / is_ramadan / day_info. Saf fonksiyonlar
+                            #   DB'ye gitmez — async refresh_calendar_overrides() cache'i doldurur
     repositories/
       traffic_repository.py
       weather_repository.py
       prediction_repository.py
       segment_repository.py  # segment_traffic + tunnel_segments bulk insert/upsert
+      calendar_override_repository.py  # calendar_overrides list/upsert/delete
   models/           # ML model adapters (Strategy Pattern)
     catboost_model.py     # CatBoost adapter implementing ITrafficModel
     lightgbm_model.py     # LightGBM adapter (BEST: RMSE=8.02)
@@ -43,7 +48,8 @@ src/
     job_heartbeat.py       # job:last_ok/last_err:{ad} Redis kaydı (functools.wraps — ARQ adları korunur)
     monitor_worker.py      # monitor_system (5 dk) + daily_summary (06:00 UTC) job'ları, health durumu
     monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*,
-                           #   disk, predictions_stale, secret_expiry
+                           #   disk, predictions_stale, secret_expiry, calendar_package
+    calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
                      # (arşiv → 15 dk bin deposu, profil, graf, özellikler, ufuk başına
@@ -52,7 +58,7 @@ src/
     database/connection.py # SQLAlchemy async engine + session factory
     database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB,
                            #             SegmentTrafficDB, TunnelSegmentDB, SegmentTraffic15mDB,
-                           #             SegmentForecastMetricDB, ...)
+                           #             SegmentForecastMetricDB, CalendarOverrideDB, ...)
     cache/redis_manager.py # Redis cache (prediction key format: prediction:{code}:{horizon}h)
     logging/setup.py       # Structured logging config
     notify/                # Bildirim: Telegram (birincil) + SMTP, AlertManager (tekrar bastırma,
@@ -65,7 +71,7 @@ config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, Tk
                     #                    SegmentForecast)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0015)
+migrations/         # Alembic migrations (0001→0016)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -163,10 +169,16 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 - `GET /api/v1/predictions/{location_code}` - Get predictions (all horizons)
 - `GET /api/v1/predictions/{location_code}/{horizon}h` - Specific horizon
 - `GET /api/v1/traffic/{location_code}` - Traffic measurements
+- `GET/POST /api/v1/admin/calendar-overrides`, `DELETE /api/v1/admin/calendar-overrides/{YYYY-MM-DD}` —
+  elle takvim istisnaları (admin JWT; kind = holiday | half_day | workday). Yazma sonrası API
+  cache'i anında, worker cache'i saatlik yenilenir. Admin panelinde "Ayarlar → Takvim istisnaları"
 
 ## Configuration
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
 - SEGFC_* (segment tahmini; Faz 0'da hiçbir job kullanmıyor) → `.env.example`
+- Takvim için env yok: tatiller `holidays` paketinden (sürüm constraints.txt'te sabit), istisnalar
+  admin panelinden. `datasets_for_preprocessing/tr_holidays_official_and_religious.csv` yalnız
+  notebook'lar ve eski-anlam testi için (imaja girmez)
 - NOTIFY_* (Telegram/SMTP, tekrar aralıkları), MONITOR_*, HEALTHCHECK_PING_URL,
   SECRET_EXPIRY_<AD>=YYYY-MM-DD → `.env.example`, kurulum `docs/ops.md`
 - `.env`'de değerin yanına aynı satırda yorum yazma (`KEY=   # not`): python-dotenv yorumu değer
@@ -227,7 +239,9 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
       migrate self-heal sırası düzeltildi
 - [x] Faz 1 — izleme ve alarm: notify katmanı, job heartbeat, monitor_system + daily_summary,
       healthchecks.io ping, /health genişletmesi, docs/ops.md
-- [ ] Faz 2–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
+- [x] Faz 2 — otomatik takvim: holiday_calendar paket tabanlı tek kaynak, calendar_overrides
+      (migration 0016 + admin API/panel + saatlik cache), monitor calendar_package kontrolü
+- [ ] Faz 3–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

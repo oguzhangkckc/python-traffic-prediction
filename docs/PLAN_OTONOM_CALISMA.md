@@ -211,7 +211,7 @@ dönüyor ve eski istemciler bozulmuyor.
 Bugün `tr_holidays_official_and_religious.csv` yalnızca 2025'i kapsıyor ve `.dockerignore`
 `datasets_for_preprocessing/`'i dışladığı için production'da `is_holiday()` **her zaman False**.
 
-- [ ] 2.1 `src/data/preprocessors/holiday_calendar.py`'yi yeniden yaz — **tek takvim kaynağı**:
+- [x] 2.1 `src/data/preprocessors/holiday_calendar.py`'yi yeniden yaz — **tek takvim kaynağı**:
   - Resmi tatiller `holidays.Turkey(years=...)` ile istenen her yıl için tembel (lazy) hesaplanır
     ve cache'lenir (yıl bazında). Dini bayramlar paket tarafından Hicri takvimden hesaplanıyor;
     2028, 2030, 2035 gibi yıllar da çalışıyor (reviewer doğruladı).
@@ -224,19 +224,19 @@ Bugün `tr_holidays_official_and_religious.csv` yalnızca 2025'i kapsıyor ve `.
       `TATİL=1` sayıyordu; mevcut modellerin eğitim anlamı korunur).
   - Gün hesabı her zaman **İstanbul yerel tarihi**: `datetime` tz'li gelirse önce
     `Europe/Istanbul`'a çevir.
-- [ ] 2.2 `src/segment_forecast/calendar.py` kendi tatil listesini tutmasın; `holiday_calendar`'ı
+- [x] 2.2 `src/segment_forecast/calendar.py` kendi tatil listesini tutmasın; `holiday_calendar`'ı
       kullansın (gömülü 2025–2027 listesi yalnızca paket import edilemezse yedek olarak kalabilir).
-- [ ] 2.3 **Elle istisnalar (opsiyonel, deploy gerektirmez):** migration ile
+- [x] 2.3 **Elle istisnalar (opsiyonel, deploy gerektirmez):** migration ile
       `calendar_overrides(date DATE PK, kind VARCHAR(20) CHECK IN ('holiday','half_day','workday'), note TEXT, created_at)`.
       Admin API: `GET/POST/DELETE /api/v1/admin/calendar-overrides` (mevcut JWT korumasıyla) ve
       admin panelde basit bir liste/form. Takvim bu tabloyu 1 saatlik cache ile okur; istisna
       paket sonucunun önüne geçer. (Hükümetin sonradan ilan ettiği köprü günleri / idari izinler için.
       Sistem bu tablo boşken de tam çalışır.)
-- [ ] 2.4 `monitor_system`'e kontrol: önümüzdeki yıl için paket hiç dini bayram dönmüyorsa
+- [x] 2.4 `monitor_system`'e kontrol: önümüzdeki yıl için paket hiç dini bayram dönmüyorsa
       `warning` ("holidays paketi güncellenmeli").
-- [ ] 2.5 Eğitim scriptleri (`preprocess_locations.py`, `train_model.py`, notebook'lar dışındaki her
+- [x] 2.5 Eğitim scriptleri (`preprocess_locations.py`, `train_model.py`, notebook'lar dışındaki her
       yer) aynı modülü kullansın; CSV yalnızca notebook'lar için kalabilir.
-- [ ] 2.6 Testler: 2026 bilinen tarihleri (20–22 Mart, 27–30 Mayıs, 29 Ekim), 2026 arifeleri
+- [x] 2.6 Testler: 2026 bilinen tarihleri (20–22 Mart, 27–30 Mayıs, 29 Ekim), 2026 arifeleri
       (19 Mart, 26 Mayıs, 28 Ekim), 2028 ve 2035 için boş olmayan bayram listesi, override önceliği,
       tz'li UTC `datetime` → yerel tarih dönüşümü (örn. `2026-10-28T22:30Z` → 29 Ekim tatil).
 
@@ -1078,3 +1078,274 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
   container'lar sonra durduruldu.
 - **Canlıya alırken ek:** healthchecks.io check'inde Telegram entegrasyonunun yanında **e-posta
   bildirimini de açık tut**. Telegram'ın kendisi bozulduğunda (E2) haber oradan gelir.
+
+### Faz 2 — Otomatik takvim (tatil, arife, Ramazan, elle istisnalar)
+- **Branch / PR:** `faz-2-takvim` (`main` @ `7d882e8`'den) · PR linki aşağıda
+- **Yapılanlar:**
+  - 2.1 `src/data/preprocessors/holiday_calendar.py` baştan yazıldı. Artık tek takvim kaynağı;
+    CSV okumuyor.
+    - Yıl başına `holidays.Turkey(years=y-1..y+1, language="tr")`, `lru_cache` ile ilk ihtiyaçta.
+      Komşu yıllar şu yüzden dahil: 1 Ocak'a düşen bayramın arifesi ve yıl sınırını aşan bayram
+      doğru çıksın.
+    - Arife = her Ramazan/Kurban bloğunun ilk gününden önceki gün. Blok bazlı, çünkü aynı bayram
+      bir yılda iki kez olabiliyor (2039'da Kurban hem Ocak'ta hem Aralık'ta).
+    - `is_half_day` = arife ∪ 28 Ekim; tam gün tatile denk gelen yarım gün sayılmaz. Paketin
+      kendi `half_day` kategorisiyle 2024–2040 arası birebir aynı (testte).
+    - `is_ramadan` = Ramazan Bayramı'nın ilk gününden önceki 30 gün.
+    - `is_official_holiday`, `day_info() -> DayInfo`, `religious_holidays(year)`,
+      `package_available()`, `package_day_name()`.
+    - **`is_holiday` = resmi tatil ∪ Ramazan/Kurban arifesi** (28 Ekim hariç; bkz. sapma 1).
+    - tz'li `datetime` önce `Europe/Istanbul`'a çevriliyor; naive zaman yerel kabul ediliyor.
+    - Paket import edilemezse gömülü 2025–2027 listesi kullanılıyor (`calendar_source(y)` =
+      `package` / `fallback` / `none`). `none` olan yıllarda istisna fırlatılmıyor, tatilsiz
+      hesaplanıyor.
+    - **İstisna cache'i (reviewer notu 1):** saf fonksiyonlar DB'ye gitmiyor; yalnız process içi
+      `_overrides` sözlüğünü okuyor.
+      - Cache'i async `refresh_calendar_overrides()` dolduruyor (repository üzerinden).
+      - Hata olursa önceki cache korunuyor ve hata çağırana fırlatılıyor.
+      - Cache hiç dolmadıysa takvim istisnasız çalışıyor.
+      - Cache'i dolduran yerler:
+        - API: açılışta (15 sn timeout, hata → uyarı logu), sonra `lifespan`'daki saatlik
+          arka plan görevi, ayrıca admin POST/DELETE'ten hemen sonra.
+        - Worker: `_unified_startup`'ta (`calendar_startup`) ve yeni `refresh_calendar_overrides`
+          job'unda (her saat :05, `max_silence` 3 sa).
+  - 2.2 `src/segment_forecast/calendar.py` kendi listesini bıraktı, `holiday_calendar`'a delege
+    ediyor.
+    - Dış API aynı: `calendar_arrays`, `holiday_dates`, `half_day_dates`, `covered_years`,
+      sabitler.
+    - Segment anlamı korundu: `holiday` = resmi tatil (istisnalar dahil), `half_day` = arife +
+      28 Ekim, tatiller hariç.
+    - `calendar_arrays` her benzersiz yerel gün için takvime soruyor; artık her yılda çalışıyor.
+    - `holiday_dates()` cache'i istisna sürümüne göre geçersizleşiyor. `SEGFC_EXTRA_HOLIDAYS`
+      korundu.
+    - Mevcut 10 segment testi değiştirilmeden geçiyor.
+  - 2.3 İstisnalar:
+    - Migration `0016_add_calendar_overrides`: `CREATE TABLE IF NOT EXISTS`, PK `date`,
+      `CHECK kind IN ('holiday','half_day','workday')`.
+    - ORM `CalendarOverrideDB`; `src/data/repositories/calendar_override_repository.py`
+      (`list_all`, `upsert` = `ON CONFLICT DO UPDATE`, `delete`).
+    - Admin API (`src/api/v1/routes/admin.py`, mevcut JWT):
+      - `GET /api/v1/admin/calendar-overrides`;
+      - `POST` (upsert; `note` ≤500 karakter, boşsa NULL);
+      - `DELETE /api/v1/admin/calendar-overrides/{YYYY-MM-DD}` (yoksa 404).
+      - Yanıtta `package_name` alanı var: paketin o gün için ne dediği.
+      - Route'lar `/{table_name}` catch-all'ından önce tanımlı.
+    - Admin paneli: `frontend/src/components/CalendarOverrides.jsx`, sol menüde
+      **Ayarlar → Takvim istisnaları**. Tarih, tür ve not formu, liste, sil (onaylı).
+      `api.js`'e 3 fonksiyon eklendi.
+  - 2.4 `check_calendar_package` (saf, `monitor_checks.py`) + `run_checks`'te
+    `guarded("calendar", …)` adımı.
+    - Gelecek yıl için (İstanbul yılı + 1) Ramazan ya da Kurban dönmüyorsa, ya da paket
+      yüklenemiyorsa `warning` `calendar_package` "holidays paketi güncellenmeli".
+    - Kontrol çökerse `check_error:calendar`.
+  - 2.5 Eğitim ve script'ler:
+    - `preprocess_locations.build_holiday_dates` artık `is_holiday` kullanıyor. 2015–2040 için eski
+      algoritmayla (`holidays.Turkey` + dini bayram günü − 1) aynı küme veriyor (testte), yani
+      eğitim verisinin TATİL kolonu değişmez.
+    - `fill_gap.py`, `feature_engineer.py` ve `prediction_service.py` zaten `is_holiday`
+      çağırıyordu; değişiklik gerekmedi.
+    - `train_model.py` tatil kullanmıyor.
+    - CSV yalnız notebook'lar ve eski-anlam testi için kaldı (imaja girmiyor).
+  - 2.6 Testler:
+    - `tests/unit/test_holiday_calendar.py` (17 test fonksiyonu, parametrelerle 28 durum):
+      - 2026 bilinen tarihler, 2026 arifeleri;
+      - 2028/2035 bayram listeleri, 2039 çift Kurban;
+      - Ramazan penceresi; tz (`2026-10-28T22:30Z` → 29 Ekim);
+      - istisna önceliği, geçersiz tür;
+      - refresh başarılı ve başarısız; paket yokken fallback;
+      - **2025 CSV'sinin 365 günü** (reviewer notu 3); eski eğitim algoritması; paketin
+        `half_day` kategorisi;
+      - segment takviminin istisnaları izlemesi.
+    - `tests/unit/test_admin_calendar.py` (6): JWT, döngü + anında cache yenileme, doğrulama,
+      yenileme hatası yazmayı bozmaz.
+    - `test_monitor_checks.py` +3, `test_monitor_worker.py` +2 (gelecek yıl bayram yok → uyarı;
+      kontrol çökmesi guarded).
+    - `test_job_heartbeat.py`: beklenen yeni job listesine `refresh_calendar_overrides`.
+    - `tests/integration/test_calendar_integration.py` (4, gerçek dev DB, rollback): boş tablo,
+      repository upsert/delete + refresh, CHECK kısıtı, admin API uçtan uca (httpx ASGI).
+  - Diğer:
+    - `main.py` CORS `allow_methods`'a `DELETE` eklendi.
+    - `docs/ops.md` "Takvim" bölümü + `calendar_package` alarm satırı.
+    - `.env.example` Faz 2 bölümü (yeni değişken yok; `SEGFC_EXTRA_HOLIDAYS` belgelendi).
+    - `CLAUDE.md` güncellendi.
+- **Davranış değişikliği (reviewer notu 2) — açıkça:**
+  - **Bugün production'da `is_holiday()` her zaman `False`.** Eski imajla doğrulandı:
+    ```
+    $ docker run --rm --entrypoint python traffic-api:pinned-test -c "…"
+    CSV imajda var mı: False
+    {'2025-10-29': False, '2026-10-29': False, '2027-01-01': False}
+    ```
+  - **Faz 2 sonrası resmi tatil ve Ramazan/Kurban arifelerinde `TATİL=1`**; 12 lokasyonun
+    tahminleri o günlerde değişecek. Modeller TATİL özelliğiyle eğitildi, beklenen davranış bu.
+  - Önümüzdeki 12 ayda etkilenen 15 gün: 2027-01-01, 03-08 (arife), 03-09..11, 04-23, 05-01,
+    05-15 (arife), 05-16..19, 07-15, 08-30, 10-29.
+  - **İlk etkilenen gün 2027-01-01.** Öncesi/sonrası karşılaştırma:
+    - Kod: `PredictionService.generate_predictions_for_location`'ın recursive döngüsünün
+      aynısı, gerçek model artefaktları (`models_saved/lightgbm/*_1.0.0`).
+    - `now` = 2026-12-31 21:00 UTC (İstanbul 1 Ocak 00:00).
+    - Geçmiş: lokasyon CSV'lerinden gerçek 2025-11-20..27 haftası, 399 gün (7'nin katı) ileri
+      kaydırılmış.
+    - Hava verisi yok. "Önce" = TATİL hep 0, "sonra" = yeni `is_holiday`.
+    ```
+    TATİL bayrağı (yeni): 111111111111111111111110 (adım 1..24; 24. adım 2 Ocak 00:00)
+    FSM_AVRUPA — ufuk bazında (km/s)
+    ufuk  hedef (İstanbul)     önce   sonra    fark
+       1h 01-01 01:00         74.18   74.32   +0.15
+       2h 01-01 02:00         83.44   83.19   -0.25
+       3h 01-01 03:00         98.06   96.02   -2.03
+       6h 01-01 06:00        104.19  101.33   -2.86
+      12h 01-01 12:00         81.17   63.82  -17.35
+      24h 01-02 00:00         62.84   79.29  +16.45
+
+    lokasyon (24 adım)           ort |fark|  en büyük fark  tatil saatleri ort. önce → sonra
+    FSM_AVRUPA                         9.36         +41.07     70.39 → 72.07
+    FSM_AVRUPA_DONUS                   4.25         +13.85     91.74 → 96.03
+    CAGLAYAN                           2.47          -9.32     62.85 → 61.80
+    CAGLAYAN_DONUS                     4.77         +25.25     61.80 → 65.94
+    D100_15TEMMUZ_AVRUPA               1.94          +8.94     60.35 → 60.08
+    D100_15TEMMUZ_AVRUPA_DONUS         1.59          -5.48     74.16 → 74.12
+    D100_KARTAL                        3.79         +26.85     75.70 → 79.31
+    D100_KARTAL_DONUS                  4.46         +16.89     65.29 → 63.82
+    D100_KOZYATAGI                     3.09          +6.80     63.30 → 64.98
+    D100_KOZYATAGI_DONUS               2.02          +6.74     64.27 → 64.33
+    KUMKAPI                            4.60         +17.33     47.48 → 50.94
+    KUMKAPI_DONUS                      0.83          -1.80     58.45 → 57.99
+    ```
+  - Tatil saatlerinin ortalamasında 12 lokasyonun 6'sı hızlanıyor (+1.7…+4.3 km/s), 3'ü
+    neredeyse aynı (|fark| < 0.3), 3'ü hafif yavaşlıyor (−0.5…−1.5). Saat bazında yön karışık.
+  - 24. adımda TATİL her iki koşuda da 0. Oradaki fark (FSM +16) recursive geri beslemeden
+    geliyor: önceki adımların tahmini lag olarak kullanılıyor.
+  - Rakamları bozan, önceden var olan bir sorun var (Faz 3.x'te ele alınacak):
+    `make_prediction_row` saat/gün özelliklerini UTC `target_time`'dan hesaplıyor, modeller
+    yerel saatle eğitildi.
+  - Karşılaştırma bugünkü prod davranışını yansıtsın diye bu sorun bilerek düzeltilmeden
+    koşuldu. Script: oturum scratchpad'i, repoya girmedi.
+  - **Ek düzeltme (tz):** `prediction_service` UTC `target_time` veriyor. Eski kod bunun UTC
+    tarihine bakıyordu: İstanbul'da 00:00–02:59 saatleri önceki günün tatil bilgisini alırdı.
+    Artık İstanbul tarihi kullanılıyor.
+- **Plandan sapmalar ve nedenleri:**
+  1. **`is_holiday` 28 Ekim'i içermiyor.** Plan metninde arife tanımı 28 Ekim'i içeriyor ve
+     `is_holiday` = "resmi tatil ∪ arife". Öte yandan reviewer notu 3 "eski CSV ile aynı /
+     2025'in tüm günlerinde aynı sonuç" istiyor.
+     - CSV'de 2025-10-28 yok. Eğitim verisini üreten `preprocess_locations` da 28 Ekim'i TATİL
+       saymıyordu.
+     - 28 Ekim'i katmak hem testi hem eğitim anlamını bozardı. 28 Ekim yine `is_half_day`'de.
+     - Notun açık kanıt şartına uyan tek yorum bu olduğu için ayrıca sormadım; anlam
+       değiştirilmek istenirse modellerin yeniden eğitilmesi gerekir.
+  2. **`half_day` istisnasının TATİL'e etkisi:** yalnız dini arifede `is_holiday` True kalıyor.
+     Başka bir güne girilen yarım gün istisnası, 28 Ekim gibi, TATİL'i değiştirmiyor.
+     `holiday` istisnası TATİL=1, `workday` istisnası TATİL=0.
+  3. **Worker yenilemesi ayrı bir job:** `refresh_calendar_overrides`, her saat :05. Reviewer
+     "job ya da monitor adımı" bıraktı; job seçildi çünkü heartbeat/`job_stale` alarmı bedavaya
+     geliyor. Registry 11'den 12'ye çıktı; mevcut 11 ad ve sıra aynı (kanıt aşağıda).
+  4. **CORS'a `DELETE` eklendi.** Prod frontend'i API'ye `VITE_API_URL` ile cross-origin
+     gidiyor; admin silme isteği preflight'ta takılırdı. Tarayıcıda 5173→8001 ile doğrulandı.
+  5. **ruff (F,E9,B) için değişen dosyalardaki eski bulgular düzeltildi:**
+     - `admin.py`'de `Depends` varsayılanları `Annotated[...]` stiline çevrildi (FastAPI'nin
+       önerdiği stil, davranış aynı); `_verify_token`'da `raise … from None`.
+     - `main.py`'de kullanılmayan `check_db_connection` import'u, `preprocess_locations.py`'de
+       kullanılmayan `timedelta` import'u kaldırıldı.
+  6. **Segment takvimi ayrıntıları:**
+     - Gömülü 2025–2027 yedek liste `holiday_calendar`'a taşındı.
+     - `half_day` artık `SEGFC_EXTRA_HOLIDAYS` günlerini de dışlıyor (önce yalnız paket
+       tatillerini dışlıyordu).
+     - `calendar_arrays` sabit 2024..bu yıl+2 aralığı yerine her yılı destekliyor.
+  7. **Repository düzeltmesi:** entegrasyon testi, aynı session'da ikinci upsert'in identity
+     map'ten eski nesneyi döndürdüğünü yakaladı; `populate_existing` ile düzeltildi. Admin API
+     her istekte yeni session açtığı için kullanıcıya yansımazdı.
+- **Yeni env değişkenleri:** yok. Saatlik yenileme ve 15 sn açılış timeout'u sabit;
+  `.env.example`'a bilgi notu eklendi.
+- **Migration'lar:** `0016_add_calendar_overrides` (idempotent).
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  161 passed, 1 warning in 5.14s            (Faz 1 sonu: 122)
+  $ REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/integration -m integration -q
+  tests/integration/test_calendar_integration.py ....
+  tests/integration/test_monitor_integration.py ..
+  6 passed in 0.82s
+  $ git status --short | awk '{print $2}' | grep '\.py$' | xargs ruff check --select F,E9,B
+  All checks passed!                        (değişen/yeni 18 .py dosyası)
+  $ npx eslint --max-warnings 0 src/components/CalendarOverrides.jsx src/pages/AdminPage.jsx src/api.js
+  ESLint: No issues found
+  $ npx vite build   →  ✓ built in 598ms
+  ```
+  Mevcut 10 segment testi (`tests/unit/test_segment_forecast.py`) dosyaya dokunulmadan geçiyor
+  (reviewer notu 4).
+- **Kabul kriterleri kanıtı:**
+  1. *Docker imajı içinde 2026-10-29 True, CSV olmadan.*
+     `docker build -t traffic-api:faz2-check .` (exit 0), sonra:
+     ```
+     $ docker run --rm traffic-api:faz2-check python -c "…"
+     datasets_for_preprocessing imajda var mı: False
+     holidays paketi: True
+     is_holiday(2026-10-29) = True
+     is_holiday(2026-10-28T22:30Z) = True
+     is_holiday(2027-01-01) = True
+     DayInfo(date=datetime.date(2026, 10, 28), is_official_holiday=False, is_half_day=True, is_ramadan=False, is_holiday=False, name='28 Ekim (yarım gün)', override=None)
+     {'Ramazan Bayramı': ['2035-12-01'], 'Kurban Bayramı': ['2035-02-18']}
+     ```
+  2. *Testler yeşil:* yukarıda.
+  3. *Reviewer notu 5, dev'de 0015 → 0016:* zincir baştan koşmadı. `python -m src.scripts.migrate`:
+     ```
+     INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+     INFO  [alembic.runtime.migration] Will assume transactional DDL.
+     INFO  [alembic.runtime.migration] Running upgrade 0015 -> 0016, Add calendar_overrides (elle girilen takvim istisnaları)
+     INFO  [__main__] Şema güncel.
+     ```
+     - İdempotentlik: `alembic stamp 0015` + migrate yeniden koşuldu. Aynı tek satır çıktı,
+       mevcut tabloda hata yok.
+     - Üçüncü koşu yalnız "Şema güncel.".
+     - `\d calendar_overrides` ve `pg_constraint` çıktısı: `pk_calendar_overrides PRIMARY KEY
+       (date)`, `ck_calendar_overrides_kind CHECK (kind = ANY (ARRAY['holiday','half_day','workday']))`.
+  4. *Canlı API (uvicorn :8001, dev DB, Redis 6380):*
+     ```
+     GET  → []                       POST → {"date":"2026-12-31","kind":"holiday","note":"yılbaşı köprüsü (test)",…,"package_name":null}
+     POST kind=bridge → 422          tokensız GET → 401
+     DB   → 2026-12-31|holiday|yılbaşı köprüsü (test)
+     DELETE → {"deleted":"2026-12-31"}   tekrar DELETE → 404
+     OPTIONS (Origin localhost:5173, DELETE) → access-control-allow-methods: GET, POST, DELETE
+     ```
+     - Açılışta "Takvim istisnaları yüklenemedi" uyarısı yok.
+     - Admin panelinde (vite :5173) ekle/listele/sil akışı tarayıcıda denendi. 2026-10-29
+       `workday` istisnasının "Paketin dediği" sütununda "Cumhuriyet Bayramı" görünüyor.
+     - Test kaydı silindi, tablo boş.
+  5. *Worker job + monitor:*
+     ```
+     INFO src.data.preprocessors.holiday_calendar: Takvim istisnaları yenilendi: 0 kayıt
+     job:last_ok:refresh_calendar_overrides → {"at": "2026-12-16T10:42:00.980352+00:00", "duration_s": 0.1}
+     run_checks (gerçek ayarlar): calendar_package level=None, check_error:calendar level=None, toplam 28 kontrol
+     ```
+  6. *Job adları (Faz 0/1 reviewer notu).* `main`'in geçici worktree'si ile karşılaştırıldı.
+     - `python -m src.services.job_manager` çıktısındaki ilk 11 job adı `diff` ile aynı.
+     - Sona `refresh_calendar_overrides  calendar_overrides tablosunu okuyup process içi takvim…
+       Her saat :05` eklendi.
+     - Ad sütunu 26 karaktere genişletildi; yeni ad 22'ye sığmıyordu.
+     ```
+     önce : ['cron:generate_predictions', …, 'cron:monitor_system', 'cron:daily_summary']                        (11)
+     sonra: ['cron:generate_predictions', …, 'cron:monitor_system', 'cron:daily_summary', 'cron:refresh_calendar_overrides']
+     ```
+  7. *Dev ortamı:*
+     - 6379'daki `morfy-redis` ve `morfyapi-dev-redis-1`'e dokunulmadı.
+     - Tüm komutlar `REDIS_PORT=6380 REDIS_PASSWORD=` ile koştu (yerel `.env` tuzağı, Faz 1
+       risk 1).
+     - Açılan `traffic_timescaledb` / `traffic_redis`, uvicorn ve vite iş bitince durduruldu.
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. Deploy'da `migrate` servisi 0016'yı kendisi uygular. Elle iş yok; log'da yalnız
+     `Running upgrade 0015 -> 0016` görülmeli.
+  2. Deploy sonrası, isteğe bağlı: admin paneli → Ayarlar → Takvim istisnaları sayfası açılıyor
+     ve liste boş görünüyor olmalı.
+  3. Bilinen bir köprü günü / idari izin ilan edilirse oradan girilir (deploy gerekmez).
+- **Açık kalan riskler:**
+  1. **Tahminler tatillerde değişecek** (yukarıdaki davranış değişikliği). Saat/gün özellikleri
+     UTC'den hesaplandığı için (Faz 3.x) tatil etkisinin saat dağılımı da kaymış durumda. Faz 3
+     o düzeltmeyi yapınca 2027-01-01 karşılaştırması yeniden koşulmalı.
+  2. **Paketin ileri yıl bayramları "(tahmini)".** Diyanet ilanı 1 gün farklı olursa o gün elle
+     istisna girilmeli. `calendar_package` alarmı yalnız bayramın hiç dönmediği durumu yakalar,
+     1 günlük kaymayı yakalayamaz.
+  3. **Worker'da istisna gecikmesi en fazla 1 saat** (API anında). Saat başı :00'da çalışan
+     `generate_predictions`, :05'teki yenilemeden önce koşar; yeni istisna en geç bir sonraki
+     saatin tahminine yansır.
+  4. `holidays` sürümü `constraints.txt`'te sabit (0.111). Paket ileride Türkiye kurallarını
+     değiştirirse sürüm yükseltmesi testlerle doğrulanmalı (`test_matches_legacy_2025_csv…`,
+     `test_half_days_match_package_half_day_category`).
