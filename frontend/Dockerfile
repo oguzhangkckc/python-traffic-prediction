@@ -1,4 +1,6 @@
-FROM node:20-alpine AS build
+# The bundle is arch-independent; building on the runner's native platform keeps
+# npm ci out of QEMU, where it hangs when the target is linux/arm64.
+FROM --platform=$BUILDPLATFORM node:20-alpine AS build
 
 WORKDIR /app
 COPY package*.json ./
