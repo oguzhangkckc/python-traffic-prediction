@@ -173,6 +173,33 @@ class ArchiveSettings(BaseSettings):
         return shlex.split(self.rclone_extra_args)
 
 
+class SegmentForecastSettings(BaseSettings):
+    """Tüm TKM segmentleri için 15 dk'lık trafik tahmini (src/segment_forecast)."""
+
+    model_config = SettingsConfigDict(env_prefix="SEGFC_", env_file=".env", extra="ignore")
+
+    enabled: bool = Field(default=True)
+    bin_minutes: int = Field(default=15)
+    horizons_str: str = Field(default="15,30,60,120,180,360,720,1440", alias="SEGFC_HORIZONS")
+    # Eğitim artefaktları: <artifacts_dir>/<sürüm>/ + LATEST
+    artifacts_dir: str = Field(default="./models_saved/segment_forecast")
+    # 15 dk'lık özetlerin günlük parquet deposu (arşivden ingest + canlıdan günlük export)
+    bins_dir: str = Field(default="/var/lib/traffic-archive/segment_bins")
+    geometry_path: str = Field(default="./models_saved/segment_forecast/segment_geometry.json")
+    # Canlı tahmin: Redis'te tutulma süreleri
+    latest_ttl_seconds: int = Field(default=3600, ge=60)
+    run_ttl_seconds: int = Field(default=26 * 3600, ge=3600)
+    # segment_traffic_15m tablosundan panel için okunacak geçmiş (gün)
+    history_days: int = Field(default=7, ge=1, le=20)
+    # Profil yenileme penceresi (gün) — haftalık refresh job'u kullanır
+    profile_window_days: int = Field(default=56, ge=7)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def horizons(self) -> list[int]:
+        return [int(h.strip()) for h in self.horizons_str.split(",") if h.strip()]
+
+
 class AdminSettings(BaseSettings):
     """Admin panel kimlik doğrulama ayarları."""
 
@@ -198,6 +225,7 @@ class Settings:
         self.tkm = TkmApiSettings()
         self.admin = AdminSettings()
         self.archive = ArchiveSettings()
+        self.segment_forecast = SegmentForecastSettings()
 
 
 @lru_cache
