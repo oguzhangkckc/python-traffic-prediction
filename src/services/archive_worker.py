@@ -26,8 +26,11 @@ TABLE = "segment_traffic"
 _CATCHUP_BUDGET_SECONDS = 600
 
 
-async def archive_segment_traffic(ctx: dict) -> None:
-    """Bir önceki saati arşivler; geride kalmış saatler varsa en eskiden yakalar."""
+async def archive_segment_traffic(ctx: dict) -> bool | None:
+    """Bir önceki saati arşivler; geride kalmış saatler varsa en eskiden yakalar.
+
+    Bu turda denenen saatlerin hepsi başarısızsa False döner (kısmi başarı True).
+    """
     from config.settings import get_settings
     from src.infrastructure.database.connection import AsyncSessionLocal
     from src.scripts.archive import state as arc_state
@@ -36,7 +39,7 @@ async def archive_segment_traffic(ctx: dict) -> None:
     settings = get_settings()
     if not settings.archive.enabled:
         logger.info("archive_segment_traffic: ARCHIVE_ENABLED=false, atlandı")
-        return
+        return None
 
     now = datetime.now(tz=timezone.utc)
     cutoff = (now - timedelta(hours=settings.archive.hour_lag)).replace(
@@ -68,6 +71,7 @@ async def archive_segment_traffic(ctx: dict) -> None:
 
     loop = asyncio.get_event_loop()
     started = loop.time()
+    attempted = failed = 0
     for hour in hours_to_process:
         # Graceful bütçe: job_timeout'a (900s) çarpıp hard-kill olmadan temiz çık.
         elapsed = loop.time() - started
@@ -79,10 +83,12 @@ async def archive_segment_traffic(ctx: dict) -> None:
                 hour.isoformat(),
             )
             break
+        attempted += 1
         try:
             async with AsyncSessionLocal() as session:
                 await archive_one_hour(session, settings.archive, hour)
         except Exception as exc:
+            failed += 1
             logger.error(
                 "archive_segment_traffic: %s işlenemedi — %s — sonraki run'a bırakıldı",
                 hour.isoformat(),
@@ -94,9 +100,13 @@ async def archive_segment_traffic(ctx: dict) -> None:
         # DB ve B2'ye nefes ver
         await asyncio.sleep(0.5)
 
+    return not (attempted and failed == attempted)
 
-async def cleanup_archived_data(ctx: dict) -> None:
+
+async def cleanup_archived_data(ctx: dict) -> bool | None:
     """status='verified' olan ve retention süresi dolmuş saatleri DB'den temizler.
+
+    Temizlenemeyen saat kalırsa False döner.
 
     Önce drop_chunks ile toplu fiziksel silme dener (anında disk alanı açar).
     Arşivlenmemiş saatlerden oluşan boşluklar varsa o saatler için satır DELETE'e
@@ -160,6 +170,7 @@ async def cleanup_archived_data(ctx: dict) -> None:
             fallback_hours = hours
 
     # ── Fallback: satır DELETE (arşiv boşluğu veya drop_chunks hatası) ───────
+    failed = 0
     for hour in fallback_hours:
         try:
             async with AsyncSessionLocal() as session:
@@ -171,9 +182,11 @@ async def cleanup_archived_data(ctx: dict) -> None:
                 deleted,
             )
         except Exception as exc:
+            failed += 1
             logger.error(
                 "cleanup_archived_data: %s temizlenemedi — %s", hour.isoformat(), exc
             )
+    return failed == 0
 
 
 async def write_daily_manifest(ctx: dict) -> None:
@@ -214,14 +227,16 @@ async def write_daily_manifest(ctx: dict) -> None:
         )
 
 
-async def backup_schema_metadata(ctx: dict) -> None:
-    """Haftalık: DB şeması + küçük tabloların Parquet snapshot'ını B2'ye yükler."""
+async def backup_schema_metadata(ctx: dict) -> bool | None:
+    """Haftalık: DB şeması + küçük tabloların Parquet snapshot'ını B2'ye yükler.
+
+    Herhangi bir adım başarısızsa False döner (diğer adımlar yine de denenir).
+    """
     import subprocess
     import tempfile
     from pathlib import Path
 
     from config.settings import get_settings
-    from src.infrastructure.database.connection import AsyncSessionLocal
     from src.scripts.archive.uploader import upload_file
 
     settings = get_settings()
@@ -229,6 +244,7 @@ async def backup_schema_metadata(ctx: dict) -> None:
         return
 
     today = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    schema_ok = True
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -237,7 +253,7 @@ async def backup_schema_metadata(ctx: dict) -> None:
         # ── DB şeması ──────────────────────────────────────────────────────────
         schema_file = tmp_path / f"schema_{today}.sql"
         try:
-            proc = subprocess.run(
+            subprocess.run(
                 [
                     "pg_dump",
                     f"--host={db.host}",
@@ -259,14 +275,20 @@ async def backup_schema_metadata(ctx: dict) -> None:
             await upload_file(schema_file, b2_schema_dir, settings.archive)
             logger.info("backup_schema_metadata: şema yüklendi → %s/schema/%s.sql", settings.archive.b2_remote, today)
         except Exception as exc:
+            schema_ok = False
             logger.error("backup_schema_metadata: şema dump hatası: %s", exc)
 
         # ── Küçük tablolar ─────────────────────────────────────────────────────
-        await _export_small_tables(tmp_path, today, settings)
+        tables_ok = await _export_small_tables(tmp_path, today, settings)
+
+    return schema_ok and tables_ok
 
 
-async def _export_small_tables(tmp_path, today: str, settings) -> None:
-    """traffic_locations, tunnel_segments, model_registry → Parquet + B2 upload."""
+async def _export_small_tables(tmp_path, today: str, settings) -> bool:
+    """traffic_locations, tunnel_segments, model_registry → Parquet + B2 upload.
+
+    Hepsi başarılıysa True.
+    """
     import pyarrow as pa
     import pyarrow.parquet as pq
     from sqlalchemy import text
@@ -280,6 +302,7 @@ async def _export_small_tables(tmp_path, today: str, settings) -> None:
         f"/year={year}/month={month}/day={day}"
     )
 
+    all_ok = True
     async with AsyncSessionLocal() as session:
         for tbl in SMALL_TABLES:
             try:
@@ -293,4 +316,6 @@ async def _export_small_tables(tmp_path, today: str, settings) -> None:
                 await upload_file(path, b2_dir, settings.archive)
                 logger.info("backup_schema_metadata: %s → %d satır", tbl, len(rows))
             except Exception as exc:
+                all_ok = False
                 logger.error("backup_schema_metadata: %s hatası: %s", tbl, exc)
+    return all_ok

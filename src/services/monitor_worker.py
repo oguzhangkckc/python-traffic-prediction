@@ -1,0 +1,355 @@
+"""İzleme job'ları.
+
+monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv,
+                  disk, tahmin tazeliği, sır son kullanma tarihleri → alarm + health durumu
+                  + dış ölü adam anahtarı (HEALTHCHECK_PING_URL) ping'i
+daily_summary   — her gün 06:00 UTC (09:00 İstanbul): tek mesajlık günlük özet
+
+Her kontrol bağımsızdır; biri hata verirse `check_error:<ad>` uyarısı üretilir, diğerleri çalışır.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+from sqlalchemy import text
+
+from src.infrastructure.notify.base import Level, istanbul_time
+from src.services.monitor_checks import (
+    ArchiveStats,
+    CheckResult,
+    check_archive,
+    check_data_freshness,
+    check_disk,
+    check_job_heartbeat,
+    check_predictions,
+    check_secret_expiry,
+    check_tkm_frozen,
+    check_tkm_schema,
+)
+
+logger = logging.getLogger(__name__)
+
+STATUS_KEY = "monitor:status"
+STATUS_TTL_SECONDS = 3600
+ARCHIVE_TABLE = "segment_traffic"
+
+_ARCHIVE_STATS_SQL = text("""
+    SELECT
+        count(*) FILTER (WHERE status = 'failed'),
+        coalesce(max(retry_count) FILTER (WHERE status NOT IN ('verified', 'cleaned')), 0),
+        min(hour_bucket) FILTER (WHERE status NOT IN ('verified', 'cleaned')),
+        max(hour_bucket) FILTER (WHERE status IN ('verified', 'cleaned'))
+    FROM archive_state
+    WHERE table_name = :table
+""")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+async def _scalar(sql: str, **params: Any) -> Any:
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        return await session.scalar(text(sql), params)
+
+
+async def latest_collected_at() -> datetime | None:
+    return await _scalar(
+        "SELECT max(collected_at) FROM segment_traffic WHERE collected_at > now() - interval '1 day'"
+    )
+
+
+async def latest_prediction_at() -> datetime | None:
+    return await _scalar("SELECT max(created_at) FROM predictions")
+
+
+async def database_size_bytes() -> int | None:
+    return await _scalar("SELECT pg_database_size(current_database())")
+
+
+async def archive_stats() -> ArchiveStats:
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        row = (await session.execute(_ARCHIVE_STATS_SQL, {"table": ARCHIVE_TABLE})).one()
+    return ArchiveStats(int(row[0]), int(row[1]), row[2], row[3])
+
+
+def disk_used_pct(path: str) -> float | None:
+    if not Path(path).exists():
+        return None
+    usage = shutil.disk_usage(path)
+    return 100.0 * usage.used / usage.total
+
+
+def secret_env() -> dict[str, str]:
+    """os.environ + .env (container'da .env zaten ortamda; yerelde yalnızca dosyada)."""
+    from dotenv import dotenv_values
+
+    merged = {k: v for k, v in dotenv_values(".env").items() if v is not None}
+    merged.update(os.environ)
+    return merged
+
+
+def _alert_manager(redis: Any, settings: Any) -> Any:
+    from src.infrastructure.notify import AlertManager, build_notifier
+
+    return AlertManager(
+        redis,
+        build_notifier(settings.notify),
+        warning_repeat=timedelta(hours=settings.notify.warning_repeat_hours),
+        critical_repeat=timedelta(hours=settings.notify.critical_repeat_hours),
+    )
+
+
+async def _ping_healthcheck(url: str, failing: bool) -> None:
+    target = url.rstrip("/") + ("/fail" if failing else "")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(target)
+        if resp.status_code >= 400:
+            logger.warning("healthcheck ping HTTP %d", resp.status_code)
+    except httpx.HTTPError as exc:
+        logger.warning("healthcheck ping başarısız: %s", type(exc).__name__)
+
+
+def _registry_silences() -> dict[str, timedelta]:
+    from src.services.job_manager import JOB_REGISTRY
+
+    return {name: job.max_silence for name, job in JOB_REGISTRY.items()}
+
+
+async def run_checks(
+    redis: Any,
+    settings: Any,
+    now: datetime,
+    job_silences: dict[str, timedelta] | None = None,
+) -> tuple[list[CheckResult], dict]:
+    """Tüm kontrolleri çalıştırır. (sonuçlar, health durumu) döner."""
+    from src.services.job_heartbeat import read_heartbeats, read_worker_started
+    from src.services.tkm_metrics import read_snapshot
+
+    results: list[CheckResult] = []
+    status: dict[str, Any] = {"checked_at": now.isoformat()}
+
+    async def guarded(name: str, fn: Callable[[], Awaitable[None]]) -> None:
+        key, title = f"check_error:{name}", f"İzleme kontrolü çalışmadı: {name}"
+        try:
+            await fn()
+        except Exception as exc:
+            logger.exception("monitor_system: %s kontrolü hata verdi", name)
+            results.append(CheckResult(key, Level.WARNING, title, f"{type(exc).__name__}: {exc}"[:300]))
+        else:
+            results.append(CheckResult(key, None, title))
+
+    data_fresh = False
+
+    async def freshness() -> None:
+        nonlocal data_fresh
+        try:
+            latest = await latest_collected_at()
+        except Exception as exc:
+            # DB'ye ulaşılamıyorsa veri tazeliği doğrulanamaz; ayrıca check_error üretmeye gerek yok.
+            logger.exception("monitor_system: segment_traffic sorgusu başarısız")
+            results.append(CheckResult(
+                "data_stale", Level.CRITICAL, "Canlı veri toplanmıyor",
+                f"Veritabanı sorgusu başarısız: {type(exc).__name__}",
+            ))
+            return
+        result = check_data_freshness(latest, now)
+        data_fresh = result.level is None
+        status["data_latest_at"] = latest.isoformat() if latest else None
+        results.append(result)
+
+    async def tkm() -> None:
+        snapshot = await read_snapshot(redis, now)
+        results.append(check_tkm_schema(snapshot))
+        results.append(check_tkm_frozen(snapshot.data_date_changed_at, now, data_fresh))
+        status["tkm_last_count"] = snapshot.last_count
+
+    async def heartbeats() -> None:
+        silences = job_silences if job_silences is not None else _registry_silences()
+        beats = await read_heartbeats(redis, list(silences))
+        started = await read_worker_started(redis)
+        jobs = {}
+        for name, max_silence in silences.items():
+            last_ok, last_err = beats[name]
+            results.append(check_job_heartbeat(name, max_silence, last_ok, last_err, started, now))
+            jobs[name] = last_ok.isoformat() if last_ok else None
+        status["jobs"] = jobs
+
+    async def archive() -> None:
+        if not settings.archive.enabled:
+            return
+        stats = await archive_stats()
+        results.extend(check_archive(stats, now))
+        backlog = stats.backlog(now)
+        status["archive_backlog_hours"] = round(backlog.total_seconds() / 3600, 2) if backlog else 0.0
+
+    async def disk() -> None:
+        try:
+            db_size = await database_size_bytes()
+        except Exception as exc:
+            logger.warning("monitor_system: pg_database_size okunamadı: %s", type(exc).__name__)
+            db_size = None
+        status["db_size_bytes"] = db_size
+        pct = disk_used_pct(settings.monitor.disk_path)
+        status["disk_used_pct"] = round(pct, 1) if pct is not None else None
+        if pct is None:
+            logger.debug("monitor_system: %s yok, disk kontrolü atlandı", settings.monitor.disk_path)
+            return
+        results.append(check_disk(pct, settings.monitor.disk_path, db_size))
+
+    async def predictions() -> None:
+        results.append(check_predictions(await latest_prediction_at(), now))
+
+    async def secrets() -> None:
+        results.extend(check_secret_expiry(secret_env(), now.date()))
+
+    await guarded("data", freshness)
+    await guarded("tkm", tkm)
+    await guarded("jobs", heartbeats)
+    await guarded("archive", archive)
+    await guarded("disk", disk)
+    await guarded("predictions", predictions)
+    await guarded("secrets", secrets)
+    return results, status
+
+
+async def run_monitor(
+    redis: Any,
+    settings: Any,
+    alerts: Any,
+    now: datetime,
+    job_silences: dict[str, timedelta] | None = None,
+) -> bool:
+    results, status = await run_checks(redis, settings, now, job_silences)
+    for result in results:
+        try:
+            if result.level is None:
+                await alerts.resolve(result.key)
+            else:
+                await alerts.fire(result.key, result.level, result.title, result.detail)
+        except Exception:
+            logger.exception("monitor_system: %s alarmı işlenemedi", result.key)
+
+    open_alerts = await alerts.open_alerts()
+    status["open_alerts"] = len(open_alerts)
+    status["open_alert_keys"] = sorted(open_alerts)
+    await redis.set(STATUS_KEY, json.dumps(status), ex=STATUS_TTL_SECONDS)
+
+    if settings.monitor.healthcheck_ping_url:
+        failing = any(s.get("level") == Level.CRITICAL.value for s in open_alerts.values())
+        await _ping_healthcheck(settings.monitor.healthcheck_ping_url, failing)
+
+    errors = [r.key for r in results if r.key.startswith("check_error:") and r.level]
+    logger.info(
+        "monitor_system: %d kontrol, %d açık alarm%s",
+        len(results), len(open_alerts), f", çalışmayan: {errors}" if errors else "",
+    )
+    return not errors
+
+
+async def monitor_system(ctx: dict) -> bool | None:
+    from config.settings import get_settings
+    from src.infrastructure.cache.redis_manager import get_redis
+
+    settings = get_settings()
+    if not settings.monitor.enabled:
+        return None
+    redis = await get_redis()
+    return await run_monitor(redis, settings, _alert_manager(redis, settings), _utcnow())
+
+
+def _parse_dt(raw: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def read_health_status(redis: Any, now: datetime) -> dict[str, Any]:
+    """/health için yalnızca Redis okur: monitor_system'in son durumu + son başarılı toplama."""
+    from src.services.tkm_metrics import LAST_COLLECTED_KEY
+
+    raw_status, raw_collected = await redis.mget(STATUS_KEY, LAST_COLLECTED_KEY)
+    status = json.loads(raw_status) if raw_status else {}
+    candidates = [
+        t for t in (_parse_dt(raw_collected), _parse_dt(status.get("data_latest_at"))) if t is not None
+    ]
+    latest = max(candidates) if candidates else None
+    return {
+        "monitor_checked_at": status.get("checked_at"),
+        "data_age_seconds": round((now - latest).total_seconds(), 1) if latest else None,
+        "archive_backlog_hours": status.get("archive_backlog_hours"),
+        "open_alerts": status.get("open_alerts"),
+        "jobs": status.get("jobs") or {},
+    }
+
+
+async def build_daily_summary(
+    redis: Any, settings: Any, now: datetime, open_alerts: dict[str, dict]
+) -> str:
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.services.tkm_metrics import read_snapshot
+
+    lines = []
+    snapshot = await read_snapshot(redis, now)
+    expected = 1440 // settings.tkm.segment_collect_interval_minutes
+    got = len(snapshot.counts_24h)
+    lines.append(f"Toplanan snapshot (24 sa): {got}/{expected} (kapsama %{100 * got / expected:.1f})")
+
+    if settings.archive.enabled:
+        window_end = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+        window_start = window_end - timedelta(hours=24)
+        async with AsyncSessionLocal() as session:
+            archived = await session.scalar(
+                text(
+                    "SELECT count(*) FROM archive_state WHERE table_name = :t "
+                    "AND status IN ('verified', 'cleaned') "
+                    "AND hour_bucket >= :start AND hour_bucket < :end"
+                ),
+                {"t": ARCHIVE_TABLE, "start": window_start, "end": window_end},
+            )
+        lines.append(f"Arşivlenen saat: {archived}/24 (eksik: {24 - int(archived or 0)})")
+    else:
+        lines.append("Arşiv: kapalı (ARCHIVE_ENABLED=false)")
+
+    pct = disk_used_pct(settings.monitor.disk_path)
+    db_size = await database_size_bytes()
+    disk = f"%{pct:.1f}" if pct is not None else "ölçülemedi"
+    db = f"{db_size / 1024**3:.2f} GB" if db_size is not None else "?"
+    lines.append(f"Disk: {disk} · veritabanı {db}")
+
+    lines.append(f"Açık alarm: {len(open_alerts)}")
+    lines.extend(
+        sorted(f"  • [{state['level']}] {state['title']}" for state in open_alerts.values())
+    )
+    return "\n".join(lines)
+
+
+async def daily_summary(ctx: dict) -> bool | None:
+    from config.settings import get_settings
+    from src.infrastructure.cache.redis_manager import get_redis
+
+    settings = get_settings()
+    if not settings.monitor.enabled:
+        return None
+    redis = await get_redis()
+    now = _utcnow()
+    alerts = _alert_manager(redis, settings)
+    body = await build_daily_summary(redis, settings, now, await alerts.open_alerts())
+    sent = await alerts.notify_info(f"Günlük özet — {istanbul_time(now)[:10]}", body)
+    logger.info("daily_summary: %s\n%s", "gönderildi" if sent else "GÖNDERİLEMEDİ", body)
+    return sent

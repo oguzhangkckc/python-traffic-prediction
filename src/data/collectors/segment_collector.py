@@ -39,6 +39,7 @@ class SegmentDataResponse:
     """v4/SegmentData yanıtının parse edilmiş hali."""
     data_date: datetime | None
     records: list[SegmentRecord]
+    skipped: int = 0  # parse edilemeyen kayıt sayısı (format değişikliği sinyali)
 
 
 class SegmentCollector:
@@ -113,6 +114,7 @@ class SegmentCollector:
                 logger.warning("Date alanı parse edilemedi: %s", raw_date)
 
         records: list[SegmentRecord] = []
+        skipped = 0
         for item in raw.get("Data", []):
             try:
                 records.append(
@@ -125,7 +127,10 @@ class SegmentCollector:
                     )
                 )
             except (KeyError, TypeError, ValueError) as e:
+                skipped += 1
                 logger.debug("Segment kaydı atlandı (%s): %s", e, item)
 
-        logger.info("SegmentData: %d segment çekildi (date=%s)", len(records), data_date)
-        return SegmentDataResponse(data_date=data_date, records=records)
+        logger.info(
+            "SegmentData: %d segment çekildi, %d atlandı (date=%s)", len(records), skipped, data_date
+        )
+        return SegmentDataResponse(data_date=data_date, records=records, skipped=skipped)

@@ -23,8 +23,11 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 
-async def generate_predictions(ctx: dict) -> None:
-    """Her saat basi tum aktif lokasyonlar icin tahmin uret."""
+async def generate_predictions(ctx: dict) -> bool:
+    """Her saat basi tum aktif lokasyonlar icin tahmin uret.
+
+    Tek tek lokasyon hataları loglanır; hiçbir lokasyon başarılı olmazsa False döner.
+    """
     from src.data.collectors.weather_collector import OpenMeteoWeatherClient
     from src.data.repositories.prediction_repository import PredictionRepository
     from src.data.repositories.traffic_repository import TrafficRepository
@@ -42,6 +45,7 @@ async def generate_predictions(ctx: dict) -> None:
         locations = await TrafficRepository(list_session).get_all_active_locations()
 
     horizons = settings.prediction.horizons
+    succeeded = 0
 
     # Her lokasyon için AYRI session: bir lokasyondaki DB hatası diğerlerini etkilemez.
     for loc in locations:
@@ -58,14 +62,20 @@ async def generate_predictions(ctx: dict) -> None:
                     location_code=loc.code, horizons=horizons
                 )
                 await session.commit()
+                succeeded += 1
                 logger.info(f"Tahminler uretildi: {loc.code}")
             except Exception as e:
                 logger.error(f"Tahmin hatasi ({loc.code}): {e}")
                 await session.rollback()
 
+    if locations and succeeded == 0:
+        logger.error("generate_predictions: %d lokasyonun hiçbiri için tahmin üretilemedi", len(locations))
+        return False
+    return True
 
-async def collect_weather(ctx: dict) -> None:
-    """Gunde 4 kez hava durumu tahminlerini guncelle."""
+
+async def collect_weather(ctx: dict) -> bool:
+    """Gunde 4 kez hava durumu tahminlerini guncelle (hiçbir lokasyon başarılı olmazsa False)."""
     from src.data.collectors.weather_collector import OpenMeteoWeatherClient
     from src.data.repositories.traffic_repository import TrafficRepository
     from src.data.repositories.weather_repository import WeatherRepository
@@ -77,6 +87,7 @@ async def collect_weather(ctx: dict) -> None:
     async with AsyncSessionLocal() as list_session:
         locations = await TrafficRepository(list_session).get_all_active_locations()
 
+    succeeded = 0
     for loc in locations:
         async with AsyncSessionLocal() as session:
             try:
@@ -87,10 +98,16 @@ async def collect_weather(ctx: dict) -> None:
                     f.location_id = loc.id
                 await WeatherRepository(session).save_weather_bulk(forecasts)
                 await session.commit()
+                succeeded += 1
                 logger.info(f"Hava durumu guncellendi: {loc.code} ({len(forecasts)} saat)")
             except Exception as e:
                 logger.error(f"Hava durumu hatasi ({loc.code}): {e}")
                 await session.rollback()
+
+    if locations and succeeded == 0:
+        logger.error("collect_weather: %d lokasyonun hiçbiri güncellenemedi", len(locations))
+        return False
+    return True
 
 
 async def startup(ctx: dict) -> None:
