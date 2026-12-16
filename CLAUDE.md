@@ -38,7 +38,13 @@ src/
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
     segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
     segment_forecast_worker.py # Segment tahmini job fonksiyonları — HENÜZ BAĞLI DEĞİL (Faz 3/6)
-    job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada)
+    job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada;
+                           #   her job with_heartbeat ile sarılı, max_silence alanı var)
+    job_heartbeat.py       # job:last_ok/last_err:{ad} Redis kaydı (functools.wraps — ARQ adları korunur)
+    monitor_worker.py      # monitor_system (5 dk) + daily_summary (06:00 UTC) job'ları, health durumu
+    monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*,
+                           #   disk, predictions_stale, secret_expiry
+    tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
                      # (arşiv → 15 dk bin deposu, profil, graf, özellikler, ufuk başına
                      #  LightGBM, backtest, inference, sentetik veri, CLI). Faz 0'da eklendi.
@@ -49,6 +55,8 @@ src/
                            #             SegmentForecastMetricDB, ...)
     cache/redis_manager.py # Redis cache (prediction key format: prediction:{code}:{horizon}h)
     logging/setup.py       # Structured logging config
+    notify/                # Bildirim: Telegram (birincil) + SMTP, AlertManager (tekrar bastırma,
+                           #   düzelme mesajı; Redis alert:state:{key}), kanal yoksa no-op
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder
     train_model.py  # Model training pipeline
@@ -59,6 +67,7 @@ docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmi
 docker/init.sql     # DB schema with hypertables
 migrations/         # Alembic migrations (0001→0015)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
+docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
 
 ## Key Design Patterns
@@ -118,6 +127,13 @@ python -m src.services.job_manager
 # Migrations (upgrade head + şema drift kontrolü; deploy'da otomatik koşar)
 python -m src.scripts.migrate
 
+# Testler: birim (DB yok) / entegrasyon (dev compose gerekir)
+pytest tests/unit -q
+pytest tests/integration -m integration
+# Yerelde 6379 başka projenin Redis'iyle doluysa dev Redis'i 6380'de aç (o container'a dokunma):
+cd docker && docker compose -f docker-compose.dev.yml -f docker-compose.dev.redis6380.yml up -d timescaledb redis
+# ve komutları REDIS_PORT=6380 ile çalıştır
+
 # Segment tahmini CLI (job'lara bağlı değil; tüm alt komutlar: --help)
 python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 500
 python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-09-20 --to 2026-11-22 --store /tmp/synth_bins
@@ -142,7 +158,8 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
   noktalarına hizalanır.
 
 ## API Endpoints
-- `GET /api/v1/health` - Health check
+- `GET /api/v1/health` - Health check (DB/Redis + monitor_system'in Redis'e yazdığı
+  `data_age_seconds`, `archive_backlog_hours`, `open_alerts`, `jobs`; veri 10 dk'dan eskiyse `degraded`)
 - `GET /api/v1/predictions/{location_code}` - Get predictions (all horizons)
 - `GET /api/v1/predictions/{location_code}/{horizon}h` - Specific horizon
 - `GET /api/v1/traffic/{location_code}` - Traffic measurements
@@ -150,6 +167,10 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 ## Configuration
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
 - SEGFC_* (segment tahmini; Faz 0'da hiçbir job kullanmıyor) → `.env.example`
+- NOTIFY_* (Telegram/SMTP, tekrar aralıkları), MONITOR_*, HEALTHCHECK_PING_URL,
+  SECRET_EXPIRY_<AD>=YYYY-MM-DD → `.env.example`, kurulum `docs/ops.md`
+- `.env`'de değerin yanına aynı satırda yorum yazma (`KEY=   # not`): python-dotenv yorumu değer
+  olarak okur (örn. REDIS_PASSWORD'e yorum metni girer, Redis URL'si `#`'te kırılır)
 - DB_PORT=5433 (to avoid conflicts)
 - PREDICTION_HORIZONS=1,2,3,6,12,24
 - DEFAULT_MODEL=lightgbm
@@ -204,12 +225,14 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 ## STATUS: Otonom çalışma planı (docs/PLAN_OTONOM_CALISMA.md)
 - [x] Faz 0 — segment_forecast modülü + migration 0015 eklendi (job/API'ye bağlı değil);
       migrate self-heal sırası düzeltildi
-- [ ] Faz 1–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
+- [x] Faz 1 — izleme ve alarm: notify katmanı, job heartbeat, monitor_system + daily_summary,
+      healthchecks.io ping, /health genişletmesi, docs/ops.md
+- [ ] Faz 2–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)
 - [ ] Web/mobile frontend with Istanbul map visualization
 - [ ] Model retraining automation
-- [ ] Monitoring & alerting
+- [x] Monitoring & alerting (Faz 1; sonraki fazlar kendi kontrollerini monitor_checks'e ekler)
 - [ ] CI/CD pipeline
 - [ ] Unit & integration tests
