@@ -37,21 +37,28 @@ src/
     prediction_service.py  # Main prediction pipeline (recursive multi-horizon forecasting)
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
     segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
+    segment_forecast_worker.py # Segment tahmini job fonksiyonları — HENÜZ BAĞLI DEĞİL (Faz 3/6)
     job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada)
+  segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
+                     # (arşiv → 15 dk bin deposu, profil, graf, özellikler, ufuk başına
+                     #  LightGBM, backtest, inference, sentetik veri, CLI). Faz 0'da eklendi.
   infrastructure/   # Infrastructure concerns
     database/connection.py # SQLAlchemy async engine + session factory
     database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB,
-                           #             SegmentTrafficDB, TunnelSegmentDB)
+                           #             SegmentTrafficDB, TunnelSegmentDB, SegmentTraffic15mDB,
+                           #             SegmentForecastMetricDB, ...)
     cache/redis_manager.py # Redis cache (prediction key format: prediction:{code}:{horizon}h)
     logging/setup.py       # Structured logging config
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder
     train_model.py  # Model training pipeline
 
-config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, TkmApi)
+config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, TkmApi, Archive,
+                    #                    SegmentForecast)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0003)
+migrations/         # Alembic migrations (0001→0015)
+docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 ```
 
 ## Key Design Patterns
@@ -108,8 +115,14 @@ arq src.services.job_manager.UnifiedWorkerSettings
 # Kayıtlı job'ları ve zamanlamalarını listele
 python -m src.services.job_manager
 
-# Migrations (şema drift kontrolü + upgrade head; deploy'da otomatik koşar)
+# Migrations (upgrade head + şema drift kontrolü; deploy'da otomatik koşar)
 python -m src.scripts.migrate
+
+# Segment tahmini CLI (job'lara bağlı değil; tüm alt komutlar: --help)
+python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 500
+python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-09-20 --to 2026-11-22 --store /tmp/synth_bins
+python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp/synth/segment_geometry.json --models-dir /tmp/synth_models
+# Gerçek veri: ingest-b2 (B2'den gün gün), export-geometry (DB'den), predict (çevrimdışı)
 ```
 
 ## Şema Yönetimi
@@ -120,9 +133,10 @@ python -m src.scripts.migrate
   çalıştırır; `api` ve `worker` onun başarıyla bitmesini bekler.
 - Tüm migration'lar idempotent (`IF NOT EXISTS` / guard'lı) — init.sql ile kurulmuş
   DB üzerinde de baştan koşabilir.
-- `src.scripts.migrate` ORM metadata'sındaki tabloları DB ile karşılaştırır; eksik
-  tablo varsa `alembic_version` yanlış revision'da takılı kalmış demektir → `stamp base`
-  + tüm zincir yeniden koşar (self-heal).
+- `src.scripts.migrate` önce `upgrade head` koşar, sonra ORM metadata'sındaki tabloları
+  DB ile karşılaştırır; hâlâ eksik tablo varsa `alembic_version` yanlış revision'da takılı
+  kalmış demektir → `stamp base` + tüm zincir yeniden koşar (self-heal). Kontrol upgrade'den
+  önce yapılmaz; yoksa yeni tablo ekleyen her migration deploy'da tüm zinciri tetiklerdi.
 - `segment_geometry` verisi worker başlangıcında boşsa otomatik doldurulur
   (`_ensure_segment_geometry`), ardından lokasyon koordinatları segment orta
   noktalarına hizalanır.
@@ -134,7 +148,8 @@ python -m src.scripts.migrate
 - `GET /api/v1/traffic/{location_code}` - Traffic measurements
 
 ## Configuration
-- `.env` file (see `.env.example`)
+- `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
+- SEGFC_* (segment tahmini; Faz 0'da hiçbir job kullanmıyor) → `.env.example`
 - DB_PORT=5433 (to avoid conflicts)
 - PREDICTION_HORIZONS=1,2,3,6,12,24
 - DEFAULT_MODEL=lightgbm
@@ -185,6 +200,11 @@ python -m src.scripts.migrate
 - [x] Config: TkmApiSettings (interval, timeout, retry, tunnel sync hour)
 - [x] Job Manager: job_manager.py — JOB_REGISTRY + UnifiedWorkerSettings
 - [x] Alembic migrations: 0002 (tablolar) + 0003 (unique constraint)
+
+## STATUS: Otonom çalışma planı (docs/PLAN_OTONOM_CALISMA.md)
+- [x] Faz 0 — segment_forecast modülü + migration 0015 eklendi (job/API'ye bağlı değil);
+      migrate self-heal sırası düzeltildi
+- [ ] Faz 1–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

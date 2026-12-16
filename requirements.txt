@@ -44,3 +44,7 @@ structlog>=24.4.0
 
 # ─── Archive / Parquet ─────────────────────────────────────────────────────────
 pyarrow>=17.0.0
+
+# ─── Segment tahmini (src/segment_forecast) ───────────────────────────────────
+duckdb>=1.1.0
+holidays>=0.60
