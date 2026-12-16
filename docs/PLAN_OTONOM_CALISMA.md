@@ -220,8 +220,10 @@ Bugün `tr_holidays_official_and_religious.csv` yalnızca 2025'i kapsıyor ve `.
     (±1 gün hata kabul edilebilir; iftar saati trafiği değiştirir).
   - API:
     - `is_official_holiday(d)`, `is_half_day(d)`, `is_ramadan(d)`, `day_info(d) -> DayInfo`
-    - **`is_holiday(d)` geriye uyumluluk için = resmi tatil ∪ arife** (eski CSV arife günlerini de
-      `TATİL=1` sayıyordu; mevcut modellerin eğitim anlamı korunur).
+    - **`is_holiday(d)` geriye uyumluluk için = resmi tatil ∪ Ramazan/Kurban arifesi** (eski CSV
+      dini arife günlerini de `TATİL=1` sayıyordu; mevcut modellerin eğitim anlamı korunur).
+      **28 Ekim `is_holiday`'e girmez**, yalnız `is_half_day`'dir: 2025 CSV'sinde ve eğitim
+      verisinde 28 Ekim `TATİL=0` (reviewer onayı, Faz 3 başı).
   - Gün hesabı her zaman **İstanbul yerel tarihi**: `datetime` tz'li gelirse önce
     `Europe/Istanbul`'a çevir.
 - [x] 2.2 `src/segment_forecast/calendar.py` kendi tatil listesini tutmasın; `holiday_calendar`'ı
@@ -259,12 +261,13 @@ saatinden (`make_prediction_row` → `ts.hour`) hesaplanıyor gibi görünüyor.
 3 saat kaymış saat özelliğiyle üretiliyor. Seed edilen naive zamanların DB'de nasıl yorumlandığını
 da kontrol et.
 
-- [ ] 3.1 **15 dk özet job'unu bağla** (patch'ten): `aggregate_segment_bins` →
+- [x] 3.1 **15 dk özet job'unu bağla** (patch'ten): `aggregate_segment_bins` →
       `JOB_REGISTRY` (dakika `{1,16,31,46}`, `max_silence` 30 dk), worker startup'ta son 6 saatlik
       catch-up (`segment_forecast_startup` içindeki aggregate kısmı). Dev'de Postgres'e karşı
       SQL'in çalıştığını ve DuckDB tarafıyla aynı sonucu verdiğini bir entegrasyon testiyle doğrula
       (aynı ham satırlar → aynı medyan/sınıf).
-- [ ] 3.2 **Eşlemeyi DB'ye taşı:** migration ile `traffic_locations`'a
+- [ ] 3.2 *(3a: migration, mevcut 4 eşleme ve DB'den okuma yapıldı; kalan 8 lokasyon 3b'de)*
+      **Eşlemeyi DB'ye taşı:** migration ile `traffic_locations`'a
       `segment_ids INTEGER[]`, `segment_bearing REAL`, `mapping_updated_at TIMESTAMPTZ`.
   - Mevcut 4 eşlemeyi migration'da yaz.
   - Kalan 8 lokasyon için `src/scripts/find_nearest_segments.py`'yi genişlet: her lokasyon için
@@ -279,29 +282,29 @@ da kontrol et.
       ve son 24 saatte verisi var mı? Yoksa saklı `segment_bearing` ile ±45° uyumlu, en yakın
       (≤ 200 m) veri gelen segmente yeniden eşle, `mapping_updated_at`'i güncelle ve
       **`warning` alarmı gönder** (eski → yeni ID). Uygun aday yoksa eşlemeyi silme, `critical` gönder.
-- [ ] 3.4 **Saatlik lokasyon ölçümü:** `materialize_location_measurements` job'u (her saat :05):
+- [x] 3.4 **Saatlik lokasyon ölçümü:** `materialize_location_measurements` job'u (her saat :05):
       bir önceki tam saatin 4 bin'i için, lokasyonun segmentlerinin hız medyanlarının ortalaması →
       `traffic_measurements` upsert (`time` = saat başı UTC, `source='tkm_segment'`,
       `direction` mevcut etiketlerle, `vehicle_count` NULL). Saatteki geçerli bin < 2 ise yazma.
       Startup'ta son 48 saat için catch-up.
-- [ ] 3.5 **Geçmişi doldurma (backfill) CLI:**
+- [x] 3.5 **Geçmişi doldurma (backfill) CLI:**
       `python -m src.scripts.backfill_location_measurements --from 2026-06-01 [--to ...]`
       — kaynak: 15 dk bin deposu (`SEGFC_BINS_DIR`, Faz 0'daki `ingest`/`ingest-b2` ile
       arşivden üretilir), yoksa `segment_traffic_15m`. Idempotent. Faz 5'in eğitim verisi buradan gelir.
-- [ ] 3.6 **`PredictionService` düzeltmesi:**
+- [x] 3.6 **`PredictionService` düzeltmesi:**
   - Tahminlerin lag geçmişi olarak kullanıldığı dal **kaldırılsın**. Kaynak yalnızca
     `traffic_measurements` (gerçek ölçüm).
   - Son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS` (varsayılan 3) saatten eskiyse: yine üret
     ama profil/seasonal fallback ile, `confidence` düşük (örn. 0.3) ve API'de
     `degraded: true` alanıyla; `monitor_system` bunu `warning` olarak raporlasın.
   - `fill_gap.py` artık kullanılmıyor → başına deprecation notu ekle (silme).
-- [ ] 3.7 **Saat dilimi düzeltmesi:** `TrafficFeatureEngineer` hem `prepare_dataframe` hem
+- [x] 3.7 **Saat dilimi düzeltmesi:** `TrafficFeatureEngineer` hem `prepare_dataframe` hem
       `make_prediction_row` içinde takvim özelliklerini (saat, haftanın günü, ay, gün, seasonal_mean
       anahtarı) tz'li zamanı `Europe/Istanbul`'a çevirip hesaplasın; naive zaman gelirse yerel kabul
       etsin (eski CSV ile uyum). Birim testi: aynı an için UTC tz'li ve yerel naive girişin aynı
       özellik satırını ürettiğini doğrula. (Mevcut modeller yerel saatle eğitildiği için bu düzeltme
       onları bozmaz, düzeltir.)
-- [ ] 3.8 **Kaynak farkı notu:** mevcut 12 model İBB dedektör hızlarıyla eğitildi; canlı veri TKM
+- [x] 3.8 **Kaynak farkı notu:** mevcut 12 model İBB dedektör hızlarıyla eğitildi; canlı veri TKM
       segment hızı. Son 7 günün TKM saatlik ortalamalarını modellerin `seasonal_mean`'iyle karşılaştıran
       kısa bir tablo rapora koy (lokasyon başına ortalama fark km/h). Asıl çözüm Faz 5 (yeniden eğitim).
 
@@ -1350,3 +1353,472 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
   4. `holidays` sürümü `constraints.txt`'te sabit (0.111). Paket ileride Türkiye kurallarını
      değiştirirse sürüm yükseltmesi testlerle doğrulanmalı (`test_matches_legacy_2025_csv…`,
      `test_half_days_match_package_half_day_category`).
+
+### Faz 3a — Canlı veriyi lokasyon tahminine bağlama (eşlemesi olan 4 lokasyon)
+- **Branch / PR:** `faz-3a-canli-veri` (`main` @ `cec1cf6`'dan) · PR_LINK
+- **Kapsam:** 3.1, 3.2'nin migration kısmı, 3.4–3.8 ve reviewer'ın ön notlarından 1–5. Kalan 8
+  lokasyonun eşlemesi (aday tablosu → onay → migration) ve 3.3 Faz 3b'de.
+- **Yapılanlar:**
+  - **Plan 2.1 metni düzeltildi** (Faz 2 kararı): `is_holiday` = resmi tatil ∪ Ramazan/Kurban
+    arifesi; 28 Ekim yalnız `is_half_day`.
+  - **3.1 15 dk özet bağlandı.** `aggregate_segment_bins` `JOB_REGISTRY`'de: dakika
+    {1, 16, 31, 46}, `max_silence` 30 dk. Değişiklikler `src/services/segment_forecast_worker.py`'de:
+    - Hata artık yutulmuyor: job `False` döner ve heartbeat hatayı görür. Eskiden `0` dönüp
+      başarı sayılıyordu.
+    - Yeni `aggregate_segment_bins_catchup(max_hours=24)`: tablodaki son bin'den (bir bin geri)
+      başlayıp saat saat özetler. Tablo boşsa son 24 saati özetler.
+    - Kullanılmayan `segment_forecast_startup` silindi. Catch-up artık açılış job'unda (not 1).
+  - **3.2 (3a kısmı) Eşleme DB'de.**
+    - Migration `0017_add_location_segment_mapping`: `traffic_locations`'a `segment_ids INTEGER[]`,
+      `segment_bearing REAL` ve `mapping_updated_at TIMESTAMPTZ` eklendi. Mevcut 4 eşleme yazıldı:
+      FSM_AVRUPA 472, FSM_AVRUPA_DONUS 10472, D100_15TEMMUZ_AVRUPA 10444,
+      D100_15TEMMUZ_AVRUPA_DONUS 444. Yazım `WHERE segment_ids IS NULL` guard'lı; yeniden koşunca
+      sonradan değişmiş eşlemeye dokunmaz.
+    - `segment_bearing`, `segment_geometry`'deki ilk → son koordinattan pusula açısı olarak hesaplanır
+      (`location_alignment.bearing_statement()`). Geometri migration'dan sonra gelirse worker'ın
+      lokasyon hizalama adımı aynı UPDATE'i tekrar koşar.
+    - `LOCATION_SEGMENT_MAP` silindi; artık kodda sabit eşleme yok.
+      - `/locations` ve `/locations/{code}`: frontend'in kullandığı `segment_id` alanı aynı kaldı
+        (ilk segment), yanına `segment_ids` eklendi.
+      - `/comparison`: `WHERE segment_id = ANY(:sids)` ile okur.
+    - ORM (`LocationDB`) ve entity (`TrafficLocation`) alanları eklendi.
+  - **3.4 Saatlik lokasyon ölçümü.** Mantık `src/services/location_measurements.py`'de, job
+    `src/services/location_worker.py`'de: `materialize_location_measurements`, her saat :05.
+    - Hesap: her 15 dk bin'de lokasyon segmentlerinin hız medyanlarının ortalaması alınır, sonra
+      saatin bin'lerinin ortalaması. Saatte 2'den az geçerli bin varsa o saat yazılmaz.
+    - Yazılan satır: `time` = saat başı UTC, `source='tkm_segment'`, `vehicle_count` NULL,
+      `density_index` = 1 − hız/120 (0..1'e kırpılır). `direction` mevcut etiketler
+      (`location_direction()`, testte seed kayıtlarıyla aynı).
+    - Upsert `ON CONFLICT (time, location_id) … WHERE source = EXCLUDED.source`: `csv_seed`
+      satırlarının üzerine yazılmaz.
+    - Açılışta son 48 saat catch-up yapılır.
+  - **3.5 + reviewer notu 3: kendini tamamlayan backfill.** `backfill_location_measurements`
+    job'u, her saat :25, timeout 30 dk.
+    - Son 8 günde eksik lokasyon-saatlerini bulur. Günleri yeniden eskiye doğru, sırayla
+      `segment_traffic_15m` → bin deposu (`SEGFC_BINS_DIR`) → B2 ham arşivinden doldurur
+      (`ingest_from_b2`, gün başına). 15m'den yalnız eksik pencere okunur.
+    - B2'den çalıştırma başına en fazla 1 gün çekilir; gün bittikten 2 saat sonra denenir.
+    - Redis `backfill:b2_tried:<gün>` işareti:
+      - indirme başlarken `in_progress`, 6 sa;
+      - başarıda istatistik JSON'u, 10 gün;
+      - hatada `error:<Tür>`, 6 sa sonra yeniden dener.
+    - Pi koruması:
+      - `aggregate_files`'a `memory_limit` ve `spill_dir` parametreleri geldi (DuckDB
+        `SET memory_limit`, `SET temp_directory`). Job `SEGFC_DUCKDB_MEMORY_LIMIT=512MB` ve
+        `SEGFC_DUCKDB_THREADS=2` geçer.
+      - Geçici klasör `SEGFC_TMP_DIR/segfc_ingest` volume altında. İş bitince, hata olsa da,
+        thread'in içinde silinir.
+    - CLI kaldı: `python -m src.scripts.backfill_location_measurements --from … [--to …] [--b2-days N]`.
+      Aynı `backfill_missing` fonksiyonunu kullanır, idempotent; B2 varsayılan kapalı.
+  - **`export_daily_segment_bins` bağlandı** (00:40 UTC, `max_silence` günlük). Depoda olmayan son
+    günlerin 15 dk özetlerini parquet'e yazar; backfill'in 2. kaynağı ve Faz 5'in eğitim verisi.
+  - **Reviewer notu 1: açılış bloklanmıyor.** `_unified_startup` yalnız
+    `ctx["redis"].enqueue_job("location_startup_catchup")` yapar; enqueue hatası loglanıp yutulur.
+    Job şunları yapar: 15 dk özet catch-up'ı, ardından 48 saatlik materialize. Logda
+    `Açılış catch-up bitti: {bins, bins_seconds, measurements, seconds}` satırı çıkar.
+    `functions`'a eklendi, cron değil; `JOB_REGISTRY` adları değişmedi.
+  - **3.6 `PredictionService`** (`src/services/prediction_service.py`):
+    - Tahminleri lag olarak kullanan dal (`get_predictions_for_time_range`) ve "son ölçümü
+      kopyala" fallback'i silindi. Lag kaynağı yalnız `traffic_measurements`.
+    - Özyineleme son gerçek ölçümün bir sonraki saatinden başlar. Aradaki saatler (≤ 3 sa) ara adım
+      olarak tahmin edilip lag'e beslenir. Logda
+      `"<kod>: gerçek ölçüm kullanıldı — N saat, son <zaman>"` çıkar.
+    - `PREDICTION_MAX_DATA_AGE_HOURS` (varsayılan 3) aşıldıysa ya da hiç ölçüm yoksa tahmin yine
+      üretilir: özyineleme şimdiki saatten başlar, eksik lag'ler `seasonal_mean`'e düşer,
+      `confidence=0.3`, `Prediction.degraded=True`. API yanıtında `degraded: true` görünür (cache
+      üzerinden; API cache'te yoksa tahmini yeniden üretir, DB'den okumaz).
+    - Hedef saatler saat başına yuvarlandı. Yan etkisi: Open-Meteo saatlik hava tahmini artık
+      eşleşiyor (aşağıda "Davranış değişiklikleri").
+    - `fill_gap.py` başına deprecation notu eklendi (silinmedi).
+  - **Reviewer notu 4: tek degraded alarmı.** `check_predictions_degraded()`
+    (`monitor_checks.py`) etkilenen lokasyonları tek bir `predictions_degraded` warning'inde
+    listeler. Örnek mesaj: `2 lokasyonda son gerçek ölçüm 3 saatten eski: A (hiç ölçüm yok),
+    B (3.0 sa)`. `monitor_system` her turda son 8 günün lokasyon başı son ölçümünü okur.
+    `monitor:status`'a (`/health`) `location_data_age_hours` ve `unmapped_locations` eklendi.
+  - **3.7 Saat dilimi.** `feature_engineer.local_time()` aware zamanı Istanbul'a çevirir, naive
+    zamanı yerel kabul eder. Bu yerel saat şuralarda kullanılıyor:
+    - `prepare_dataframe` (index);
+    - `make_prediction_row`;
+    - `seasonal_mean` fallback anahtarı.
+  - **3.8 Kaynak farkı.** Aşağıda 24 saatlik tablo var. 7 günlük sürüm için salt okunur
+    `python -m src.scripts.source_diff_report --days 7` eklendi (Pi'de bir hafta sonra koşulacak).
+  - **Ek (3.7'nin "seed'i kontrol et" maddesi):** `seed_data.parse_csv` CSV saatlerini açıkça
+    `Europe/Istanbul` olarak işaretliyor. Neden: aşağıdaki asyncpg bulgusu.
+  - Dokunulan dosyalardaki ruff F/B borcu da temizlendi: route'larda B008, B904, F841;
+    `segment_forecast_worker`'da ve bir test yardımcısında B905.
+- **Plandan sapmalar ve nedenleri:**
+  1. **Eşleme cache'i yok (3.2'de "process içi cache, 10 dk").** `/locations` ve `/comparison` zaten
+     lokasyon satırını DB'den okuyor; eşleme o satırın kolonu. Ayrı cache ek sorgu kazandırmazdı,
+     yalnız 10 dk bayat veri riski getirirdi.
+  2. **Açılış özet catch-up'ı 6 değil, son bin'den itibaren en fazla 24 saat.** `segment_traffic`
+     arşivlenmeden 24 saat tutuluyor. Worker 6 saatten uzun kapalı kalırsa aradaki saatler özetsiz
+     kalırdı. İş kuyrukta koştuğu için süre açılışı etkilemiyor.
+  3. **`generate_predictions` :00 → :07.** :05'te yazılan bir önceki saat lag olarak görülsün diye.
+     :00'da en yeni gerçek saat 1–2 saat eski kalırdı. Yan kazanç: :05'teki takvim istisnası
+     yenilemesi de artık tahminden önce koşuyor (Faz 2 risk 3 kapandı). Job adı aynı.
+  4. **Materialize son 1 değil 2 tam saati yazar.** Bir önceki saatin geç gelen son bin'i (:01'deki
+     özet gecikirse) bir sonraki turda düzeltilir. Upsert olduğu için maliyeti yok.
+  5. **Backfill kaynak sırası 15m → bin deposu → B2** (planda "depo, yoksa 15m"). Reviewer notu 3'teki
+     sıra uygulandı.
+  6. **`predictions_degraded` yalnız eşlemesi olan lokasyonlar için.** Eşlemesiz 8 lokasyon 3b'ye
+     kadar her saat degraded üretilecek. Onlar için alarm sürekli açık kalıp asıl sorunu gizlerdi.
+     Bu yüzden `/health`'te `unmapped_locations` altında listeleniyorlar. 3b'den sonra liste boşalır
+     ve hepsi alarm kapsamına girer.
+  7. **3.8 tablosu 7 değil 24 saatlik.** Dev'de TKM saatlik geçmişi yok; prod DB'ye bağlanmamak için
+     (not 6'nın ilkesi) sitenin herkese açık `/comparison` ucundan (son 24 sa, 4 eşlemeli lokasyon)
+     üretildi. 7 günlük tablo için script eklendi (tek seferlik işler 3).
+- **Davranış değişiklikleri ve bulgular (reviewer'ın bilmesi gerekenler):**
+  1. **Canlı tahminler artık 3 saat kaymış saat özelliğiyle üretilmiyor** (3.7, kanıt aşağıda).
+     Sitedeki tahmin eğrileri belirgin değişecek: sabah zirvesi ~3 saat erkene kayıyor.
+  2. **Hava durumu canlı tahmine ilk kez giriyor.** Eskiden hedef zaman `now + adım` (dakikalı)
+     olduğu için saatlik Open-Meteo kayıtlarıyla hiç eşleşmiyordu; `RAIN_MM` ve `SNOWFALL_CM` hep 0'dı.
+     Artık hedefler saat başı ve eşleşiyor (`test_hourly_weather_forecast_is_matched`). Yağışlı
+     saatlerde tahminler düşecek.
+  3. **asyncpg + naive datetime tuzağı.** asyncpg naive datetime'ı timestamptz'ye **process'in yerel
+     saat dilimiyle** çeviriyor. Mac'te (TZ +03) seed doğru yazılıyor (naive 08:00 → 05:00Z).
+     Container'da (`TZ` tanımsız = UTC) aynı satır 08:00Z oluyor, yani 3 saat kayık. Prod'daki 2025
+     `csv_seed` satırları seed'in nerede koşulduğuna göre kayık olabilir.
+     - Canlı tahmini etkilemez: son 168 saatte 2025 satırı yok.
+     - Faz 5 eğitimi DB'den okursa etkiler. Kontrol sorgusu tek seferlik işler 1'de.
+     - `seed_data` artık TZ'den bağımsız; test `TZ=UTC` altında da geçiyor.
+  4. **15 Temmuz yön etiketi ile geometri çelişiyor, veri mevcut eşlemeyi destekliyor.**
+     - Geometriden hesaplanan açılar:
+       - FSM_AVRUPA 472 → 86.5°, FSM_AVRUPA_DONUS 10472 → 266.6° (tutarlı, doğu/batı);
+       - D100_15TEMMUZ_AVRUPA 10444 → **321.9° (KB)**. `avrupa_to_anadolu` etiketiyle çelişiyor;
+       - D100_15TEMMUZ_AVRUPA_DONUS 444 → 142.1°.
+     - Buna karşın canlı hız ters eşleme hipotezini reddediyor. Segment 10444'ü DONUS modeliyle
+       karşılaştırınca MAE 25.7; mevcut eşlemeyle 13.4. Segment 444'ü AVRUPA modeliyle
+       karşılaştırınca MAE 13.4; mevcut eşlemeyle 8.2.
+     - Yani muhtemelen geometrinin nokta sırası (ya da TKM'nin yön tanımı) yanıltıcı. Eşleme
+       değiştirilmedi.
+     - **3b/3.3 için sonuç:** yeniden eşleme, saklı `segment_bearing`'i referans alacak (±45°).
+       Pusula yönünden "doğru" yönü çıkarmaya çalışmayacak.
+  5. **TKM ile dedektör arasında seviye farkı var.** TKM gece hızları eğitim verisinden
+     sistematik olarak düşük (aşağıdaki tablo). Lag'ler artık TKM'den geldiği için modeller bir
+     miktar kötümser tahmin edecek. Asıl çözüm Faz 5.
+- **Yeni env değişkenleri** (`.env.example`'da "Faz 3" bölümü, sır yok):
+  `PREDICTION_MAX_DATA_AGE_HOURS=3`, `SEGFC_TMP_DIR=/var/lib/traffic-archive/tmp`,
+  `SEGFC_DUCKDB_MEMORY_LIMIT=512MB`, `SEGFC_DUCKDB_THREADS=2`. Faz 0 bölümündeki "hiçbir job
+  kullanmaz" notu güncellendi.
+- **Migration'lar:** `0017_add_location_segment_mapping` (idempotent). Kanıt aşağıda.
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  197 passed, 1 warning in 6.33s            (Faz 2 sonu: 161)
+  $ TZ=UTC pytest tests/unit -q
+  197 passed, 1 warning in 5.19s
+  $ REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/integration -m integration -q
+  tests/integration/test_calendar_integration.py ....
+  tests/integration/test_location_measurements_integration.py .....
+  tests/integration/test_monitor_integration.py ..
+  11 passed in 2.52s
+  $ { git diff --name-only; git ls-files --others --exclude-standard; } | grep '\.py$' | xargs ruff check --select F,E9,B
+  All checks passed!                        (değişen/yeni 31 .py dosyası)
+  ```
+  Yeni testler:
+  - `tests/unit/test_location_measurements.py`
+  - `tests/unit/test_location_worker.py`
+  - `tests/unit/test_prediction_service.py`
+  - `tests/unit/test_feature_engineer_tz.py`
+  - `test_location_jobs_schedule`, `test_predictions_degraded_lists_only_stale_locations`
+  - monitor_worker'da degraded ve eşlemesiz lokasyon testleri
+  - `test_aggregate_files_with_pi_limits_matches_default`
+  - `tests/integration/test_location_measurements_integration.py` (5; dev DB'de savepoint +
+    rollback, iz bırakmaz)
+- **Kabul kriterleri kanıtı:**
+  1. *Eşlemeli lokasyonlar için saatlik `traffic_measurements` satırları* (dev, worker canlı):
+     ```
+     $ psql -c "select l.code, m.time, m.average_speed, m.density_index, m.direction, m.vehicle_count, m.source …"
+     D100_15TEMMUZ_AVRUPA      |2026-12-16 09:00:00+00|36.5|0.6958|avrupa_to_anadolu|NULL|tkm_segment
+     D100_15TEMMUZ_AVRUPA_DONUS|2026-12-16 09:00:00+00|65.0|0.4583|anadolu_to_avrupa|NULL|tkm_segment
+     FSM_AVRUPA                |2026-12-16 09:00:00+00|77.0|0.3583|avrupa_to_anadolu|NULL|tkm_segment
+     FSM_AVRUPA_DONUS          |2026-12-16 09:00:00+00|64.5|0.4625|anadolu_to_avrupa|NULL|tkm_segment
+     D100_15TEMMUZ_AVRUPA      |2026-12-16 11:00:00+00|39.7|0.6694|avrupa_to_anadolu|NULL|tkm_segment
+     D100_15TEMMUZ_AVRUPA_DONUS|2026-12-16 11:00:00+00|66.0|0.45  |anadolu_to_avrupa|NULL|tkm_segment
+     FSM_AVRUPA                |2026-12-16 11:00:00+00|65.8|0.4514|avrupa_to_anadolu|NULL|tkm_segment
+     FSM_AVRUPA_DONUS          |2026-12-16 11:00:00+00|60.3|0.4972|anadolu_to_avrupa|NULL|tkm_segment
+     ```
+     09:00 satırları açılış catch-up'ından, 11:00 satırları 12:05Z'deki zamanlanmış materialize'dan
+     geliyor. Dev collector bugün yalnız 09:20–09:52Z ve 11:25Z'den sonra çalıştı. 10:00 saatinde
+     bin olmadığı için yazılmadı; beklenen davranış.
+     12 lokasyonun hepsi 3b'deki eşleme onayından sonra gelecek.
+  2. *Tahmin logunda "gerçek ölçüm kullanıldı"* (dev worker, zamanlanmış cron'lar: :02 monitor →
+     :05 materialize → :07 tahmin; elle tetikleme yok):
+     ```
+     # saatler worker logunda yerel (15:0x İstanbul = 12:0x UTC); ufuk listesi yereldeki .env'den (1–24)
+     15:02:00 WARNING ALARM [warning] predictions_degraded: Tahminler gerçek ölçüm olmadan üretiliyor — 4 lokasyonda son gerçek ölçüm 3 saatten eski: D100_15TEMMUZ_AVRUPA (3.0 sa), D100_15TEMMUZ_AVRUPA_DONUS (3.0 sa), FSM_AVRUPA (3.0 sa), FSM_AVRUPA_DONUS (3.0 sa). …
+     15:05:00 INFO materialize_location_measurements: 2026-12-16T10:00:00+00:00 → 2026-12-16T12:00:00+00:00, 4 satır
+     15:07:02 INFO ALARM düzeldi predictions_degraded: Tahminler gerçek ölçüm olmadan üretiliyor (5 dk)
+     15:07:03 INFO 24 tahmin uretildi: CAGLAYAN (horizons=[1, …, 24], degraded=True)      # eşlemesiz 8 lokasyon aynı
+     15:07:08 INFO FSM_AVRUPA: gerçek ölçüm kullanıldı — 2 saat, son 2026-12-16T11:00:00+00:00
+     15:07:09 INFO 24 tahmin uretildi: FSM_AVRUPA (horizons=[1, …, 24], degraded=False)
+     15:07:09 INFO FSM_AVRUPA_DONUS: gerçek ölçüm kullanıldı — 2 saat, son 2026-12-16T11:00:00+00:00
+     15:07:10 INFO D100_15TEMMUZ_AVRUPA: gerçek ölçüm kullanıldı — 2 saat, son 2026-12-16T11:00:00+00:00
+     15:07:10 INFO D100_15TEMMUZ_AVRUPA_DONUS: gerçek ölçüm kullanıldı — 2 saat, son 2026-12-16T11:00:00+00:00
+     15:07:11 INFO  10.92s ← cron:generate_predictions ● True
+     ```
+  3. *`grep` lag amaçlı kullanım göstermiyor:*
+     ```
+     $ grep -n "get_predictions_for_time_range" src/services/prediction_service.py
+     (çıktı yok, exit 1)
+     ```
+     Kilit testi `test_empty_measurements_never_reads_predictions_and_is_degraded`:
+     `traffic_measurements` boşken `get_predictions_for_time_range` AssertionError fırlatan bir
+     sahteyle değiştirilmiş durumda. Tahmin `degraded=True` ve `confidence=0.3` ile üretiliyor.
+  4. */comparison DB eşlemesiyle çalışıyor:* `test_api_reads_mapping_from_db`
+     - dev DB'de FSM_AVRUPA eşlemesi geçici olarak değiştirilir;
+     - `/locations/FSM_AVRUPA` `segment_ids`'i DB'den döner;
+     - `/comparison` yeni eşlemenin segment verisini kullanır;
+     - rollback ile `{472}`'ye geri döner.
+  5. *Eşleme kaybı simülasyonu* → 3b (3.3).
+  6. *Reviewer notu 1, açılış süreleri* (dev worker, gerçek `UnifiedWorkerSettings`):
+     ```
+     # 1. tur (yereldeki .env: toplama 1 dk), 11:24:58Z başlatıldı
+     14:24:59 INFO Starting worker for 33 functions: …
+     14:25:00 INFO Açılış catch-up kuyruğa atıldı
+     14:25:00 INFO Worker açılışı 0.6s sürdü; cron'lar başlıyor
+     14:25:00 INFO aggregate_segment_bins_catchup: 2026-12-15T11:15:00+00:00 → 2026-12-16T11:15:00+00:00, 26122 satır
+     14:25:00 INFO Açılış catch-up bitti: {'bins': 26122, 'bins_seconds': 0.4, 'measurements': 4, 'seconds': 0.6}
+     14:26:00 INFO   1.00s → cron:collect_segment_traffic()
+     14:26:02 INFO collect_segment_traffic: 12955 kayıt kaydedildi (toplam segment: 12955)
+     # 2. tur (TKM_SEGMENT_COLLECT_INTERVAL_MINUTES=5, prod gibi), 11:30:46Z başlatıldı
+     14:30:47 INFO Açılış catch-up kuyruğa atıldı
+     14:30:47 INFO Worker açılışı 0.4s sürdü; cron'lar başlıyor
+     14:30:48 INFO Açılış catch-up bitti: {'bins': 26055, 'bins_seconds': 0.4, 'measurements': 4, 'seconds': 0.5}
+     14:35:00 INFO   1.00s → cron:collect_segment_traffic()
+     ```
+     - Açılıştan ilk `collect_segment_traffic`'e geçen süre yalnız cron hizalaması: 1 dk aralıkta
+       61 sn, prod'daki 5 dk aralıkta 4 dk 13 sn (11:30:47 → 11:35:00). Catch-up bunu etkilemiyor;
+       iki turda da catch-up ilk toplamadan önce bitmişti.
+     - Prod tahmini: dev'deki 24 saatlik pencerede ~0.1 M ham satır 0.4 sn sürdü. Prod'da 24 saat
+       ≈ 12.955 × 288 ≈ 3.7 M satır; doğrusal ölçekle Mac'te ~15 sn, Pi'de birkaç kat. Bu süre
+       kuyruktaki job'da geçer (`job_timeout` 900 sn), cron'ları bekletmez.
+  7. *Reviewer notu 2, DuckDB = Postgres*: `test_duckdb_and_postgres_aggregation_are_identical`.
+     Aynı ham satırlar parquet'e (DuckDB `aggregate_files`) ve `segment_traffic`'e (Postgres
+     `_AGG_SQL`) yazıldı; iki taraftaki bin'ler satır satır eşit:
+     - çift sayıda gözlemde medyan: 25, n_obs 4;
+     - bin sınırı: 10:14:59 bir önceki bin'e, 10:15:00 sonrakine düşüyor;
+     - hız filtresi: 0 ve 181 dışarıda, 1 ve 180 içeride → medyan 90.5, n_obs 2;
+     - congestion_class tamamen NULL → NULL; kısmen NULL → NULL olmayanlardan hesaplanıyor.
+  8. *Reviewer notu 3*: dev'de job'u kuyruktan bir kez koşturdum (B2 kapalı); doldurma yolları
+     testlerde.
+     ```
+     backfill_location_measurements: eksik 764 → 764 (15m 0, depo 0, B2 0; B2 günü -), 0.0s
+     ```
+     - 764 = 4 lokasyon × 8 gün × 24 saat − yazılı 4 saat. Dev'de doldurulacak kaynak yok;
+       doldurma yolları şu testlerde:
+       - `test_backfill_uses_sources_in_order_and_one_b2_day_per_run`
+       - `test_backfill_fills_from_15m_and_bin_store` (entegrasyon; ikinci çalıştırma hiçbir şey
+         doldurmuyor)
+       - `test_cancelled_fetch_keeps_day_marked_and_thread_cleans_tmp`
+     - `export_daily_segment_bins` belleği: dev DB'ye sentetik tam bir gün yüklendi (12.955
+       segment × 96 bin = 1.243.680 satır). Export 2.4 sn sürdü, tepe RSS 451 MB (yalnız
+       import'lar 108 MB), parquet 7.6 MB. Sentetik satırlar sonra silindi.
+  9. *Reviewer notu 4*: `test_stale_locations_raise_one_degraded_warning`.
+     - 3 eşlemeli lokasyondan 2'si eskiyince (biri 5 sa, biri hiç ölçüm yok) tek mesaj gidiyor:
+       `FSM_AVRUPA (5.0 sa)` ve `FSM_AVRUPA_DONUS (hiç ölçüm yok)` aynı mesajda. Taze lokasyon ve
+       eşlemesiz lokasyon mesajda yok. Veri tazelenince "✅ Düzeldi" geliyor.
+     - `test_unmapped_location_is_listed_but_does_not_alarm`: eşlemesiz lokasyon
+       `unmapped_locations`'ta, alarm yok.
+     - Canlı (dev worker): dev collector 10:00–11:25Z arası kapalıydı. 12:02Z'de son ölçüm (09:00)
+       3 saati aştı ve 4 lokasyon için tek alarm açıldı. 12:05'teki materialize 11:00 saatini yazdı,
+       12:07'de alarm kapandı. Log kriter 2'de.
+     - Dev `monitor:status`:
+       ```
+       location_data_age_hours: {D100_15TEMMUZ_AVRUPA: 2.45, D100_15TEMMUZ_AVRUPA_DONUS: 2.45,
+                                 FSM_AVRUPA: 2.45, FSM_AVRUPA_DONUS: 2.45}
+       unmapped_locations: [CAGLAYAN, CAGLAYAN_DONUS, D100_KARTAL, D100_KARTAL_DONUS,
+                            D100_KOZYATAGI, D100_KOZYATAGI_DONUS, KUMKAPI, KUMKAPI_DONUS]
+       ```
+  10. *Reviewer notu 5, 3.7'nin etkisi.*
+      - **Yöntem:**
+        - aynı model ve aynı geçmiş; eski (`main`) ve yeni feature engineer;
+        - prod'daki gibi UTC tz'li hedef zamanlar;
+        - now = 2026-12-17 00:00 İstanbul (Perşembe);
+        - geçmiş = lokasyon CSV'sinin 2025-11-13..20 haftası, 392 gün (56 hafta) ileri kaydırılmış;
+        - "gerçek" = modelin eğitim verisindeki aynı gün/saat (2025-11-20).
+      - Örneklem içi olduğu için mutlak hata değil, kaymanın yönü önemli.
+
+      FSM_AVRUPA_DONUS, 24 saatlik tahmin (km/s):
+
+      | Hedef (İst.) | Önce | Sonra | Gerçek |
+      |---|---|---|---|
+      | 01:00 | 99.0 | 113.2 | 113.0 |
+      | 02:00 | 104.7 | 114.0 | 114.0 |
+      | 03:00 | 109.6 | 113.3 | 113.0 |
+      | 04:00 | 113.7 | 112.6 | 112.0 |
+      | 05:00 | 114.0 | 110.0 | 109.0 |
+      | 06:00 | 113.6 | **91.4** | **88.0** |
+      | 07:00 | 112.4 | **82.6** | **83.0** |
+      | 08:00 | 107.6 | 85.8 | 85.0 |
+      | 09:00 | **90.0** | 86.3 | 87.0 |
+      | 10:00 | **83.4** | 87.8 | 85.0 |
+      | 11:00 | 86.3 | 86.9 | 83.0 |
+      | 12:00 | 86.1 | 87.0 | 82.0 |
+      | 13:00 | 86.2 | 86.5 | 82.0 |
+      | 14:00 | 86.2 | 89.0 | 81.0 |
+      | 15:00 | 87.8 | 92.6 | 82.0 |
+      | 16:00 | 90.6 | 93.0 | 81.0 |
+      | 17:00 | 90.1 | 84.2 | 55.0 |
+      | 18:00 | 90.5 | 84.5 | 36.0 |
+      | 19:00 | 90.8 | 95.9 | 41.0 |
+      | 20:00 | 85.0 | 98.0 | 89.0 |
+      | 21:00 | 88.9 | 96.8 | 101.0 |
+      | 22:00 | 97.8 | 98.5 | 103.0 |
+      | 23:00 | 102.1 | 102.8 | 106.0 |
+      | 00:00 | 98.5 | 107.5 | 110.0 |
+
+      Sabah düşüşü gerçekte 06:00–07:00'de. Eski kodla 09:00–10:00'a, yani tam 3 saat geç
+      düşüyordu; yeni kod gerçekle aynı saatte. Akşam düşüşünü (17–19) ikisi de kaçırıyor: o saat
+      özyinelemenin 17.–19. adımı, lag'ler modelin kendi tahminleri.
+
+      12 lokasyonda 24 saatlik MAE (önce → sonra), hepsi iyileşiyor:
+
+      | Lokasyon | Önce | Sonra | Sabah en yavaş saat (önce / sonra / gerçek) |
+      |---|---|---|---|
+      | FSM_AVRUPA | 13.43 | 7.06 | 11 / 11 / 11 |
+      | FSM_AVRUPA_DONUS | 13.48 | 8.76 | 10 / 07 / 07 |
+      | D100_15TEMMUZ_AVRUPA | 8.86 | 4.16 | 11 / 11 / 11 |
+      | D100_15TEMMUZ_AVRUPA_DONUS | 17.18 | 10.93 | 10 / 08 / 08 |
+      | D100_KARTAL | 10.06 | 9.67 | 11 / 11 / 11 |
+      | D100_KARTAL_DONUS | 6.79 | 2.37 | 09 / 07 / 10 |
+      | D100_KOZYATAGI | 17.72 | 3.52 | 11 / 11 / 09 |
+      | D100_KOZYATAGI_DONUS | 7.77 | 1.66 | 11 / 09 / 08 |
+      | KUMKAPI | 2.57 | 1.67 | 11 / 11 / 11 |
+      | KUMKAPI_DONUS | 2.36 | 1.90 | 08 / 11 / 07 |
+      | CAGLAYAN | 7.94 | 4.09 | 11 / 08 / 08 |
+      | CAGLAYAN_DONUS | 13.75 | 3.37 | 11 / 11 / 11 |
+
+      *(Sabah penceresi 06–11; 11 = pencerenin sonu, yani o lokasyonda pencere içinde belirgin bir
+      sabah çukuru yok.)*
+
+      **Faz 2'deki 2027-01-01 karşılaştırması, 3.7 sonrası yeniden koşuldu.** Yöntem Faz 2'dekiyle
+      aynı: TATİL=0 (Faz 2 öncesi prod) ile yeni `is_holiday` karşılaştırılıyor. Fark, iki tarafın
+      da yeni (yerel saatli) feature engineer'la koşması. FSM_AVRUPA ufukları:
+
+      | Ufuk | Hedef (İst.) | TATİL=0 | Yeni takvim | Fark | (Faz 2'de fark) |
+      |---|---|---|---|---|---|
+      | 1h | 01-01 01:00 | 103.52 | 101.96 | −1.56 | +0.15 |
+      | 2h | 01-01 02:00 | 107.79 | 105.81 | −1.98 | −0.25 |
+      | 3h | 01-01 03:00 | 107.69 | 105.24 | −2.45 | −2.03 |
+      | 6h | 01-01 06:00 | 97.82 | 97.64 | −0.18 | −2.86 |
+      | 12h | 01-01 12:00 | 54.94 | 54.20 | −0.74 | −17.35 |
+      | 24h | 01-02 00:00 | 90.97 | 92.77 | +1.80 | +16.45 |
+
+      Lokasyon başı ortalama |fark| (Faz 2 → şimdi):
+
+      | Lokasyon | Faz 2 | Şimdi |
+      |---|---|---|
+      | FSM_AVRUPA | 9.36 | 9.25 |
+      | FSM_AVRUPA_DONUS | 4.25 | 3.15 |
+      | CAGLAYAN | 2.47 | 1.88 |
+      | CAGLAYAN_DONUS | 4.77 | 2.15 |
+      | D100_15TEMMUZ_AVRUPA | 1.94 | 1.57 |
+      | D100_15TEMMUZ_AVRUPA_DONUS | 1.59 | 2.31 |
+      | D100_KARTAL | 3.79 | 4.06 |
+      | D100_KARTAL_DONUS | 4.46 | 4.63 |
+      | D100_KOZYATAGI | 3.09 | 2.58 |
+      | D100_KOZYATAGI_DONUS | 2.02 | 2.78 |
+      | KUMKAPI | 4.60 | 1.57 |
+      | KUMKAPI_DONUS | 0.83 | 0.81 |
+
+      Faz 2'deki 12h −17 / 24h +16'lık büyük farklar, tatil etkisinin yanlış (UTC) saate
+      uygulanmasından geliyordu. Yerel saatle FSM_AVRUPA'da ufuk farkları ±2.5 km/s içinde kalıyor.
+  11. *3.8 kaynak farkı (24 saat):*
+      - Kaynak: prod'un herkese açık `/api/v1/predictions/{kod}/comparison` ucu.
+      - Pencere: 2026-12-15 12:00Z – 2026-12-16 11:00Z.
+      - TKM hızı = 120 × (1 − yoğunluk); saatin ±15 dk'sı.
+      - Seasonal = modelin `seasonal_mean`'i (yerel saat × gün).
+
+      | Lokasyon (segment) | TKM ort | Seasonal ort | Ort fark | MAE | Korelasyon |
+      |---|---|---|---|---|---|
+      | FSM_AVRUPA (472) | 70.5 | 74.3 | −3.8 | 11.7 | 0.85 |
+      | FSM_AVRUPA_DONUS (10472) | 73.6 | 92.1 | **−18.5** | 18.5 | 0.86 |
+      | D100_15TEMMUZ_AVRUPA (10444) | 46.9 | 59.9 | **−13.0** | 13.4 | 0.86 |
+      | D100_15TEMMUZ_AVRUPA_DONUS (444) | 68.3 | 72.6 | −4.4 | 8.2 | 0.71 |
+
+      - Profil şekli tutarlı (korelasyon 0.71–0.86), ama TKM özellikle gece 15–20 km/s düşük.
+        Örnek: FSM_AVRUPA 02:00'de TKM 86 / seasonal 106.
+      - 7 günlük tablo: `python -m src.scripts.source_diff_report --days 7` (Pi'de, bir hafta sonra).
+        Dev'deki örnek çıktı (1 saatlik veri):
+        ```
+        Son 1 gün — TKM saatlik ortalama vs model seasonal_mean (km/s; fark = TKM − seasonal)
+        lokasyon                          segment  saat  TKM ort  seasonal  ort fark    MAE  korel.
+        D100_15TEMMUZ_AVRUPA                10444     2     38.1      42.0      -3.9    3.9     nan
+        D100_15TEMMUZ_AVRUPA_DONUS            444     2     65.5      71.3      -5.8    5.8     nan
+        FSM_AVRUPA                            472     2     71.4      60.3     +11.1   11.1     nan
+        FSM_AVRUPA_DONUS                    10472     2     62.4      83.3     -20.9   20.9     nan
+        ```
+  12. *Migration 0017 (dev):* `stamp 0016` + `python -m src.scripts.migrate`:
+      ```
+      INFO  [alembic.runtime.migration] Running upgrade 0016 -> 0017, Add segment mapping columns to traffic_locations
+      INFO  [__main__] Şema güncel.
+      ```
+      - Yeniden koşmadan önce ve sonra `traffic_locations` birebir aynı: eşleme, açı ve
+        `mapping_updated_at` değişmedi.
+      - Downgrade → kolonlar yok; tekrar upgrade → 4 eşleme ve açılar geri geliyor.
+  13. *`JOB_REGISTRY` adları değişmedi* (`TKM_SEGMENT_COLLECT_INTERVAL_MINUTES=5` ile):
+      ```
+      $ TKM_SEGMENT_COLLECT_INTERVAL_MINUTES=5 python -m src.services.job_manager   (ad + zamanlama sütunları)
+      generate_predictions                Her saat :07
+      collect_weather                     Günde 4 kez (00:30, 06:30, 12:30, 18:30)
+      collect_segment_traffic             Her 5 dakikada bir
+      sync_tunnel_segments                Günlük 03:00 + worker başlangıcında
+      sync_segment_geometry               Haftalık Pazartesi 04:00
+      archive_segment_traffic             Her saat :10
+      cleanup_archived_data               Her saat :30
+      write_daily_manifest                Her gece 00:20
+      backup_schema_metadata              Haftalık Pazar 03:00
+      monitor_system                      Her 5 dakikada bir (:02, :07, …)
+      daily_summary                       Her gün 06:00 UTC (09:00 İstanbul)
+      refresh_calendar_overrides          Her saat :05
+      aggregate_segment_bins              Her 15 dakikada (:01, :16, :31, :46)
+      materialize_location_measurements   Her saat :05
+      backfill_location_measurements      Her saat :25
+      export_daily_segment_bins           Her gece 00:40
+      ```
+      İlk 12 satır Faz 2 ile aynı ad ve sırada (yalnız `generate_predictions` zamanı :07). Yeni 4
+      job sona eklendi. `location_startup_catchup` cron değil, yalnız `functions` listesinde.
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. **Prod `csv_seed` saat kayması kontrolü** (bulgu 3; karar senin). Pi'de `psql`:
+     ```sql
+     SELECT (m.time AT TIME ZONE 'Europe/Istanbul') AS yerel, m.average_speed
+     FROM traffic_measurements m JOIN traffic_locations l ON l.id = m.location_id
+     WHERE l.code = 'FSM_AVRUPA_DONUS' AND m.source = 'csv_seed'
+       AND m.time >= '2025-11-20 04:00+03' AND m.time < '2025-11-20 13:00+03'
+     ORDER BY 1;
+     ```
+     CSV'de 2025-11-20 sabahı 05:00 = 109, 06:00 = 88, 07:00 = 83.
+     - 88 06:00 satırındaysa kayma yok.
+     - 09:00 satırındaysa 2025 satırları 3 saat kayık. Canlı tahmini etkilemez; Faz 5 eğitimi
+       DB'den okumadan önce düzeltilmeli ya da yeniden seed edilmeli.
+  2. **`/var/lib/traffic-archive/tmp`** worker container'ında yazılabilir olmalı. Volume zaten
+     `/var/lib/traffic-archive`'e bağlı; klasörü job kendisi oluşturur, yalnız izin kontrolü.
+  3. **Bir hafta sonra** Pi'de `python -m src.scripts.source_diff_report --days 7` çıktısını Faz 5
+     girdisi olarak bana ver.
+  4. Deploy'da `migrate` servisi 0017'yi kendisi uygular; logda yalnız `Running upgrade 0016 -> 0017`
+     görülmeli.
+  5. Deploy'dan birkaç saat sonra kontrol:
+     - `/api/v1/health` → `location_data_age_hours` 4 lokasyon için < 2;
+     - worker logunda `Açılış catch-up bitti` ve her saat `gerçek ölçüm kullanıldı`;
+     - `backfill_location_measurements` logunda "eksik" sayısı her saat azalmalı.
+     B2'den saatte en fazla 1 gün çekildiği için son 8 günün lag geçmişi ~8–10 saatte, elle
+     hiçbir şey yapmadan tamamlanır.
+- **Açık kalan riskler:**
+  1. **Tahminler belirgin değişecek** (saat düzeltmesi + hava durumu + TKM lag'leri). TKM'nin
+     sistematik düşük seviyesi (3.8) tahminleri bir miktar aşağı çeker. Faz 5'e kadar kabul
+     edilen durum.
+  2. **Eşlemesiz 8 lokasyon 3b'ye kadar degraded** (güven 0.3, seasonal fallback); eskiden kendi
+     tahminleriyle besleniyordu. Bilinçli: gerçek veri olmadan özyinelemenin kendini beslemesi
+     daha kötü.
+  3. **B2 backfill zaman aşımı:** `asyncio.to_thread` iptal edilemez. Job 30 dk'yı aşarsa indirme
+     thread'de sürer. `in_progress` işareti aynı günün 6 saat içinde paralel başlatılmasını
+     engeller; klasörü thread kendisi temizler. Yine de o süre boyunca 512 MB'lık DuckDB işi
+     worker belleğinde kalır.
+  4. **Export belleği:** tam gün export'ta tepe RSS ~450 MB (dev ölçümü). Worker limiti 1536 MB.
+     00:40'ta başka ağır iş yok (arşiv :10, cleanup :30). Faz 6'da segment tahmini aynı process'e
+     gelince yeniden ölçülmeli.
+  5. **15 Temmuz yön tutarsızlığı** (bulgu 4) çözülmedi, yalnız belgelendi. 3.3 saklı açıyı referans
+     alacağı için çalışmasını etkilemez.
+  6. Materialize ve backfill'in Pi'deki süreleri ölçülmedi (dev'de < 0.1 sn). Sorgular 4 segment ve
+     2 saat / eksik pencereyle sınırlı.
