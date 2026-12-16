@@ -205,6 +205,31 @@ def check_predictions(latest_created: datetime | None, now: datetime) -> CheckRe
     return _ok(key, title)
 
 
+def check_predictions_degraded(
+    data_ages: Mapping[str, timedelta | None], max_age: timedelta,
+) -> CheckResult:
+    """Eşlemeli lokasyonlardan son gerçek ölçümü max_age'den eski olanlar → tek uyarı.
+
+    data_ages: lokasyon kodu → son ölçümün yaşı (None: pencerede hiç ölçüm yok).
+    """
+    key, title = "predictions_degraded", "Tahminler gerçek ölçüm olmadan üretiliyor"
+    stale = sorted(code for code, age in data_ages.items() if age is None or age > max_age)
+    if not stale:
+        return _ok(key, title)
+
+    def describe(code: str) -> str:
+        age = data_ages[code]
+        return f"{code} (hiç ölçüm yok)" if age is None else f"{code} ({age.total_seconds() / 3600:.1f} sa)"
+
+    hours = int(max_age.total_seconds() // 3600)
+    return CheckResult(
+        key, Level.WARNING, title,
+        f"{len(stale)} lokasyonda son gerçek ölçüm {hours} saatten eski: "
+        f"{', '.join(describe(c) for c in stale)}. Bu lokasyonların tahminleri seasonal fallback "
+        "ile, düşük güvenle (degraded) üretiliyor.",
+    )
+
+
 _SECRET_NAME = re.compile(rf"^{SECRET_ENV_PREFIX}([A-Z0-9_]+)$")
 
 

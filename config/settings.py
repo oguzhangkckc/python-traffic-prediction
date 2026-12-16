@@ -81,6 +81,8 @@ class PredictionSettings(BaseSettings):
     )
     schedule_cron: str = Field(default="0 * * * *")
     default_model: str = Field(default="lightgbm")
+    # Son gerçek ölçüm bundan eskiyse tahmin yine üretilir ama degraded (düşük güven) işaretlenir
+    max_data_age_hours: int = Field(default=3, ge=1, le=168)
 
     @computed_field  # type: ignore[misc]
     @property
@@ -193,6 +195,11 @@ class SegmentForecastSettings(BaseSettings):
     history_days: int = Field(default=7, ge=1, le=20)
     # Profil yenileme penceresi (gün) — haftalık refresh job'u kullanır
     profile_window_days: int = Field(default=56, ge=7)
+    # B2'den gün özetlerken (backfill) DuckDB sınırları ve geçici klasör; Pi'de volume altında
+    # olmalı (konteyner kök diski küçük), iş bitince silinir
+    tmp_dir: str = Field(default="/var/lib/traffic-archive/tmp")
+    duckdb_memory_limit: str = Field(default="512MB")
+    duckdb_threads: int = Field(default=2, ge=1, le=16)
 
     @computed_field  # type: ignore[misc]
     @property

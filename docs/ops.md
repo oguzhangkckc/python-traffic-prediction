@@ -99,6 +99,7 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `archive_retry` | critical | Arşivlenmemiş bir saat 3'ten fazla denendi |
 | `disk` | warning (%80) / critical (%90) | Disk doluyor; mesajda veritabanı boyutu da yazar |
 | `predictions_stale` | warning | Lokasyon tahminleri 2 saattir üretilmiyor |
+| `predictions_degraded` | warning | Eşlemesi olan lokasyonlarda son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan (3 sa) eski; tahminler degraded üretiliyor. Mesaj etkilenen lokasyonları listeler (lokasyon başına ayrı alarm yok). Aşağıdaki "Canlı lokasyon verisi" bölümü |
 | `secret_expiry:<AD>` | warning (30 gün) / critical (7 gün) | Sırrın süresi doluyor |
 | `check_error:<kontrol>` | warning | İzleme kontrolünün kendisi hata verdi (worker logunda traceback) |
 | `calendar_package` | warning | `holidays` paketi gelecek yıl için Ramazan/Kurban Bayramı döndürmüyor ya da hiç yüklenemiyor. Aşağıdaki "Takvim" bölümü |
@@ -134,3 +135,38 @@ bayramlar `holidays` paketinden yıl yıl otomatik hesaplanır; CSV ya da yıll�
   günlerini istisna olarak gir. Paket ileri yılların bayramlarını "(tahmini)" olarak verir;
   Diyanet ilanı farklıysa yine istisnayla düzelt.
 
+## Canlı lokasyon verisi (TKM → saatlik ölçüm → tahmin)
+
+12 lokasyon modeli lag özelliklerini `traffic_measurements`'tan okur. Bu tablo canlıda TKM segment
+hızlarından doldurulur (`source='tkm_segment'`, `vehicle_count` boş). Lokasyon ↔ segment eşlemesi
+`traffic_locations.segment_ids` / `segment_bearing` / `mapping_updated_at` kolonlarındadır
+(migration 0017; eşlemesi olmayan lokasyonlar `/health`'te `unmapped_locations` altında görünür).
+
+| Job | Zaman (UTC) | Ne yapar |
+|---|---|---|
+| `aggregate_segment_bins` | :01/:16/:31/:46 | `segment_traffic` → `segment_traffic_15m` (son 2 bin) |
+| `materialize_location_measurements` | her saat :05 | Son 2 tam saat: segment başına 15 dk bin → segmentlerin ortalaması → saatin bin ortalaması. 2'den az geçerli bin olan saat yazılmaz. `csv_seed` satırlarının üzerine yazmaz |
+| `generate_predictions` | her saat :07 | :05'te yazılan saati lag olarak kullanır |
+| `backfill_location_measurements` | her saat :25 | Son 8 günde eksik saatleri sırayla `segment_traffic_15m` → bin deposu (`SEGFC_BINS_DIR`) → B2 ham arşivinden doldurur. Çalıştırma başına en fazla 1 gün B2'den |
+| `export_daily_segment_bins` | 00:40 | Depoda olmayan son günlerin 15 dk özetlerini bin deposuna yazar (backfill'in ve Faz 5 eğitiminin kaynağı) |
+| `location_startup_catchup` | worker açılışında (kuyruğa atılır) | 15 dk özet catch-up'ı (son bin'den, en fazla 24 sa) + son 48 saatin materialize'ı. Açılışı bloklamaz; logda `Açılış catch-up bitti: {...}` |
+
+**B2'den backfill:** yalnız `ARCHIVE_ENABLED=true` ve `ARCHIVE_B2_REMOTE` doluyken, günün bitişinden
+2 saat sonra denenir. Ham parquet'ler `SEGFC_TMP_DIR` altına iner (DuckDB `SEGFC_DUCKDB_MEMORY_LIMIT`,
+`SEGFC_DUCKDB_THREADS`), iş bitince klasör silinir. Redis'te `backfill:b2_tried:<YYYY-MM-DD>`:
+başarıda istatistik JSON'u (10 gün; o gün tekrar çekilmez), hatada `error:<Tür>` (6 saat sonra
+yeniden denenir).
+
+**Degraded mod:** son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan eskiyse (ya da hiç yoksa)
+tahmin seasonal fallback ile üretilir, güven 0.3, API yanıtında `degraded: true`. Tahminler artık
+hiçbir durumda lag olarak geri beslenmez. `predictions_degraded` alarmında ilk bakılacaklar:
+`materialize_location_measurements` / `aggregate_segment_bins` heartbeat'leri, `data_stale` alarmı,
+`segment_traffic_15m`'de ilgili segmentlerin son bin'i.
+
+Elle araçlar (backfill idempotent, rapor salt okunur):
+```bash
+# Bir aralığı elle doldur (B2 varsayılan kapalı; --b2-days N ile en fazla N gün)
+python -m src.scripts.backfill_location_measurements --from 2026-12-08 [--to 2026-12-16] [--b2-days 1]
+# TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur; Faz 5 yeniden eğitim kararı için)
+python -m src.scripts.source_diff_report --days 7
+```

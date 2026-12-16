@@ -25,6 +25,17 @@ class TrafficDirection(str, Enum):
     BOTH = "both"
 
 
+_BRIDGE_CODE_PREFIXES = ("FSM_", "D100_15TEMMUZ_")
+
+
+def location_direction(code: str) -> TrafficDirection:
+    """Lokasyon kodundan traffic_measurements.direction etiketi (seed_data ile aynı)."""
+    donus = code.endswith("_DONUS")
+    if code.startswith(_BRIDGE_CODE_PREFIXES):
+        return TrafficDirection.ANADOLU_TO_AVRUPA if donus else TrafficDirection.AVRUPA_TO_ANADOLU
+    return TrafficDirection.DONUS if donus else TrafficDirection.GIDIS
+
+
 class LocationType(str, Enum):
     """Trafik ölçüm noktası türü."""
     BRIDGE = "bridge"
@@ -50,6 +61,9 @@ class TrafficLocation(BaseModel):
     type: LocationType = LocationType.BRIDGE
     is_active: bool = True
     created_at: Optional[datetime] = None
+    segment_ids: Optional[list[int]] = None       # TKM segment eşlemesi; ilk eleman birincil
+    segment_bearing: Optional[float] = None
+    mapping_updated_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -106,6 +120,9 @@ class Prediction(BaseModel):
     model_name: str = Field(default="catboost", max_length=50)
     model_version: str = Field(default="1.0.0", max_length=50)
     features_used: Optional[dict] = None
+    # Son gerçek ölçüm PREDICTION_MAX_DATA_AGE_HOURS'tan eski → seasonal fallback (DB'ye yazılmaz;
+    # cache ve API yanıtında taşınır)
+    degraded: bool = False
 
     @field_validator("density_index", "confidence")
     @classmethod

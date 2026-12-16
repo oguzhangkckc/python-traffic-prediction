@@ -39,16 +39,23 @@ src/
     ensemble_model.py     # Weighted ensemble (LGB 50% + XGB 30% + RF 20%)
     model_factory.py      # Registry pattern: ModelFactory.create("lightgbm")
   services/         # Business logic orchestration
-    prediction_service.py  # Main prediction pipeline (recursive multi-horizon forecasting)
+    prediction_service.py  # Main prediction pipeline (recursive multi-horizon forecasting). Lag'ler yalnız
+                           #   traffic_measurements'tan; tahminler lag olarak geri beslenmez. Son gerçek ölçüm
+                           #   PREDICTION_MAX_DATA_AGE_HOURS'tan eskiyse degraded (seasonal fallback, güven 0.3)
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
     segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
-    segment_forecast_worker.py # Segment tahmini job fonksiyonları — HENÜZ BAĞLI DEĞİL (Faz 3/6)
+    segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins + export_daily_segment_bins
+                           #   bağlı (Faz 3a); tahmin/profil/doğrulama job'ları henüz bağlı değil (Faz 6)
+    location_measurements.py # TKM 15 dk bin → lokasyon saatlik ölçümü (source='tkm_segment'), eksik saat
+                           #   tespiti, 15m → bin deposu → B2 sırasıyla backfill (saf mantık + SQL)
+    location_worker.py     # materialize_location_measurements (:05), backfill_location_measurements (:25),
+                           #   location_startup_catchup (açılışta kuyruğa atılır; on_startup'ı bloklamaz)
     job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada;
                            #   her job with_heartbeat ile sarılı, max_silence alanı var)
     job_heartbeat.py       # job:last_ok/last_err:{ad} Redis kaydı (functools.wraps — ARQ adları korunur)
     monitor_worker.py      # monitor_system (5 dk) + daily_summary (06:00 UTC) job'ları, health durumu
     monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*,
-                           #   disk, predictions_stale, secret_expiry, calendar_package
+                           #   disk, predictions_stale, predictions_degraded, secret_expiry, calendar_package
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
@@ -64,14 +71,16 @@ src/
     notify/                # Bildirim: Telegram (birincil) + SMTP, AlertManager (tekrar bastırma,
                            #   düzelme mesajı; Redis alert:state:{key}), kanal yoksa no-op
   scripts/          # CLI tools
-    seed_data.py    # CSV -> TimescaleDB seeder
+    seed_data.py    # CSV -> TimescaleDB seeder (CSV saatleri Europe/Istanbul olarak yorumlanır)
+    backfill_location_measurements.py # Elle saatlik lokasyon ölçümü doldurma (job'la aynı mantık)
+    source_diff_report.py # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur)
     train_model.py  # Model training pipeline
 
 config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, TkmApi, Archive,
                     #                    SegmentForecast)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0016)
+migrations/         # Alembic migrations (0001→0017)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -162,11 +171,17 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 - `segment_geometry` verisi worker başlangıcında boşsa otomatik doldurulur
   (`_ensure_segment_geometry`), ardından lokasyon koordinatları segment orta
   noktalarına hizalanır.
+- Lokasyon ↔ TKM segment eşlemesi DB'de: `traffic_locations.segment_ids` (INTEGER[]),
+  `segment_bearing`, `mapping_updated_at` (migration 0017). Kodda sabit eşleme tablosu yok;
+  /locations ve /comparison bu kolonları okur.
+- Model özellikleri yerel saatle (Europe/Istanbul) hesaplanır: aware zaman damgaları
+  `feature_engineer.local_time` ile çevrilir, naive = yerel kabul edilir. asyncpg naive
+  datetime'ı process'in yerel saat dilimiyle timestamptz'ye çevirir; DB'ye naive zaman yazma.
 
 ## API Endpoints
 - `GET /api/v1/health` - Health check (DB/Redis + monitor_system'in Redis'e yazdığı
   `data_age_seconds`, `archive_backlog_hours`, `open_alerts`, `jobs`; veri 10 dk'dan eskiyse `degraded`)
-- `GET /api/v1/predictions/{location_code}` - Get predictions (all horizons)
+- `GET /api/v1/predictions/{location_code}` - Get predictions (all horizons; her tahminde `degraded: bool`)
 - `GET /api/v1/predictions/{location_code}/{horizon}h` - Specific horizon
 - `GET /api/v1/traffic/{location_code}` - Traffic measurements
 - `GET/POST /api/v1/admin/calendar-overrides`, `DELETE /api/v1/admin/calendar-overrides/{YYYY-MM-DD}` —
@@ -175,7 +190,8 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 
 ## Configuration
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
-- SEGFC_* (segment tahmini; Faz 0'da hiçbir job kullanmıyor) → `.env.example`
+- SEGFC_* (segment tahmini; BIN_MINUTES/BINS_DIR/TMP_DIR/DUCKDB_* Faz 3a job'larınca kullanılıyor) → `.env.example`
+- PREDICTION_MAX_DATA_AGE_HOURS=3 (bundan eski gerçek ölçümle tahmin degraded)
 - Takvim için env yok: tatiller `holidays` paketinden (sürüm constraints.txt'te sabit), istisnalar
   admin panelinden. `datasets_for_preprocessing/tr_holidays_official_and_religious.csv` yalnız
   notebook'lar ve eski-anlam testi için (imaja girmez)
@@ -241,7 +257,11 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
       healthchecks.io ping, /health genişletmesi, docs/ops.md
 - [x] Faz 2 — otomatik takvim: holiday_calendar paket tabanlı tek kaynak, calendar_overrides
       (migration 0016 + admin API/panel + saatlik cache), monitor calendar_package kontrolü
-- [ ] Faz 3–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
+- [x] Faz 3a — canlı veri: lokasyon eşlemesi DB'de (migration 0017), 15 dk özet + saatlik lokasyon
+      ölçümü + kendini tamamlayan backfill job'ları, tahmin-lag dalı kaldırıldı (degraded mod),
+      özellikler yerel saatle, predictions_degraded alarmı
+- [ ] Faz 3b — kalan 8 lokasyonun eşlemesi + sync_location_segments (3.3)
+- [ ] Faz 4–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

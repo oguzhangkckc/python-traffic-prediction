@@ -17,6 +17,7 @@ Her yeni job şu adımlarla eklenir:
 from __future__ import annotations
 import logging
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Any
@@ -44,6 +45,13 @@ from src.services.archive_worker import (
     backup_schema_metadata,
 )
 from src.services.calendar_worker import calendar_startup, refresh_calendar_overrides
+from src.services.location_worker import (
+    backfill_location_measurements,
+    enqueue_startup_catchup,
+    location_startup_catchup,
+    materialize_location_measurements,
+)
+from src.services.segment_forecast_worker import aggregate_segment_bins, export_daily_segment_bins
 from src.services.job_heartbeat import mark_worker_started, with_heartbeat
 from src.services.monitor_worker import daily_summary, monitor_system
 
@@ -92,11 +100,12 @@ _WEEKLY = timedelta(days=8)
 _JOBS = [
     _job(
         "Aktif lokasyonlar için çok adımlı trafik hız tahmini üretir (1-24h horizon).",
-        "Her saat başı (:00)",
+        # :05'te yazılan son saatlik ölçümü lag olarak görsün diye :07
+        "Her saat :07",
         generate_predictions,
         timedelta(hours=2),
         hour=set(range(24)),
-        minute=0,
+        minute=7,
     ),
     _job(
         "Open-Meteo'dan 24 saatlik hava durumu tahminini günceller.",
@@ -186,6 +195,37 @@ _JOBS = [
         timedelta(hours=3),
         minute=5,
     ),
+    # ── Lokasyon ölçümleri (TKM segmentlerinden) ──────────────────────────────
+    _job(
+        "segment_traffic → segment_traffic_15m: son 2 bin'in 15 dk medyan özeti (upsert).",
+        "Her 15 dakikada (:01, :16, :31, :46)",
+        aggregate_segment_bins,
+        timedelta(minutes=30),
+        minute={1, 16, 31, 46},
+    ),
+    _job(
+        "Eşlemeli lokasyonlar için son 2 tam saatin ölçümünü 15 dk bin'lerden üretir.",
+        "Her saat :05",
+        materialize_location_measurements,
+        timedelta(hours=3),
+        minute=5,
+    ),
+    _job(
+        "Son 8 günde eksik saatlik ölçümleri 15m → bin deposu → B2 (≤1 gün) ile tamamlar.",
+        "Her saat :25",
+        backfill_location_measurements,
+        timedelta(hours=3),
+        minute=25,
+        timeout=1800,
+    ),
+    _job(
+        "Depoda olmayan son günlerin 15 dk özetlerini bin deposuna (parquet) yazar.",
+        "Her gece 00:40",
+        export_daily_segment_bins,
+        _DAILY,
+        hour=0,
+        minute=40,
+    ),
 ]
 
 JOB_REGISTRY: dict[str, JobDefinition] = {job.name: job for job in _JOBS}
@@ -194,6 +234,7 @@ JOB_REGISTRY: dict[str, JobDefinition] = {job.name: job for job in _JOBS}
 async def _unified_startup(ctx: dict) -> None:
     from src.infrastructure.logging.setup import setup_logging
     setup_logging()
+    t0 = time.monotonic()
     await _monitoring_startup()
     await calendar_startup()
     try:
@@ -201,6 +242,8 @@ async def _unified_startup(ctx: dict) -> None:
         await _segment_startup(ctx)
     except Exception:
         logger.exception("Unified worker startup failed; continuing without startup tasks")
+    await enqueue_startup_catchup(ctx)
+    logger.info("Worker açılışı %.1fs sürdü; cron'lar başlıyor", time.monotonic() - t0)
 
 async def _monitoring_startup() -> None:
     from src.infrastructure.cache.redis_manager import get_redis
@@ -229,7 +272,7 @@ class UnifiedWorkerSettings:
     Çalıştırma: arq src.services.job_manager.UnifiedWorkerSettings
     """
 
-    functions = [job.fn for job in JOB_REGISTRY.values()]
+    functions = [job.fn for job in JOB_REGISTRY.values()] + [location_startup_catchup]
     cron_jobs = [job.cron_job for job in JOB_REGISTRY.values()]
     on_startup = _unified_startup
     on_shutdown = _unified_shutdown
@@ -245,7 +288,7 @@ class UnifiedWorkerSettings:
 
 # ── CLI: python -m src.services.job_manager ───────────────────────────────────
 def _print_jobs() -> None:
-    col_w = [26, 55, 40]
+    col_w = [34, 55, 40]
     header = f"{'JOB ADI':<{col_w[0]}}  {'AÇIKLAMA':<{col_w[1]}}  {'ZAMANLAMA'}"
     print(header)
     print("-" * (sum(col_w) + 4))

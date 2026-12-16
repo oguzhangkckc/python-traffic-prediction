@@ -32,6 +32,10 @@ class FakeRedis:
             self.ttl[key] = ex
         return True
 
+    async def exists(self, *keys: str) -> int:
+        self._check()
+        return sum(key in self.data for key in keys)
+
     async def mget(self, *keys: Any) -> list[str | None]:
         self._check()
         flat = list(keys[0]) if len(keys) == 1 and isinstance(keys[0], (list, tuple)) else list(keys)

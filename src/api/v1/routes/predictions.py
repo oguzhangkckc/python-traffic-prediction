@@ -5,13 +5,12 @@ Tahmin endpoint'leri.
 
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import get_prediction_repository, get_prediction_service, get_traffic_repository
-from src.api.v1.routes.traffic import LOCATION_SEGMENT_MAP as _LOCATION_SEGMENT_MAP
 from src.infrastructure.database.connection import get_db
 from src.core.entities.models import MAX_HORIZON_HOURS, MIN_HORIZON_HOURS
 from src.core.exceptions import InsufficientDataError, ModelNotTrainedError
@@ -20,6 +19,12 @@ from src.infrastructure.cache.redis_manager import CacheManager, get_cache_manag
 from src.services.prediction_service import PredictionService
 
 router = APIRouter()
+
+CacheDep = Annotated[CacheManager, Depends(get_cache_manager)]
+PredictionServiceDep = Annotated[PredictionService, Depends(get_prediction_service)]
+TrafficRepoDep = Annotated[ITrafficRepository, Depends(get_traffic_repository)]
+PredictionRepoDep = Annotated[IPredictionRepository, Depends(get_prediction_repository)]
+DbSession = Annotated[AsyncSession, Depends(get_db)]
 
 
 class PredictionOut(BaseModel):
@@ -31,6 +36,7 @@ class PredictionOut(BaseModel):
     confidence: float
     model_name: str
     cached: bool = False
+    degraded: bool = False
 
 
 ALL_HORIZONS: list[int] = list(range(MIN_HORIZON_HOURS, MAX_HORIZON_HOURS + 1))
@@ -56,17 +62,16 @@ def _validate_horizon(horizon: int | None) -> None:
 )
 async def get_predictions(
     location_code: str,
-    horizon: Optional[int] = Query(
-        default=None,
+    cache: CacheDep,
+    prediction_service: PredictionServiceDep,
+    horizon: Annotated[Optional[int], Query(
         description=(
             f"Saat cinsinden tahmin ufku ({MIN_HORIZON_HOURS}-{MAX_HORIZON_HOURS}). "
             "Boş bırakırsanız hepsi gelir."
         ),
         ge=MIN_HORIZON_HOURS,
         le=MAX_HORIZON_HOURS,
-    ),
-    cache: CacheManager = Depends(get_cache_manager),
-    prediction_service: PredictionService = Depends(get_prediction_service),
+    )] = None,
 ) -> list[PredictionOut]:
     """
     Belirli bir lokasyon (ör: FSM_AVRUPA) için tahmin sonuçlarını döner.
@@ -106,9 +111,10 @@ async def get_predictions(
                     confidence=fp.confidence,
                     model_name=fp.model_name,
                     cached=False,
+                    degraded=fp.degraded,
                 ))
         except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+            raise HTTPException(status_code=404, detail=str(e)) from e
         except InsufficientDataError as e:
             raise HTTPException(
                 status_code=409,
@@ -116,11 +122,11 @@ async def get_predictions(
                     f"Prediction unavailable for '{location_code}' because "
                     "this location does not have enough historical traffic data yet."
                 ),
-            )
+            ) from e
         except ModelNotTrainedError as e:
-            raise HTTPException(status_code=503, detail=str(e))
+            raise HTTPException(status_code=503, detail=str(e)) from e
         except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+            raise HTTPException(status_code=500, detail=str(e)) from e
 
     # Sonuçları zamana göre sırala (1h, 2h, 3h...)
     return sorted(results, key=lambda x: x.horizon_hours)
@@ -134,8 +140,8 @@ async def get_predictions(
 async def get_prediction_for_horizon(
     location_code: str,
     horizon_hours: int,
-    cache: CacheManager = Depends(get_cache_manager),
-    prediction_service: PredictionService = Depends(get_prediction_service),
+    cache: CacheDep,
+    prediction_service: PredictionServiceDep,
 ) -> PredictionOut:
     """Belirli bir zaman dilimi (ör: önümüzdeki 6. saat) için son tahmini hızlıca getir."""
     
@@ -170,9 +176,6 @@ class ComparisonOut(BaseModel):
     predicted: list[ComparisonPoint]
 
 
-# location_code → segment_id eşlemesi traffic.py'de tanımlı; yukarıda import edildi.
-
-
 @router.get(
     "/predictions/{location_code}/comparison",
     response_model=ComparisonOut,
@@ -180,9 +183,9 @@ class ComparisonOut(BaseModel):
 )
 async def get_comparison(
     location_code: str,
-    traffic_repo: ITrafficRepository = Depends(get_traffic_repository),
-    prediction_repo: IPredictionRepository = Depends(get_prediction_repository),
-    session: AsyncSession = Depends(get_db),
+    traffic_repo: TrafficRepoDep,
+    prediction_repo: PredictionRepoDep,
+    session: DbSession,
 ) -> ComparisonOut:
     now = datetime.now(timezone.utc)
     start = now - timedelta(hours=24)
@@ -191,17 +194,17 @@ async def get_comparison(
     if not location or not location.id:
         raise HTTPException(status_code=404, detail=f"Location '{location_code}' not found.")
 
-    # segment_traffic'ten saatlik ortalama hız çek
-    segment_id = _LOCATION_SEGMENT_MAP.get(location_code)
+    # segment_traffic'ten saatlik ortalama hız çek (eşleme traffic_locations.segment_ids'te)
+    segment_ids = list(location.segment_ids or [])
     actual: list[ComparisonPoint] = []
-    if segment_id is not None:
+    if segment_ids:
         rows = await session.execute(
             text("""
                 SELECT
                     date_trunc('hour', collected_at + interval '15 minutes') AS hour,
                     AVG(speed_kmh)                                           AS avg_speed
                 FROM segment_traffic
-                WHERE segment_id = :sid
+                WHERE segment_id = ANY(:sids)
                   AND collected_at >= :start
                   AND collected_at <  :end
                   AND (
@@ -211,7 +214,7 @@ async def get_comparison(
                 GROUP BY 1
                 ORDER BY 1
             """),
-            {"sid": segment_id, "start": start, "end": now},
+            {"sids": segment_ids, "start": start, "end": now},
         )
         for row in rows:
             if row.avg_speed is not None:

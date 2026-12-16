@@ -197,11 +197,11 @@ async def _align_locations_to_segments() -> None:
     olduğu için geometri dolduktan sonra burada tekrar çalıştırılır."""
     from sqlalchemy import text
     from src.infrastructure.database.connection import AsyncSessionLocal
-    from src.infrastructure.database.location_alignment import alignment_statements
+    from src.infrastructure.database.location_alignment import alignment_statements, bearing_statement
 
     async with AsyncSessionLocal() as session:
         try:
-            for stmt in alignment_statements():
+            for stmt in [*alignment_statements(), bearing_statement()]:
                 await session.execute(text(stmt))
             await session.commit()
             logger.info("Lokasyon koordinatları segment orta noktalarına hizalandı")

@@ -15,6 +15,7 @@ from src.services.monitor_checks import (
     check_disk,
     check_job_heartbeat,
     check_predictions,
+    check_predictions_degraded,
     check_secret_expiry,
     check_tkm_frozen,
     check_tkm_schema,
@@ -254,3 +255,16 @@ def test_calendar_package_unavailable_warns():
     result = check_calendar_package(2027, False, {}, EXPECTED_BAYRAMS)
     assert result.level is Level.WARNING and "yüklenemedi" in result.detail
 
+
+
+def test_predictions_degraded_lists_only_stale_locations():
+    max_age = timedelta(hours=3)
+    assert check_predictions_degraded({}, max_age).level is None
+    assert check_predictions_degraded({"A": timedelta(hours=3)}, max_age).level is None
+    result = check_predictions_degraded(
+        {"B": timedelta(hours=3, minutes=1), "A": None, "C": timedelta(minutes=50)}, max_age,
+    )
+    assert result.key == "predictions_degraded"
+    assert result.level is Level.WARNING
+    assert result.detail.startswith("2 lokasyonda son gerçek ölçüm 3 saatten eski: A (hiç ölçüm yok), B (3.0 sa).")
+    assert "C" not in result.detail.split(":")[1]
