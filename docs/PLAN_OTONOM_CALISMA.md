@@ -741,6 +741,8 @@ açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runboo
      - Hiç başarısı olmayan job (yeni kurulum) için başlangıç noktası gerekiyordu.
      - Worker uzun süre kapalı kalıp açıldığında eski `last_ok` yüzünden 11 job aynı anda
        critical olmasın; o kesintiyi `data_stale` zaten raporluyor.
+     - *Review E1 ile daraltıldı:* bu kural artık yalnız başarısızlık kaydı yokken geçerli;
+       aşağıda "Review düzeltmeleri".
   2. **`tkm_frozen`, `data_stale` açıkken bastırılır.** Toplama durunca `Date` de değişmez; aynı
      arıza için iki alarm gitmesin.
   3. **Arşiv birikmesi yalnız `archive_state`'ten hesaplanıyor.** En eski arşivlenmemiş saat =
@@ -970,3 +972,109 @@ açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runboo
      diske taşınırsa ayrıca izlenmeli.
   8. Frontend'deki sağlık göstergesi veri 10 dk'dan eskiyse artık "degraded" gösterecek
      (bilinçli).
+
+#### Review düzeltmeleri
+Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te düzeltildi.
+
+- **E1 — Seyrek job'ların başarısızlığı worker yeniden başlatmalarıyla maskeleniyordu.**
+  - `src/services/job_heartbeat.py`:
+    - Başarısızlıkta `job:failing_since:{ad}` SET NX ile yazılıyor (ilk başarısızlık zamanı,
+      aynı 30 gün TTL), başarıda siliniyor.
+    - Başarısızlık sürdükçe TTL tazeleniyor (`EXPIRE`); zaman değişmiyor. Böylece 30 günden uzun
+      süren başarısızlıkta referans sıfırlanmıyor.
+    - `read_heartbeats` artık `JobHeartbeat(last_ok, last_err, failing_since)` döndürüyor.
+  - `monitor_checks.check_job_heartbeat`:
+    - `failing_since` varsa sessizlik `worker_started`'a bakılmadan ölçülüyor: referans
+      `last_ok`, o yoksa `failing_since`.
+    - `failing_since` yoksa eski kural (`max(last_ok, worker_started)`) aynen geçerli; uzun
+      kesinti sonrası açılışta toplu alarm üretmeme korunuyor.
+  - Testler:
+    - `test_failing_weekly_job_not_masked_by_frequent_restarts`: reviewer senaryosu (son
+      başarı 1 Aralık, 8 Aralık'ta başarısız, son açılış kontrolden 1 saat önce). 9., 12. ve
+      15. günde warning, 17. ve 20. günde critical.
+    - `test_failing_job_without_any_success_alarms_despite_restarts`: hiç başarısı yok,
+      açılış 3 dk önce. Başarısızlığın 9. dakikasında alarm yok, 12. dakikada warning,
+      21. dakikada critical.
+    - `test_heartbeat_grace_after_worker_restart`: başarısızlık kaydı olmadan uzun kesinti
+      sonrası açılışta alarm yok.
+    - `test_failing_since_keeps_first_failure_and_clears_on_success` ve
+      `test_wrapper_sets_and_clears_failing_since`: NX ilk zamanı koruyor; başarı anahtarı
+      siliyor.
+    - `test_failing_weekly_job_alerts_across_worker_restarts`: Redis → `run_monitor` uçtan
+      uca; deploy 1 saat önce, son başarı 9 gün önce, başarısızlık 2 gün önce → warning.
+- **E2 — İletilemeyen alarmlar sessiz kalıyordu.**
+  - `src/services/monitor_worker.py`: `failing` artık iki durumda doğru.
+    - Açık bir critical alarm var.
+    - Açık bir alarmın `last_sent`'i None ve `first_seen`'i 30 dk'dan eski
+      (`undelivered_alerts`).
+  - Bu durumda ping `POST <url>/fail` olarak gidiyor. Gövde (`healthcheck_failure_reason`)
+    UTF-8 güvenli kesilerek en fazla 1 KB: `Açık critical alarm: <başlıklar>` ve/veya
+    `N alarm iletilemedi: <anahtarlar>`.
+  - İletilemeyen alarmlar ayrıca ERROR olarak loglanıyor. Normal ping GET olarak kaldı.
+    `NoopNotifier` True döndüğü için kanal yokken bu durum oluşmuyor.
+  - Testler:
+    - `test_undelivered_alert_fails_ping_after_30_min_then_recovers`: kanal sürekli False.
+      0. dakikada normal ping. 35. dakikada gövde `1 alarm iletilemedi: predictions_stale`
+      ve alarm her turda yeniden denendi. 40. dakikada kanal düzelince alarm iletildi ve
+      ping normale döndü.
+    - `test_noop_channel_is_not_undelivered`.
+    - `test_failure_reason_is_clipped_to_1kb`.
+    - `test_healthcheck_ping_ok_and_fail`: critical başlığı gövdede.
+    - `test_ping_healthcheck_url_and_errors`: GET/POST yöntemleri, `/fail` URL'si, gövde
+      baytları.
+- **3 — E-posta kimlik bilgisi açık metin gitmesin.** `src/infrastructure/notify/email.py`:
+  kullanıcı tanımlıyken bağlantı şifreli değilse (465 değil ve sunucu STARTTLS sunmuyorsa)
+  `login` yapılmıyor, mesaj gönderilmiyor, ERROR loglanıp False dönülüyor.
+  - Kimlik bilgisi yoksa düz relay'e gönderim aynen çalışıyor.
+  - Testler: `test_email_refuses_login_without_tls` (login/gönderim yok, şifre logda yok),
+    `test_email_without_credentials_may_send_plain`, `test_email_ssl_port_logs_in_without_starttls`.
+- **4 — `tkm:counts`'a yalnız kaydedilen turlar giriyor.** `src/services/tkm_metrics.py`: zset'e
+  ekleme, budama ve TTL `saved=True` koşulunda. `tkm:last_count` / `tkm:last_skipped` her turda
+  yazılmaya devam ediyor; böylece boş yanıt `tkm_schema` kuralına yine görünür. Test:
+  `test_unsaved_collection_does_not_refresh_last_collected` artık boş turun sayım serisine
+  girmediğini de denetliyor.
+- **Belgeler:** `docs/ops.md`:
+  - healthchecks.io davranışı (POST `/fail` + sebep; iletilemeyen alarm; e-posta bildirimini de
+    açık tutma önerisi);
+  - `job_stale` satırı (`failing_since` kuralı);
+  - e-posta TLS şartı.
+
+  `.env.example`: `HEALTHCHECK_PING_URL` ve `NOTIFY_SMTP_*` açıklamaları.
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  tests/unit/test_archive_uploader.py ....                                 [  3%]
+  tests/unit/test_health.py ......                                         [  8%]
+  tests/unit/test_job_heartbeat.py ...............                         [ 20%]
+  tests/unit/test_migrate.py ...                                           [ 22%]
+  tests/unit/test_monitor_checks.py ................................       [ 49%]
+  tests/unit/test_monitor_worker.py ..................                     [ 63%]
+  tests/unit/test_notify.py ............................                   [ 86%]
+  tests/unit/test_segment_forecast.py ..........                           [ 95%]
+  tests/unit/test_segment_worker_signals.py ......                         [100%]
+  ======================== 122 passed, 1 warning in 6.32s ========================
+  ```
+  107 → 122 (+15 review testi). Uyarı öncekiyle aynı (TestClient deprecation).
+  ```
+  $ REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/integration -m integration -q   # dev DB 5433 + Redis 6380
+  tests/integration/test_monitor_integration.py ..                         [100%]
+  ============================== 2 passed in 0.87s ===============================
+  $ ruff check --select F,E9,B <Faz 1'de yeni/değişen 25 .py dosyası>
+  All checks passed!
+  ```
+- **Job adları korunuyor:** `python -m src.services.job_manager` çıktısının ilk 11 satırı Faz 1
+  öncesindeki çıktıyla `diff` ile birebir aynı ("ilk 11 satır Faz 1 öncesiyle aynı"). Tüm çıktı
+  ilk PR'daki Faz 1 çıktısıyla da birebir aynı ("Faz 1 PR çıktısıyla birebir aynı").
+  ARQ'nun gördüğü adlar:
+  ```
+  ['cron:generate_predictions', 'cron:collect_weather', 'cron:collect_segment_traffic',
+   'cron:sync_tunnel_segments', 'cron:sync_segment_geometry', 'cron:archive_segment_traffic',
+   'cron:cleanup_archived_data', 'cron:write_daily_manifest', 'cron:backup_schema_metadata',
+   'cron:monitor_system', 'cron:daily_summary']
+  ```
+- **Canlı koşu:** E2 için canlı worker koşusu tekrarlanmadı. Davranış sahte saatle birim
+  testlerinde (30 dk eşiği, POST gövdesi, kanal düzelince dönüş) ve `_ping_healthcheck`'in HTTP
+  isteği `httpx.MockTransport` ile doğrulandı. Entegrasyon testleri dev DB + Redis 6380'de koştu;
+  container'lar sonra durduruldu.
+- **Canlıya alırken ek:** healthchecks.io check'inde Telegram entegrasyonunun yanında **e-posta
+  bildirimini de açık tut**. Telegram'ın kendisi bozulduğunda (E2) haber oradan gelir.

@@ -21,6 +21,10 @@ Alarm kuralları:
 - Seviye yükselirse (warning → critical) beklemeden gönderilir.
 - Koşul düzelince "✅ Düzeldi: … (süre: X dk)" gelir ve alarm kapanır.
 - Telegram geçici olarak ulaşılamazsa alarm bir sonraki turda (5 dk sonra) yeniden denenir.
+  Bir alarm 30 dk boyunca hiçbir kanala iletilemezse (token iptal, bot silinmiş…) healthchecks.io
+  "down" olur ve e-postasında hangi alarmların iletilemediği yazar (aşağıda).
+- E-posta kanalı kullanıcı/şifre ile yalnız şifreli bağlantıda (465/SSL ya da STARTTLS) oturum
+  açar; sunucu STARTTLS sunmuyorsa mesaj gönderilmez ve logda hata görünür.
 - Bildirim kanalı tanımlı değilse sistem hatasız çalışır; alarmlar yalnızca loglanır.
 
 ## Tek seferlik kurulum
@@ -55,9 +59,16 @@ Alarm kuralları:
    ```
 5. Worker'ı yeniden başlat; healthchecks.io panelinde 5 dk içinde "up" görünmeli.
 
-Davranış: her monitor turunda GET atılır; açık bir `critical` alarm varken `<url>/fail` atılır
-(healthchecks.io "down" gösterir). Pi kapanırsa / worker ölürse ping kesilir ve 15 dk
-toleranstan sonra healthchecks.io Telegram'a haber verir.
+Davranış: her monitor turunda `<url>`'ye GET atılır. Şu iki durumda bunun yerine `<url>/fail`'e
+POST atılır (healthchecks.io "down" gösterir) ve gövdede kısa sebep olur (en fazla 1 KB;
+healthchecks.io bunu bildiriminde gösterir):
+- açık bir `critical` alarm var → `Açık critical alarm: <başlıklar>`;
+- bir alarm üretildi ama 30 dk'dır hiçbir kanala iletilemedi → `N alarm iletilemedi: <anahtarlar>`.
+  Bildirim kanalı hiç tanımlı değilse (no-op) bu durum oluşmaz.
+
+Pi kapanırsa / worker ölürse ping kesilir ve 15 dk toleranstan sonra healthchecks.io Telegram'a
+haber verir. Telegram'ın kendisi bozulduğunda da haber alabilmek için healthchecks.io'da e-posta
+bildirimini de açık tut.
 
 ### 3. UptimeRobot (site + SSL)
 1. https://uptimerobot.com → ücretsiz hesap → **Add New Monitor**.
@@ -82,7 +93,7 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `data_stale` | critical | `segment_traffic`'e 10 dk'dır yeni kayıt yok. Worker logu (`collect_segment_traffic`), TKM erişimi, DB |
 | `tkm_frozen` | warning | TKM cevap veriyor ama `Date` alanı 20 dk'dır değişmiyor (kaynak donmuş) |
 | `tkm_schema` | critical | Kayıt sayısı son 24 saatin medyanının yarısının altında ya da parse edilemeyen kayıt > %5 (API formatı değişmiş olabilir) |
-| `job_stale:<job>` | warning / critical | Job `max_silence` süresince başarıyla bitmedi (2 katında critical). `job:last_err:<job>` son hatayı tutar |
+| `job_stale:<job>` | warning / critical | Job `max_silence` süresince başarıyla bitmedi (2 katında critical). `job:last_err:<job>` son hatayı, `job:failing_since:<job>` ilk başarısızlığı tutar. Job başarısız oluyorsa sessizlik son başarıdan ölçülür, worker yeniden başlatmaları sıfırlamaz; başarısızlık kaydı yokken (ör. uzun kesinti sonrası açılış) worker açılışından ölçülür |
 | `archive_failed` | warning | `archive_state`'te `failed` saat var |
 | `archive_backlog` | warning (6 sa) / critical (72 sa) | En eski arşivlenmemiş saat çok geride. rclone/B2 erişimi |
 | `archive_retry` | critical | Arşivlenmemiş bir saat 3'ten fazla denendi |
