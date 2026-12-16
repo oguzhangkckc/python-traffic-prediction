@@ -23,7 +23,7 @@ from sqlalchemy import (
     CheckConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.infrastructure.database.connection import Base
@@ -46,6 +46,9 @@ class LocationDB(Base):
     type: Mapped[str] = mapped_column(String(50), server_default="bridge")
     is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    segment_ids: Mapped[Optional[list[int]]] = mapped_column(ARRAY(Integer), nullable=True)
+    segment_bearing: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
+    mapping_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # İlişkiler (Relationships)
     measurements = relationship("TrafficMeasurementDB", back_populates="location")
