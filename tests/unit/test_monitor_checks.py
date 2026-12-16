@@ -93,8 +93,47 @@ def test_heartbeat_never_succeeded_uses_worker_start():
 
 
 def test_heartbeat_grace_after_worker_restart():
-    # Worker 3 gün kapalıydı ve yeni açıldı: eski last_ok yüzünden anında alarm üretme.
+    # Worker 3 gün kapalıydı ve yeni açıldı, başarısızlık kaydı yok: eski last_ok yüzünden
+    # anında alarm üretme.
     assert check_job_heartbeat("j", SILENCE, ago(days=3), None, ago(minutes=2), NOW).level is None
+    assert check_job_heartbeat(
+        "j", SILENCE, ago(days=3), None, ago(minutes=2), NOW, failing_since=None
+    ).level is None
+
+
+WEEKLY = timedelta(days=8)
+DEC = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)  # haftalık job'un son başarısı
+
+
+@pytest.mark.parametrize(
+    ("day", "level"),
+    [(9, Level.WARNING), (12, Level.WARNING), (15, Level.WARNING), (17, Level.CRITICAL), (20, Level.CRITICAL)],
+)
+def test_failing_weekly_job_not_masked_by_frequent_restarts(day, level):
+    # Review senaryosu: son başarı 1 Aralık, 8 Aralık'ta başarısız, worker her ≤3 günde bir
+    # yeniden başlıyor (son açılış kontrolden 1 saat önce).
+    now = datetime(2026, 12, day, 12, 0, tzinfo=timezone.utc)
+    failing_since = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+    result = check_job_heartbeat(
+        "sync_segment_geometry", WEEKLY, DEC, failing_since, now - timedelta(hours=1), now,
+        failing_since=failing_since,
+    )
+    assert result.level is level
+    assert "son başarı 01.12.2026" in result.detail
+
+
+def test_failing_job_without_any_success_alarms_despite_restarts():
+    failing_since = ago(minutes=12)
+    result = check_job_heartbeat(
+        "j", SILENCE, None, ago(minutes=1), ago(minutes=3), NOW, failing_since=failing_since
+    )
+    assert result.level is Level.WARNING and "hiç başarı kaydı yok" in result.detail
+    assert check_job_heartbeat(
+        "j", SILENCE, None, ago(minutes=1), ago(minutes=3), NOW, failing_since=ago(minutes=21)
+    ).level is Level.CRITICAL
+    assert check_job_heartbeat(
+        "j", SILENCE, None, ago(minutes=1), ago(minutes=3), NOW, failing_since=ago(minutes=9)
+    ).level is None
 
 
 def _archive(failed=0, retry=0, oldest_unfinished=None, last_archived=None):

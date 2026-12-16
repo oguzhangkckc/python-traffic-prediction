@@ -1,8 +1,9 @@
 """Job sağlık kaydı: her job çalışmasının sonucunu Redis'e yazar.
 
-  job:last_ok:{name}   {"at": ISO, "duration_s": float}
-  job:last_err:{name}  {"at": ISO, "duration_s": float, "error": str}
-  worker:started_at    ISO — hiç başarı kaydı olmayan job'ların sessizlik hesabı için
+  job:last_ok:{name}        {"at": ISO, "duration_s": float}
+  job:last_err:{name}       {"at": ISO, "duration_s": float, "error": str}
+  job:failing_since:{name}  ISO — ilk başarısızlık (NX); başarıda silinir
+  worker:started_at         ISO — başarısızlık kaydı olmayan job'ların sessizlik hesabı için
 
 Job, başarısızlığı exception fırlatarak ya da açıkça False dönerek bildirir.
 """
@@ -15,12 +16,13 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 logger = logging.getLogger(__name__)
 
 LAST_OK_KEY = "job:last_ok:{}"
 LAST_ERR_KEY = "job:last_err:{}"
+FAILING_SINCE_KEY = "job:failing_since:{}"
 WORKER_STARTED_KEY = "worker:started_at"
 # En seyrek job haftalık (max_silence 8 gün); kayıt bunun iki katından uzun yaşamalı.
 HEARTBEAT_TTL_SECONDS = 30 * 24 * 3600
@@ -48,12 +50,18 @@ async def record_job_result(
     error: str | None = None,
     now: datetime | None = None,
 ) -> None:
-    payload: dict[str, Any] = {"at": (now or _now()).isoformat(), "duration_s": round(duration_s, 2)}
+    at = (now or _now()).isoformat()
+    payload: dict[str, Any] = {"at": at, "duration_s": round(duration_s, 2)}
+    failing_key = FAILING_SINCE_KEY.format(name)
     if ok:
         await redis.set(LAST_OK_KEY.format(name), json.dumps(payload), ex=HEARTBEAT_TTL_SECONDS)
+        await redis.delete(failing_key)
     else:
         payload["error"] = (error or "")[:_MAX_ERROR_CHARS]
         await redis.set(LAST_ERR_KEY.format(name), json.dumps(payload), ex=HEARTBEAT_TTL_SECONDS)
+        await redis.set(failing_key, at, ex=HEARTBEAT_TTL_SECONDS, nx=True)
+        # Başarısızlık sürdükçe kayıt yaşasın; ilk başarısızlık zamanı (NX) değişmez.
+        await redis.expire(failing_key, HEARTBEAT_TTL_SECONDS)
 
 
 async def _safe_record(name: str, ok: bool, duration_s: float, error: str | None) -> None:
@@ -89,6 +97,19 @@ async def mark_worker_started(redis: Any, now: datetime | None = None) -> None:
     await redis.set(WORKER_STARTED_KEY, (now or _now()).isoformat(), ex=HEARTBEAT_TTL_SECONDS)
 
 
+class JobHeartbeat(NamedTuple):
+    last_ok: datetime | None
+    last_err: datetime | None
+    failing_since: datetime | None
+
+
+def _parse_iso(raw: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(raw) if raw else None
+    except ValueError:
+        return None
+
+
 def _parse_at(raw: str | None) -> datetime | None:
     if not raw:
         return None
@@ -98,22 +119,17 @@ def _parse_at(raw: str | None) -> datetime | None:
         return None
 
 
-async def read_heartbeats(
-    redis: Any, names: list[str]
-) -> dict[str, tuple[datetime | None, datetime | None]]:
-    """name → (son başarı, son hata)."""
+async def read_heartbeats(redis: Any, names: list[str]) -> dict[str, JobHeartbeat]:
     if not names:
         return {}
     ok_raw = await redis.mget([LAST_OK_KEY.format(n) for n in names])
     err_raw = await redis.mget([LAST_ERR_KEY.format(n) for n in names])
+    failing_raw = await redis.mget([FAILING_SINCE_KEY.format(n) for n in names])
     return {
-        n: (_parse_at(ok), _parse_at(err)) for n, ok, err in zip(names, ok_raw, err_raw, strict=True)
+        n: JobHeartbeat(_parse_at(ok), _parse_at(err), _parse_iso(failing))
+        for n, ok, err, failing in zip(names, ok_raw, err_raw, failing_raw, strict=True)
     }
 
 
 async def read_worker_started(redis: Any) -> datetime | None:
-    raw = await redis.get(WORKER_STARTED_KEY)
-    try:
-        return datetime.fromisoformat(raw) if raw else None
-    except ValueError:
-        return None
+    return _parse_iso(await redis.get(WORKER_STARTED_KEY))

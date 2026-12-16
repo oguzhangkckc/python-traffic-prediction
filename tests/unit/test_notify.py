@@ -331,3 +331,36 @@ async def test_email_failure_returns_false_without_secret(monkeypatch, caplog):
     notifier = EmailNotifier("smtp.test", 587, "a@x.test", ["b@x.test"], "u", "hunter2")
     assert not await notifier.send("m")
     assert "hunter2" not in caplog.text
+
+
+async def test_email_refuses_login_without_tls(monkeypatch, caplog):
+    class Plain(_FakeSMTP):
+        def has_extn(self, name):
+            return False
+
+    _FakeSMTP.instances.clear()
+    monkeypatch.setattr("smtplib.SMTP", Plain)
+    notifier = EmailNotifier("smtp.test", 25, "a@x.test", ["b@x.test"], "u", "hunter2")
+    assert not await notifier.send("m")
+    calls = _FakeSMTP.instances[0].calls
+    assert not any(isinstance(c, tuple) and c[0] in ("login", "send") for c in calls)
+    assert "STARTTLS sunmuyor" in caplog.text and "hunter2" not in caplog.text
+
+
+async def test_email_without_credentials_may_send_plain(monkeypatch):
+    class Plain(_FakeSMTP):
+        def has_extn(self, name):
+            return False
+
+    _FakeSMTP.instances.clear()
+    monkeypatch.setattr("smtplib.SMTP", Plain)
+    assert await EmailNotifier("relay.test", 25, "a@x.test", ["b@x.test"]).send("m")
+    assert any(isinstance(c, tuple) and c[0] == "send" for c in _FakeSMTP.instances[0].calls)
+
+
+async def test_email_ssl_port_logs_in_without_starttls(monkeypatch):
+    _FakeSMTP.instances.clear()
+    monkeypatch.setattr("smtplib.SMTP_SSL", _FakeSMTP)
+    assert await EmailNotifier("smtp.test", 465, "a@x.test", ["b@x.test"], "u", "p").send("m")
+    calls = _FakeSMTP.instances[0].calls
+    assert ("login", "u") in calls and "starttls" not in calls

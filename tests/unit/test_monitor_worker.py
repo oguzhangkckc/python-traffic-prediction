@@ -11,6 +11,7 @@ import pytest
 
 from config.settings import NotifySettings
 from src.infrastructure.notify.alerts import AlertManager
+from src.infrastructure.notify.base import NoopNotifier
 from src.services import monitor_worker
 from src.services.job_heartbeat import mark_worker_started, record_job_result
 from src.services.monitor_checks import ArchiveStats
@@ -30,7 +31,7 @@ class World:
         self.archive: ArchiveStats | Exception = ArchiveStats(0, 0, None, NOW - timedelta(hours=2))
         self.disk: float | None = 40.0
         self.secrets: dict[str, str] = {}
-        self.pings: list[tuple[str, bool]] = []
+        self.pings: list[tuple[str, str | None]] = []
 
     @staticmethod
     def _value(value):
@@ -55,8 +56,8 @@ def world(monkeypatch) -> World:
     async def archive():
         return w._value(w.archive)
 
-    async def ping(url, failing):
-        w.pings.append((url, failing))
+    async def ping(url, failure_reason):
+        w.pings.append((url, failure_reason))
 
     monkeypatch.setattr(monitor_worker, "latest_collected_at", latest)
     monkeypatch.setattr(monitor_worker, "latest_prediction_at", prediction)
@@ -175,7 +176,75 @@ async def test_healthcheck_ping_ok_and_fail(world, fake_redis, notifier):
     await _run(fake_redis, notifier, settings=settings)
     world.latest = NOW - timedelta(minutes=30)
     await _run(fake_redis, notifier, settings=settings)
-    assert world.pings == [("https://hc.test/abc", False), ("https://hc.test/abc", True)]
+    assert world.pings[0] == ("https://hc.test/abc", None)
+    url, reason = world.pings[1]
+    assert url == "https://hc.test/abc"
+    assert reason.startswith("Açık critical alarm: ") and "Canlı veri toplanmıyor" in reason
+
+
+async def _keep_fresh(redis, world, t: datetime) -> None:
+    """t anında toplama sağlıklı: veri, heartbeat ve TKM Date taze."""
+    world.latest = t - timedelta(minutes=1)
+    await record_job_result(redis, "collect_segment_traffic", True, 3.0, now=t - timedelta(minutes=1))
+    await record_collection(redis, 12000, 0, t, now=t - timedelta(minutes=1))
+
+
+async def test_undelivered_alert_fails_ping_after_30_min_then_recovers(world, fake_redis, notifier_cls):
+    await _healthy_redis(fake_redis)
+    world.prediction = NOW - timedelta(hours=3)  # yalnız predictions_stale (warning)
+    broken = notifier_cls(result=False)
+    settings = _settings(ping_url="https://hc.test/abc")
+
+    await _run(fake_redis, broken, settings=settings)
+    assert world.pings[-1] == ("https://hc.test/abc", None)  # henüz 30 dk olmadı
+
+    later = NOW + timedelta(minutes=35)
+    await _keep_fresh(fake_redis, world, later)
+    await _run(fake_redis, broken, settings=settings, now=later)
+    url, reason = world.pings[-1]
+    assert reason == "1 alarm iletilemedi: predictions_stale"
+    assert len(broken.sent) == 2  # her turda yeniden denendi
+
+    broken.result = True  # kanal düzeldi
+    recovered = NOW + timedelta(minutes=40)
+    await _keep_fresh(fake_redis, world, recovered)
+    await _run(fake_redis, broken, settings=settings, now=recovered)
+    assert broken.sent[-1].startswith("⚠️ WARNING: Lokasyon tahminleri üretilmiyor")
+    assert world.pings[-1] == ("https://hc.test/abc", None)
+
+
+async def test_noop_channel_is_not_undelivered(world, fake_redis):
+    await _healthy_redis(fake_redis)
+    world.prediction = NOW - timedelta(hours=3)
+    settings = _settings(ping_url="https://hc.test/abc")
+    for minutes in (0, 35):
+        t = NOW + timedelta(minutes=minutes)
+        await _keep_fresh(fake_redis, world, t)
+        alerts = AlertManager(fake_redis, NoopNotifier(), clock=lambda t=t: t)
+        await monitor_worker.run_monitor(fake_redis, settings, alerts, t, SILENCES)
+    assert world.pings == [("https://hc.test/abc", None), ("https://hc.test/abc", None)]
+
+
+def test_failure_reason_is_clipped_to_1kb():
+    open_alerts = {
+        f"k{i}": {"level": "critical", "title": "Çok uzun başlık " * 10, "last_sent": "x"}
+        for i in range(20)
+    }
+    reason = monitor_worker.healthcheck_failure_reason(open_alerts, [f"k{i}" for i in range(20)])
+    assert len(reason.encode("utf-8")) <= monitor_worker.PING_BODY_MAX_BYTES
+    assert reason.endswith("…")
+    assert monitor_worker.healthcheck_failure_reason({"w": {"level": "warning", "title": "t"}}, []) is None
+
+
+async def test_failing_weekly_job_alerts_across_worker_restarts(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    weekly = {"sync_segment_geometry": timedelta(days=8)}
+    await record_job_result(fake_redis, "sync_segment_geometry", True, 9.0, now=NOW - timedelta(days=9))
+    await record_job_result(fake_redis, "sync_segment_geometry", False, 9.0, "x", now=NOW - timedelta(days=2))
+    await mark_worker_started(fake_redis, NOW - timedelta(hours=1))  # yakın zamanda deploy
+    alerts = AlertManager(fake_redis, notifier, clock=lambda: NOW)
+    await monitor_worker.run_monitor(fake_redis, _settings(), alerts, NOW, weekly)
+    assert any(m.startswith("⚠️ WARNING: Job sessiz: sync_segment_geometry") for m in notifier.sent)
 
 
 async def test_no_ping_without_url(world, fake_redis, notifier):
@@ -188,7 +257,7 @@ async def test_ping_healthcheck_url_and_errors(monkeypatch, caplog):
     seen = []
 
     def handler(request):
-        seen.append(str(request.url))
+        seen.append((request.method, str(request.url), request.content))
         if request.url.path.endswith("/fail"):
             raise httpx.ConnectError("down", request=request)
         return httpx.Response(200)
@@ -198,9 +267,12 @@ async def test_ping_healthcheck_url_and_errors(monkeypatch, caplog):
         monitor_worker.httpx, "AsyncClient",
         lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
     )
-    await monitor_worker._ping_healthcheck("https://hc.test/abc/", failing=False)
-    await monitor_worker._ping_healthcheck("https://hc.test/abc", failing=True)
-    assert seen == ["https://hc.test/abc", "https://hc.test/abc/fail"]
+    await monitor_worker._ping_healthcheck("https://hc.test/abc/", None)
+    await monitor_worker._ping_healthcheck("https://hc.test/abc", "1 alarm iletilemedi: disk")
+    assert seen == [
+        ("GET", "https://hc.test/abc", b""),
+        ("POST", "https://hc.test/abc/fail", "1 alarm iletilemedi: disk".encode()),
+    ]
     assert "ConnectError" in caplog.text
 
 

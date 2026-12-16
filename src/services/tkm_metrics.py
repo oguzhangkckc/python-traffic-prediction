@@ -1,8 +1,8 @@
-"""collect_segment_traffic'in her başarılı turda Redis'e yazdığı TKM metrikleri.
+"""collect_segment_traffic'in her turda Redis'e yazdığı TKM metrikleri.
 
   tkm:last_count / tkm:last_skipped   son turda parse edilen / atlanan kayıt
   tkm:last_collected_at               son başarılı kaydın zamanı (health data_age)
-  tkm:counts                          zset, son 24 saatin kayıt sayıları (skor=epoch)
+  tkm:counts                          zset, son 24 saatte kaydedilen turların kayıt sayıları
   tkm:data_date / tkm:data_date_changed_at   API'nin Date alanı ve en son değiştiği an
 """
 
@@ -37,10 +37,11 @@ async def record_collection(
     await redis.set(LAST_COUNT_KEY, count, ex=TTL_SECONDS)
     await redis.set(LAST_SKIPPED_KEY, skipped, ex=TTL_SECONDS)
     if saved:
+        # Yalnız kaydedilen turlar: boş yanıtlar kapsama oranını şişirip medyanı düşürmesin.
         await redis.set(LAST_COLLECTED_KEY, now.isoformat(), ex=TTL_SECONDS)
-    await redis.zadd(COUNTS_KEY, {f"{epoch:.0f}:{count}": epoch})
-    await redis.zremrangebyscore(COUNTS_KEY, "-inf", epoch - WINDOW.total_seconds())
-    await redis.expire(COUNTS_KEY, TTL_SECONDS)
+        await redis.zadd(COUNTS_KEY, {f"{epoch:.0f}:{count}": epoch})
+        await redis.zremrangebyscore(COUNTS_KEY, "-inf", epoch - WINDOW.total_seconds())
+        await redis.expire(COUNTS_KEY, TTL_SECONDS)
 
     current = data_date.isoformat() if data_date else None
     previous = await redis.get(DATA_DATE_KEY)

@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 
 STATUS_KEY = "monitor:status"
 STATUS_TTL_SECONDS = 3600
+# Üretilip hiçbir kanala ulaştırılamayan alarm bu süreden eskiyse dış ping /fail'e gider.
+UNDELIVERED_AFTER = timedelta(minutes=30)
+PING_BODY_MAX_BYTES = 1024
 ARCHIVE_TABLE = "segment_traffic"
 
 _ARCHIVE_STATS_SQL = text("""
@@ -113,11 +116,45 @@ def _alert_manager(redis: Any, settings: Any) -> Any:
     )
 
 
-async def _ping_healthcheck(url: str, failing: bool) -> None:
-    target = url.rstrip("/") + ("/fail" if failing else "")
+def undelivered_alerts(open_alerts: dict[str, dict], now: datetime) -> list[str]:
+    """Hiç iletilemeyen (last_sent=None) ve UNDELIVERED_AFTER'dan eski alarmlar."""
+    keys = []
+    for key, state in open_alerts.items():
+        first_seen = _parse_dt(state.get("first_seen"))
+        if state.get("last_sent") is None and first_seen and now - first_seen > UNDELIVERED_AFTER:
+            keys.append(key)
+    return sorted(keys)
+
+
+def _clip_bytes(text: str, limit: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[: limit - 3].decode("utf-8", errors="ignore") + "…"
+
+
+def healthcheck_failure_reason(open_alerts: dict[str, dict], undelivered: list[str]) -> str | None:
+    """/fail gövdesi (healthchecks.io e-postasında görünür); sorun yoksa None."""
+    critical = sorted(
+        state.get("title", key) for key, state in open_alerts.items()
+        if state.get("level") == Level.CRITICAL.value
+    )
+    parts = []
+    if critical:
+        parts.append("Açık critical alarm: " + "; ".join(critical))
+    if undelivered:
+        parts.append(f"{len(undelivered)} alarm iletilemedi: " + ", ".join(undelivered))
+    return _clip_bytes("\n".join(parts), PING_BODY_MAX_BYTES) if parts else None
+
+
+async def _ping_healthcheck(url: str, failure_reason: str | None) -> None:
+    base = url.rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(target)
+            if failure_reason is None:
+                resp = await client.get(base)
+            else:
+                resp = await client.post(base + "/fail", content=failure_reason.encode("utf-8"))
         if resp.status_code >= 400:
             logger.warning("healthcheck ping HTTP %d", resp.status_code)
     except httpx.HTTPError as exc:
@@ -184,9 +221,11 @@ async def run_checks(
         started = await read_worker_started(redis)
         jobs = {}
         for name, max_silence in silences.items():
-            last_ok, last_err = beats[name]
-            results.append(check_job_heartbeat(name, max_silence, last_ok, last_err, started, now))
-            jobs[name] = last_ok.isoformat() if last_ok else None
+            beat = beats[name]
+            results.append(check_job_heartbeat(
+                name, max_silence, beat.last_ok, beat.last_err, started, now, beat.failing_since
+            ))
+            jobs[name] = beat.last_ok.isoformat() if beat.last_ok else None
         status["jobs"] = jobs
 
     async def archive() -> None:
@@ -249,9 +288,16 @@ async def run_monitor(
     status["open_alert_keys"] = sorted(open_alerts)
     await redis.set(STATUS_KEY, json.dumps(status), ex=STATUS_TTL_SECONDS)
 
+    undelivered = undelivered_alerts(open_alerts, now)
+    if undelivered:
+        logger.error(
+            "monitor_system: %d alarm hiçbir kanala iletilemedi: %s", len(undelivered), undelivered
+        )
     if settings.monitor.healthcheck_ping_url:
-        failing = any(s.get("level") == Level.CRITICAL.value for s in open_alerts.values())
-        await _ping_healthcheck(settings.monitor.healthcheck_ping_url, failing)
+        await _ping_healthcheck(
+            settings.monitor.healthcheck_ping_url,
+            healthcheck_failure_reason(open_alerts, undelivered),
+        )
 
     errors = [r.key for r in results if r.key.startswith("check_error:") and r.level]
     logger.info(

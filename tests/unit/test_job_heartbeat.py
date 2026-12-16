@@ -9,6 +9,7 @@ import pytest
 
 from src.services import job_heartbeat
 from src.services.job_heartbeat import (
+    FAILING_SINCE_KEY,
     LAST_ERR_KEY,
     LAST_OK_KEY,
     mark_worker_started,
@@ -102,8 +103,34 @@ async def test_read_heartbeats_and_worker_start(fake_redis):
     await job_heartbeat.record_job_result(fake_redis, "a", False, 1.0, "e", now=NOW + timedelta(minutes=1))
     await mark_worker_started(fake_redis, NOW)
     beats = await read_heartbeats(fake_redis, ["a", "b"])
-    assert beats == {"a": (NOW, NOW + timedelta(minutes=1)), "b": (None, None)}
+    assert beats == {
+        "a": (NOW, NOW + timedelta(minutes=1), NOW + timedelta(minutes=1)),
+        "b": (None, None, None),
+    }
+    assert beats["a"].failing_since == NOW + timedelta(minutes=1)
     assert await read_worker_started(fake_redis) == NOW
+
+
+async def test_failing_since_keeps_first_failure_and_clears_on_success(fake_redis):
+    key = FAILING_SINCE_KEY.format("a")
+    await job_heartbeat.record_job_result(fake_redis, "a", False, 1.0, "e1", now=NOW)
+    await job_heartbeat.record_job_result(fake_redis, "a", False, 1.0, "e2", now=NOW + timedelta(days=2))
+    assert fake_redis.data[key] == NOW.isoformat()  # NX: ilk başarısızlık korunur
+    assert fake_redis.ttl[key] == job_heartbeat.HEARTBEAT_TTL_SECONDS
+    await job_heartbeat.record_job_result(fake_redis, "a", True, 1.0, now=NOW + timedelta(days=3))
+    assert key not in fake_redis.data
+    assert (await read_heartbeats(fake_redis, ["a"]))["a"].failing_since is None
+
+
+async def test_wrapper_sets_and_clears_failing_since(hb_redis):
+    key = FAILING_SINCE_KEY.format("sample_job")
+    await with_heartbeat(sample_job)({}, False)
+    first = hb_redis.data[key]
+    with pytest.raises(RuntimeError):
+        await with_heartbeat(sample_job)({}, RuntimeError("x"))
+    assert hb_redis.data[key] == first
+    await with_heartbeat(sample_job)({}, "ok")
+    assert key not in hb_redis.data
 
 
 # ── JOB_REGISTRY ──────────────────────────────────────────────────────────────
@@ -168,4 +195,7 @@ async def test_unsaved_collection_does_not_refresh_last_collected(fake_redis):
     await record_collection(fake_redis, 12000, 0, None, now=NOW)
     await record_collection(fake_redis, 0, 0, None, now=NOW + timedelta(minutes=5), saved=False)
     assert fake_redis.data[LAST_COLLECTED_KEY] == NOW.isoformat()
-    assert (await read_snapshot(fake_redis, NOW + timedelta(minutes=5))).last_count == 0
+    snapshot = await read_snapshot(fake_redis, NOW + timedelta(minutes=5))
+    assert snapshot.last_count == 0
+    # Boş tur kapsama/medyan serisine girmez
+    assert snapshot.counts_24h == [12000]

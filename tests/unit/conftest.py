@@ -23,8 +23,10 @@ class FakeRedis:
         value = self.data.get(key)
         return value if isinstance(value, str) else None
 
-    async def set(self, key: str, value: Any, ex: int | None = None) -> bool:
+    async def set(self, key: str, value: Any, ex: int | None = None, nx: bool = False) -> bool | None:
         self._check()
+        if nx and key in self.data:
+            return None
         self.data[key] = str(value)
         if ex is not None:
             self.ttl[key] = ex

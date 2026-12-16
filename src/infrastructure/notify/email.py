@@ -12,6 +12,10 @@ from src.infrastructure.notify.base import Notifier
 logger = logging.getLogger(__name__)
 
 
+class _InsecureConnectionError(Exception):
+    """Kimlik bilgisi var ama bağlantı şifreli değil."""
+
+
 class EmailNotifier(Notifier):
     name = "email"
 
@@ -37,6 +41,13 @@ class EmailNotifier(Notifier):
         try:
             await asyncio.to_thread(self._send_sync, text)
             return True
+        except _InsecureConnectionError:
+            logger.error(
+                "e-posta gönderilmedi: %s:%d STARTTLS sunmuyor; kimlik bilgisi şifresiz "
+                "bağlantıda gönderilmez (465/SSL ya da STARTTLS destekleyen sunucu kullanın)",
+                self._host, self._port,
+            )
+            return False
         except Exception as exc:
             logger.error("e-posta gönderilemedi: %s", type(exc).__name__)
             return False
@@ -53,11 +64,15 @@ class EmailNotifier(Notifier):
         else:
             smtp = smtplib.SMTP(self._host, self._port, timeout=self._timeout)
         with smtp:
-            if self._port != 465:
+            encrypted = self._port == 465
+            if not encrypted:
                 smtp.ehlo()
                 if smtp.has_extn("starttls"):
                     smtp.starttls()
                     smtp.ehlo()
+                    encrypted = True
             if self._user:
+                if not encrypted:
+                    raise _InsecureConnectionError
                 smtp.login(self._user, self._password or "")
             smtp.send_message(msg)

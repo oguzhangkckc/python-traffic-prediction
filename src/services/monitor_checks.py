@@ -97,21 +97,28 @@ def check_job_heartbeat(
     last_err: datetime | None,
     worker_started: datetime | None,
     now: datetime,
+    failing_since: datetime | None = None,
 ) -> CheckResult:
     key, title = f"job_stale:{name}", f"Job sessiz: {name}"
-    # Worker uzun süre kapalı kaldıysa açılışta job'lara çalışma fırsatı tanınır
-    # (o kesintiyi data_stale zaten raporladı).
-    candidates = [t for t in (last_ok, worker_started) if t is not None]
-    if not candidates:
-        return _ok(key, title)
-    reference = max(candidates)
+    if failing_since is not None:
+        # Job başarısız oluyor: worker yeniden başlatmaları sessizliği sıfırlamasın.
+        reference = last_ok or failing_since
+    else:
+        # Başarısızlık kaydı yoksa (ör. worker uzun süre kapalıydı) açılışta job'lara
+        # çalışma fırsatı tanınır; o kesintiyi data_stale zaten raporladı.
+        candidates = [t for t in (last_ok, worker_started) if t is not None]
+        if not candidates:
+            return _ok(key, title)
+        reference = max(candidates)
     silence = now - reference
     if silence <= max_silence:
         return _ok(key, title)
-    since = (
-        f"son başarı {istanbul_time(last_ok)}" if reference == last_ok
-        else f"worker {istanbul_time(reference)} açıldığından beri başarı yok"
-    )
+    if reference == last_ok:
+        since = f"son başarı {istanbul_time(reference)}"
+    elif reference == failing_since:
+        since = f"{istanbul_time(reference)}'den beri başarısız, hiç başarı kaydı yok"
+    else:
+        since = f"worker {istanbul_time(reference)} açıldığından beri başarı yok"
     err = f"; son hata {istanbul_time(last_err)}" if last_err and (not last_ok or last_err > last_ok) else ""
     level = Level.CRITICAL if silence > 2 * max_silence else Level.WARNING
     return CheckResult(
