@@ -1356,3 +1356,29 @@ html, body, #root {
   font-size: 0.9rem;
 }
 .comparison-status.error { color: #f87171; }
+
+/* ── Admin: takvim istisnaları ────────────────────────────────────────────── */
+.admin-calendar {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  overflow: auto;
+}
+
+.admin-calendar-help {
+  margin: 0;
+  font-size: 0.83rem;
+  color: #94a3b8;
+  max-width: 760px;
+}
+
+.admin-calendar-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.admin-calendar-form .admin-field { width: 180px; }
+.admin-calendar-form .admin-calendar-note { width: 320px; }

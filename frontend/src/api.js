@@ -94,3 +94,18 @@ export async function adminGetTable(tableName, { page = 1, pageSize = 50, sortCo
   if (sortCol) params.set('sort_col', sortCol);
   return adminFetch(`${BASE}/admin/${tableName}?${params}`);
 }
+
+export async function adminListCalendarOverrides() {
+  return adminFetch(`${BASE}/admin/calendar-overrides`);
+}
+
+export async function adminSaveCalendarOverride({ date, kind, note }) {
+  return adminFetch(`${BASE}/admin/calendar-overrides`, {
+    method: 'POST',
+    body: JSON.stringify({ date, kind, note: note || null }),
+  });
+}
+
+export async function adminDeleteCalendarOverride(date) {
+  return adminFetch(`${BASE}/admin/calendar-overrides/${date}`, { method: 'DELETE' });
+}

@@ -5,12 +5,13 @@ Veritabanı tabloları ile Python objeleri arasındaki köprü.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -222,5 +223,25 @@ class SegmentForecastMetricDB(Base):
     jam_recall: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     persistence_mae_kmh: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+
+
+class CalendarOverrideDB(Base):
+    """Elle girilen takvim istisnaları; holidays paketine göre önceliklidir.
+
+    Okuma senkron takvim fonksiyonlarından değil, holiday_calendar.refresh_calendar_overrides()
+    ile process içi cache'e yapılır.
+    """
+
+    __tablename__ = "calendar_overrides"
+    __table_args__ = (
+        CheckConstraint("kind IN ('holiday', 'half_day', 'workday')", name="ck_calendar_overrides_kind"),
+    )
+
+    date: Mapped[date] = mapped_column(Date, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )

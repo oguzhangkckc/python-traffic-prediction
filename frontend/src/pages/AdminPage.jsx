@@ -1,8 +1,10 @@
 /* eslint-disable react/prop-types */
 import { useState, useEffect, useCallback } from 'react'
 import { adminListTables, adminGetTable } from '../api'
+import CalendarOverrides from '../components/CalendarOverrides'
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200]
+const CALENDAR_VIEW = '__calendar_overrides__'
 
 function formatCell(val) {
   if (val === null || val === undefined) return <span className="admin-null">NULL</span>
@@ -108,6 +110,12 @@ export default function AdminPage({ onLogout }) {
     loadTable(name, 1, pageSize, null, 'desc')
   }
 
+  function selectCalendar() {
+    setSelected(CALENDAR_VIEW)
+    setData(null)
+    setError('')
+  }
+
   function handleSort(col) {
     const nextDir = sortCol === col && sortDir === 'desc' ? 'asc' : 'desc'
     setSortCol(col)
@@ -125,6 +133,7 @@ export default function AdminPage({ onLogout }) {
   }
 
   const selectedMeta = tables.find(t => t.name === selected)
+  const isCalendar = selected === CALENDAR_VIEW
 
   return (
     <div className="admin-layout">
@@ -152,6 +161,18 @@ export default function AdminPage({ onLogout }) {
             ))}
           </ul>
         )}
+
+        <div className="admin-sidebar-header">
+          <span className="admin-sidebar-title">Ayarlar</span>
+        </div>
+        <ul className="admin-table-list">
+          <li
+            className={`admin-table-item ${isCalendar ? 'active' : ''}`}
+            onClick={selectCalendar}
+          >
+            <span className="admin-table-item-name">Takvim istisnaları</span>
+          </li>
+        </ul>
       </aside>
 
       {/* ── Main content ── */}
@@ -159,7 +180,12 @@ export default function AdminPage({ onLogout }) {
         {/* Content header */}
         <div className="admin-content-header">
           <div className="admin-content-title">
-            {selected ? (
+            {isCalendar ? (
+              <>
+                <span className="admin-table-name">Takvim istisnaları</span>
+                <span className="admin-table-tech-name">calendar_overrides</span>
+              </>
+            ) : selected ? (
               <>
                 <span className="admin-table-name">{selectedMeta?.display_name || selected}</span>
                 <span className="admin-table-tech-name">{selected}</span>
@@ -187,6 +213,8 @@ export default function AdminPage({ onLogout }) {
             <div>Sol menüden bir tablo seçin</div>
           </div>
         )}
+
+        {isCalendar && <CalendarOverrides onUnauthorized={handleLogout} />}
 
         {/* Loading skeleton */}
         {loading && (
