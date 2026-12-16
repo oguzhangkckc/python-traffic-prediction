@@ -3,10 +3,12 @@ Takvim yardımcıları: yerel saat dilimi, gün tipi, resmi/dini tatiller.
 
 İstanbul 2016'dan beri sabit UTC+3 (yaz saati yok). Yine de zoneinfo kullanıyoruz.
 
-Tatiller her yıl için OTOMATİK hesaplanır (`holidays` paketi; dini bayramlar Hicri
-takvimden). Arife günleri bayramların ilk gününden bir önceki gün olarak türetilir.
-Paket yoksa 2025-2027 için gömülü liste kullanılır. Ek tatil / köprü günleri için
-SEGFC_EXTRA_HOLIDAYS="2026-12-31,2027-01-02" gibi bir liste verilebilir.
+Tatil bilgisinin tek kaynağı src/data/preprocessors/holiday_calendar.py (holidays paketi +
+calendar_overrides istisnaları). Burada segment modelinin anlamı korunur:
+  holiday  = resmi tatil (istisnalar dahil) — profil için pazar sayılır
+  half_day = arife ve 28 Ekim (tam gün tatil olanlar hariç)
+Ek tatil / köprü günleri için SEGFC_EXTRA_HOLIDAYS="2026-12-31,2027-01-02" gibi bir liste
+verilebilir (admin panelindeki takvim istisnaları tercih edilmeli).
 """
 
 from __future__ import annotations
@@ -18,80 +20,52 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
+from src.data.preprocessors import holiday_calendar as hc
+
 LOCAL_TZ = "Europe/Istanbul"
-
-# Diyanet / Resmi Gazete tarihleri (holidays==0.111 paketi ile çapraz kontrol edildi)
-_OFFICIAL_HOLIDAYS: dict[int, list[str]] = {
-    2025: [
-        "2025-01-01", "2025-03-30", "2025-03-31", "2025-04-01", "2025-04-23",
-        "2025-05-01", "2025-05-19", "2025-06-06", "2025-06-07", "2025-06-08",
-        "2025-06-09", "2025-07-15", "2025-08-30", "2025-10-29",
-    ],
-    2026: [
-        "2026-01-01", "2026-03-20", "2026-03-21", "2026-03-22", "2026-04-23",
-        "2026-05-01", "2026-05-19", "2026-05-27", "2026-05-28", "2026-05-29",
-        "2026-05-30", "2026-07-15", "2026-08-30", "2026-10-29",
-    ],
-    2027: [
-        "2027-01-01", "2027-03-09", "2027-03-10", "2027-03-11", "2027-04-23",
-        "2027-05-01", "2027-05-16", "2027-05-17", "2027-05-18", "2027-05-19",
-        "2027-07-15", "2027-08-30", "2027-10-29",
-    ],
-}
-
-# Yarım gün tatiller (arife + 28 Ekim öğleden sonra)
-_HALF_DAYS: dict[int, list[str]] = {
-    2025: ["2025-03-29", "2025-06-05", "2025-10-28"],
-    2026: ["2026-03-19", "2026-05-26", "2026-10-28"],
-    2027: ["2027-03-08", "2027-05-15", "2027-10-28"],
-}
+_FIRST_YEAR = 2024
 
 
-def _auto_holidays() -> tuple[set[date], set[date]] | None:
-    """holidays paketiyle (2024 → bu yıl+2) resmi tatiller ve arifeler."""
-    try:
-        import holidays as _hol
-    except ImportError:
-        return None
-    this_year = date.today().year
-    years = range(2024, this_year + 3)
-    tr = _hol.Turkey(years=years)
-    full = set(tr.keys())
+def _extra_holidays(raw: str) -> frozenset[date]:
+    return frozenset(date.fromisoformat(t.strip()) for t in raw.split(",") if t.strip())
+
+
+def _day_flags(d: date, extra: frozenset[date]) -> tuple[bool, bool]:
+    holiday = d in extra or hc.is_official_holiday(d)
+    return holiday, (not holiday) and hc.is_half_day(d)
+
+
+def _year_range() -> range:
+    return range(_FIRST_YEAR, date.today().year + 3)
+
+
+@lru_cache(maxsize=4)
+def _sets(overrides_version: int, extra_raw: str, years: range) -> tuple[frozenset[date], frozenset[date]]:
+    extra = _extra_holidays(extra_raw)
+    hol: set[date] = set(extra)
     half: set[date] = set()
     for y in years:
-        half.add(date(y, 10, 28))  # 29 Ekim arifesi (yarım gün)
-        for name in ("Ramazan Bayramı", "Kurban Bayramı"):
-            firsts = sorted(d for d, n in tr.items() if d.year == y and name in n)
-            if firsts:
-                half.add(firsts[0] - timedelta(days=1))
-    return full, half
+        d, end = date(y, 1, 1), date(y, 12, 31)
+        while d <= end:
+            is_hol, is_half = _day_flags(d, extra)
+            if is_hol:
+                hol.add(d)
+            elif is_half:
+                half.add(d)
+            d += timedelta(days=1)
+    return frozenset(hol), frozenset(half)
 
 
-@lru_cache(maxsize=1)
-def _holiday_sets() -> tuple[frozenset[date], frozenset[date]]:
-    full = {date.fromisoformat(d) for ds in _OFFICIAL_HOLIDAYS.values() for d in ds}
-    half = {date.fromisoformat(d) for ds in _HALF_DAYS.values() for d in ds}
-    auto = _auto_holidays()
-    if auto is not None:
-        full |= auto[0]
-        half |= auto[1]
-    return frozenset(full), frozenset(half - full)
+def _current_sets() -> tuple[frozenset[date], frozenset[date]]:
+    return _sets(hc.overrides_version(), os.getenv("SEGFC_EXTRA_HOLIDAYS", ""), _year_range())
 
 
-@lru_cache(maxsize=1)
 def holiday_dates() -> frozenset[date]:
-    days = set(_holiday_sets()[0])
-    extra = os.getenv("SEGFC_EXTRA_HOLIDAYS", "")
-    for token in extra.split(","):
-        token = token.strip()
-        if token:
-            days.add(date.fromisoformat(token))
-    return frozenset(days)
+    return _current_sets()[0]
 
 
-@lru_cache(maxsize=1)
 def half_day_dates() -> frozenset[date]:
-    return _holiday_sets()[1]
+    return _current_sets()[1]
 
 
 def covered_years() -> set[int]:
@@ -123,10 +97,10 @@ def calendar_arrays(bin_starts_utc: pd.DatetimeIndex, bin_minutes: int) -> dict[
     dow_raw = local.dayofweek.to_numpy().astype(np.int8)
 
     local_dates = local.date
-    hol_set = holiday_dates()
-    half_set = half_day_dates()
-    holiday = np.fromiter((d in hol_set for d in local_dates), dtype=np.int8, count=len(local_dates))
-    half_day = np.fromiter((d in half_set for d in local_dates), dtype=np.int8, count=len(local_dates))
+    extra = _extra_holidays(os.getenv("SEGFC_EXTRA_HOLIDAYS", ""))
+    flags = {d: _day_flags(d, extra) for d in set(local_dates)}
+    holiday = np.fromiter((flags[d][0] for d in local_dates), dtype=np.int8, count=len(local_dates))
+    half_day = np.fromiter((flags[d][1] for d in local_dates), dtype=np.int8, count=len(local_dates))
 
     dow = np.where(holiday == 1, 6, dow_raw).astype(np.int8)
     daytype = np.where(dow == 6, DAYTYPE_SUNDAY, np.where(dow == 5, DAYTYPE_SATURDAY, DAYTYPE_WEEKDAY)).astype(np.int8)

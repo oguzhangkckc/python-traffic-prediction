@@ -20,7 +20,6 @@ import argparse
 import logging
 import sys
 from dataclasses import dataclass
-from datetime import timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -107,19 +106,11 @@ def fetch_weather(lat: float, lon: float, start_date: str, end_date: str) -> pd.
 
 
 def build_holiday_dates(min_year: int, max_year: int) -> set:
-    """Türkiye resmi + dini bayram + arife tarih kümesi."""
-    import holidays  # late import — sadece preprocessing'de gerekli
-    from datetime import timedelta as _td
+    """TATİL=1 günleri (resmi tatil ∪ Ramazan/Kurban arifesi) — canlı tahminle aynı kaynak."""
+    from src.data.preprocessors.holiday_calendar import is_holiday
 
-    dates = set()
-    for d, name in holidays.Turkey(years=range(min_year, max_year + 1)).items():
-        d = pd.to_datetime(d).normalize()
-        dates.add(d)
-        name = str(name)
-        is_religious = ("Ramazan Bayramı" in name) or ("Kurban Bayramı" in name)
-        if is_religious:
-            dates.add((d - _td(days=1)).normalize())  # arife
-    return dates
+    days = pd.date_range(f"{min_year}-01-01", f"{max_year}-12-31", freq="D")
+    return {d for d in days if is_holiday(d.date())}
 
 
 def preprocess_one(spec: LocationSpec, raw_df: pd.DataFrame, holidays_set: set, output_dir: Path) -> Path:

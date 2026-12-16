@@ -10,6 +10,7 @@ from src.infrastructure.notify.base import Level
 from src.services.monitor_checks import (
     ArchiveStats,
     check_archive,
+    check_calendar_package,
     check_data_freshness,
     check_disk,
     check_job_heartbeat,
@@ -231,3 +232,25 @@ def test_secret_expiry_boundaries():
         "secret_expiry:C": Level.CRITICAL,  # 7 gün
         "secret_expiry:D": Level.WARNING,   # 8 gün
     }
+
+
+EXPECTED_BAYRAMS = ("Ramazan Bayramı", "Kurban Bayramı")
+
+
+def test_calendar_package_ok():
+    bayrams = {"Ramazan Bayramı": (date(2027, 3, 9),), "Kurban Bayramı": (date(2027, 5, 16),)}
+    result = check_calendar_package(2027, True, bayrams, EXPECTED_BAYRAMS)
+    assert result.key == "calendar_package" and result.level is None
+
+
+def test_calendar_package_missing_bayram_warns():
+    result = check_calendar_package(2027, True, {"Ramazan Bayramı": (date(2027, 3, 9),)}, EXPECTED_BAYRAMS)
+    assert result.level is Level.WARNING
+    assert result.title == "holidays paketi güncellenmeli"
+    assert "2027" in result.detail and "Kurban Bayramı" in result.detail
+
+
+def test_calendar_package_unavailable_warns():
+    result = check_calendar_package(2027, False, {}, EXPECTED_BAYRAMS)
+    assert result.level is Level.WARNING and "yüklenemedi" in result.detail
+

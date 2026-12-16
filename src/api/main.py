@@ -4,7 +4,8 @@ FastAPI Ana Uygulama — Istanbul Trafik Tahmin API'si
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 import structlog
 from fastapi import FastAPI
@@ -15,11 +16,29 @@ from fastapi.responses import JSONResponse
 
 from config.settings import get_settings
 from src.api.v1.routes import health, predictions, traffic, segments, admin
+from src.data.preprocessors.holiday_calendar import refresh_calendar_overrides
 from src.infrastructure.cache.redis_manager import close_redis, get_redis
-from src.infrastructure.database.connection import check_db_connection
 
 settings = get_settings()
 logger = structlog.get_logger()
+
+
+CALENDAR_REFRESH_SECONDS = 3600
+CALENDAR_REFRESH_TIMEOUT_SECONDS = 15
+
+
+async def _refresh_calendar() -> None:
+    try:
+        await asyncio.wait_for(refresh_calendar_overrides(), CALENDAR_REFRESH_TIMEOUT_SECONDS)
+    except Exception as exc:
+        # Tablo yoksa/DB düşmüşse takvim istisnasız (ya da son yüklenen istisnalarla) çalışır.
+        logger.warning("Takvim istisnaları yüklenemedi", error=type(exc).__name__)
+
+
+async def _calendar_refresh_loop() -> None:
+    while True:
+        await asyncio.sleep(CALENDAR_REFRESH_SECONDS)
+        await _refresh_calendar()
 
 
 # --- Lifespan (startup / shutdown) ---
@@ -29,8 +48,13 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     logger.info("Istanbul Traffic Prediction API starting up...",
                 env=settings.app.app_env, version=settings.app.app_version)
     await get_redis()
+    await _refresh_calendar()
+    calendar_task = asyncio.create_task(_calendar_refresh_loop())
     logger.info("Services initialized (ARQ worker runs as separate process)")
     yield
+    calendar_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await calendar_task
     await close_redis()
     logger.info("API shutting down")
 
@@ -56,7 +80,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.app.cors_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
 

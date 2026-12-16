@@ -101,6 +101,36 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `predictions_stale` | warning | Lokasyon tahminleri 2 saattir üretilmiyor |
 | `secret_expiry:<AD>` | warning (30 gün) / critical (7 gün) | Sırrın süresi doluyor |
 | `check_error:<kontrol>` | warning | İzleme kontrolünün kendisi hata verdi (worker logunda traceback) |
+| `calendar_package` | warning | `holidays` paketi gelecek yıl için Ramazan/Kurban Bayramı döndürmüyor ya da hiç yüklenemiyor. Aşağıdaki "Takvim" bölümü |
 
 Açık alarmları görmek: `curl -s https://traffic.oguzhangokcekoca.com/api/v1/health` →
 `open_alerts`; ayrıntı için Redis'te `alert:state:*` anahtarları.
+
+## Takvim (tatiller ve istisnalar)
+
+Tatillerin tek kaynağı `src/data/preprocessors/holiday_calendar.py`. Resmi tatiller ve dini
+bayramlar `holidays` paketinden yıl yıl otomatik hesaplanır; CSV ya da yıllık bakım gerekmez.
+
+- **TATİL özelliği** (12 lokasyon modeli) = resmi tatil ∪ Ramazan/Kurban arifesi. 28 Ekim yarım
+  gündür ama TATİL sayılmaz (modeller böyle eğitildi).
+- **Elle istisna:** hükümetin sonradan ilan ettiği köprü günü / idari izin ya da paketin yanlış
+  tahmin ettiği bayram günü için admin paneli → sol menü **Ayarlar → Takvim istisnaları**.
+  Tür: `holiday` (tam gün tatil), `half_day` (yarım gün), `workday` (paket tatil dese de iş günü).
+  Aynı tarihe yeniden kayıt mevcut istisnayı günceller.
+  - API'de kayıt/silme anında geçerli olur; worker'da en geç bir saat içinde
+    (`refresh_calendar_overrides` job'u, her saat :05) ya da worker yeniden başlayınca.
+  - Aynı işlem API ile (JWT `POST /api/v1/admin/login`'den):
+    ```bash
+    curl -s -X POST https://traffic.oguzhangokcekoca.com/api/v1/admin/calendar-overrides \
+      -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+      -d '{"date": "2027-01-02", "kind": "holiday", "note": "idari izin"}'
+    curl -s -X DELETE https://traffic.oguzhangokcekoca.com/api/v1/admin/calendar-overrides/2027-01-02 \
+      -H "Authorization: Bearer $TOKEN"
+    ```
+  - Tablo boşken sistem tamamen paketle çalışır; tablo okunamazsa son yüklenen istisnalarla
+    (hiç yüklenmediyse istisnasız) devam eder.
+- **`calendar_package` alarmı:** `requirements.txt` / `constraints.txt`'te `holidays` sürümünü
+  yükselt (`pip index versions holidays`), imajı yeniden yayınla. Acil durumda o yılın bayram
+  günlerini istisna olarak gir. Paket ileri yılların bayramlarını "(tahmini)" olarak verir;
+  Diyanet ilanı farklıysa yine istisnayla düzelt.
+

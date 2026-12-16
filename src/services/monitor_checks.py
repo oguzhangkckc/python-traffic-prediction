@@ -7,7 +7,7 @@ varsa düzelme), level=warning/critical alarmı ifade eder.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -234,3 +234,25 @@ def check_secret_expiry(env: Mapping[str, str], today: date) -> list[CheckResult
         when = "süresi doldu" if days < 0 else f"{days} gün kaldı"
         results.append(CheckResult(key, level, title, f"{expires.isoformat()} — {when}."))
     return results
+
+
+def check_calendar_package(
+    year: int,
+    package_available: bool,
+    bayram_days: Mapping[str, Sequence[date]],
+    expected: Sequence[str],
+) -> CheckResult:
+    key, title = "calendar_package", "holidays paketi güncellenmeli"
+    if not package_available:
+        return CheckResult(
+            key, Level.WARNING, title,
+            "holidays paketi yüklenemedi; takvim yalnız gömülü 2025-2027 listesiyle çalışıyor.",
+        )
+    missing = [name for name in expected if not bayram_days.get(name)]
+    if missing:
+        return CheckResult(
+            key, Level.WARNING, title,
+            f"{year} için {', '.join(missing)} tarihleri dönmüyor — requirements.txt/constraints.txt'te "
+            "holidays sürümünü yükseltin; o güne kadar admin panelinden takvim istisnası girilebilir.",
+        )
+    return _ok(key, title)

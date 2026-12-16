@@ -1,18 +1,22 @@
 """Admin endpoint'leri — DB tablolarını listeler ve sayfalı/sıralı olarak sorgular."""
 from __future__ import annotations
 
+import logging
 import secrets
+from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.settings import get_settings
+from src.data.preprocessors import holiday_calendar
+from src.data.repositories.calendar_override_repository import CalendarOverrideRepository
 from src.infrastructure.database.connection import get_db
 from src.infrastructure.database.models import (
     LocationDB,
@@ -24,8 +28,10 @@ from src.infrastructure.database.models import (
     WeatherDB,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["Admin"])
 security = HTTPBearer()
+DbSession = Annotated[AsyncSession, Depends(get_db)]
 
 TABLE_MAP: dict[str, Any] = {
     "traffic_locations": LocationDB,
@@ -69,7 +75,7 @@ def _make_token(username: str) -> str:
     return jwt.encode(payload, settings.admin.jwt_secret, algorithm="HS256")
 
 
-def _verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
+def _verify_token(credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)]) -> str:
     settings = get_settings()
     try:
         payload = jwt.decode(
@@ -79,9 +85,9 @@ def _verify_token(credentials: HTTPAuthorizationCredentials = Depends(security))
         )
         return payload["sub"]
     except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token süresi doldu")
+        raise HTTPException(status_code=401, detail="Token süresi doldu") from None
     except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Geçersiz token")
+        raise HTTPException(status_code=401, detail="Geçersiz token") from None
 
 
 # ── Util ──────────────────────────────────────────────────────────────────────
@@ -113,7 +119,7 @@ async def login(body: LoginRequest) -> TokenResponse:
 
 
 @router.get("/tables", dependencies=[Depends(_verify_token)])
-async def list_tables(session: AsyncSession = Depends(get_db)) -> list[dict]:
+async def list_tables(session: DbSession) -> list[dict]:
     result = []
     for table_name, model in TABLE_MAP.items():
         try:
@@ -134,14 +140,72 @@ async def list_tables(session: AsyncSession = Depends(get_db)) -> list[dict]:
     return result
 
 
+class CalendarOverrideIn(BaseModel):
+    date: date_type
+    kind: Literal["holiday", "half_day", "workday"]
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class CalendarOverrideOut(BaseModel):
+    date: date_type
+    kind: str
+    note: Optional[str]
+    created_at: Optional[datetime]
+    package_name: Optional[str]
+
+
+def _override_out(row: Any) -> CalendarOverrideOut:
+    return CalendarOverrideOut(
+        date=row.date,
+        kind=row.kind,
+        note=row.note,
+        created_at=row.created_at,
+        package_name=holiday_calendar.package_day_name(row.date),
+    )
+
+
+async def _refresh_overrides_after_write() -> None:
+    # Yazma başarılı; yenileme düşerse saatlik yenileme yakalar, isteği hataya çevirmeyelim.
+    try:
+        await holiday_calendar.refresh_calendar_overrides()
+    except Exception:
+        logger.exception("Takvim istisnaları yazma sonrası yenilenemedi")
+
+
+# /{table_name} catch-all'ından önce tanımlı olmalı.
+@router.get("/calendar-overrides", dependencies=[Depends(_verify_token)])
+async def list_calendar_overrides(session: DbSession) -> list[CalendarOverrideOut]:
+    rows = await CalendarOverrideRepository(session).list_all()
+    return [_override_out(r) for r in rows]
+
+
+@router.post("/calendar-overrides", dependencies=[Depends(_verify_token)])
+async def upsert_calendar_override(
+    body: CalendarOverrideIn,
+    session: DbSession,
+) -> CalendarOverrideOut:
+    note = body.note.strip() if body.note and body.note.strip() else None
+    row = await CalendarOverrideRepository(session).upsert(body.date, body.kind, note)
+    await _refresh_overrides_after_write()
+    return _override_out(row)
+
+
+@router.delete("/calendar-overrides/{day}", dependencies=[Depends(_verify_token)])
+async def delete_calendar_override(day: date_type, session: DbSession) -> dict:
+    if not await CalendarOverrideRepository(session).delete(day):
+        raise HTTPException(status_code=404, detail=f"İstisna bulunamadı: {day.isoformat()}")
+    await _refresh_overrides_after_write()
+    return {"deleted": day.isoformat()}
+
+
 @router.get("/{table_name}", dependencies=[Depends(_verify_token)])
 async def get_table_data(
     table_name: str,
+    session: DbSession,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     sort_col: Optional[str] = Query(default=None),
     sort_dir: str = Query(default="desc", pattern="^(asc|desc)$"),
-    session: AsyncSession = Depends(get_db),
 ) -> dict:
     model = TABLE_MAP.get(table_name)
     if not model:

@@ -27,6 +27,7 @@ from src.services.monitor_checks import (
     ArchiveStats,
     CheckResult,
     check_archive,
+    check_calendar_package,
     check_data_freshness,
     check_disk,
     check_job_heartbeat,
@@ -256,6 +257,15 @@ async def run_checks(
     async def secrets() -> None:
         results.extend(check_secret_expiry(secret_env(), now.date()))
 
+    async def calendar() -> None:
+        from src.data.preprocessors import holiday_calendar as hc
+
+        year = now.astimezone(hc.LOCAL_TZ).year + 1
+        results.append(check_calendar_package(
+            year, hc.package_available(), hc.religious_holidays(year),
+            (hc.RAMAZAN_BAYRAMI, hc.KURBAN_BAYRAMI),
+        ))
+
     await guarded("data", freshness)
     await guarded("tkm", tkm)
     await guarded("jobs", heartbeats)
@@ -263,6 +273,7 @@ async def run_checks(
     await guarded("disk", disk)
     await guarded("predictions", predictions)
     await guarded("secrets", secrets)
+    await guarded("calendar", calendar)
     return results, status
 
 
