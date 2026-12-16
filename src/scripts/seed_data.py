@@ -52,7 +52,11 @@ DEFAULT_LOCATION = "FSM_AVRUPA"
 def parse_csv(csv_path: str) -> pd.DataFrame:
     """CSV dosyasını oku ve datetime kolonunu oluştur."""
     df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df["datetime"] = pd.to_datetime(df["TARİH"] + " " + df["ZAMAN"], format="%Y-%m-%d %H:%M:%S")
+    # CSV saatleri İstanbul yerel saati. tz'siz bırakılırsa asyncpg onu çalışan sürecin saat
+    # dilimiyle yorumlar (Docker'da UTC → 3 saat kayma); açıkça işaretle.
+    df["datetime"] = pd.to_datetime(
+        df["TARİH"] + " " + df["ZAMAN"], format="%Y-%m-%d %H:%M:%S"
+    ).dt.tz_localize("Europe/Istanbul")
     for col in ["GIDISHIZ", "GIDENARACSAYISI", "RAIN_MM", "SNOWFALL_CM", "TATİL"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=["datetime", "GIDISHIZ"])

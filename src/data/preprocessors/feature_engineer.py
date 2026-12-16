@@ -12,9 +12,25 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from src.data.preprocessors.holiday_calendar import is_holiday
+from src.data.preprocessors.holiday_calendar import LOCAL_TZ, is_holiday
 
 logger = logging.getLogger(__name__)
+
+
+# Modeller 2025 CSV'sinin yerel (İstanbul) saatleriyle eğitildi; canlıda zaman UTC gelir.
+# Takvim özellikleri ve seasonal_mean anahtarı her zaman yerel saatten; tz'siz zaman yerel sayılır.
+def local_time(ts: datetime | pd.Timestamp) -> pd.Timestamp:
+    ts = pd.Timestamp(ts)
+    if ts.tzinfo is None:
+        return ts
+    return ts.tz_convert(LOCAL_TZ).tz_localize(None)
+
+
+def _local_index(index: pd.Index) -> pd.DatetimeIndex:
+    index = pd.DatetimeIndex(index)
+    if index.tz is None:
+        return index
+    return index.tz_convert(LOCAL_TZ).tz_localize(None)
 
 
 class TrafficFeatureEngineer:
@@ -74,9 +90,11 @@ class TrafficFeatureEngineer:
         df["SNOWFALL_CM"] = df["SNOWFALL_CM"].fillna(0.0)
         df["TATİL"] = df["TATİL"].fillna(0).astype(int)
 
+        local = _local_index(df.index)
+
         # Seasonal mean hesapla (saat + gun kombinasyonu)
-        df["_hour"] = df.index.hour
-        df["_dow"] = df.index.dayofweek
+        df["_hour"] = local.hour
+        df["_dow"] = local.dayofweek
         self.seasonal_mean = df.groupby(["_hour", "_dow"])[self.TARGET].mean().to_dict()
         self.global_mean = float(df[self.TARGET].mean())
 
@@ -95,10 +113,10 @@ class TrafficFeatureEngineer:
         df["hour_cos"] = np.cos(2 * np.pi * df["_hour"] / 24)
         df["dow_sin"] = np.sin(2 * np.pi * df["_dow"] / 7)
         df["dow_cos"] = np.cos(2 * np.pi * df["_dow"] / 7)
-        df["month_sin"] = np.sin(2 * np.pi * df.index.month / 12)
-        df["month_cos"] = np.cos(2 * np.pi * df.index.month / 12)
-        df["day_sin"] = np.sin(2 * np.pi * df.index.day / 31)
-        df["day_cos"] = np.cos(2 * np.pi * df.index.day / 31)
+        df["month_sin"] = np.sin(2 * np.pi * local.month / 12)
+        df["month_cos"] = np.cos(2 * np.pi * local.month / 12)
+        df["day_sin"] = np.sin(2 * np.pi * local.day / 31)
+        df["day_cos"] = np.cos(2 * np.pi * local.day / 31)
 
         # Lag features
         for lag in self.LAGS:
@@ -149,10 +167,11 @@ class TrafficFeatureEngineer:
             holiday: Tatil gunu mu
         """
         weather = weather or {}
-        hour = ts.hour
-        dow = ts.weekday()
-        month = ts.month
-        day = ts.day
+        local = local_time(ts)
+        hour = local.hour
+        dow = local.weekday()
+        month = local.month
+        day = local.day
 
         row = {
             "hour_sin": np.sin(2 * np.pi * hour / 24),
@@ -187,16 +206,18 @@ class TrafficFeatureEngineer:
 
     def _get_history_value(self, y_history: pd.Series, ts: datetime) -> float | None:
         """Gecmis serisinden en yakin degeri al."""
+        local = local_time(ts)
+        seasonal = self.seasonal_mean.get((local.hour, local.weekday()), self.global_mean)
         idx = y_history.index
         if len(idx) == 0:
-            return self.seasonal_mean.get((ts.hour, ts.weekday()), self.global_mean)
+            return seasonal
         ts_pd = pd.Timestamp(ts)
         if ts_pd in idx:
             return float(y_history[ts_pd])
         nearest_idx = idx.get_indexer([ts_pd], method="nearest")[0]
         if nearest_idx >= 0 and abs((idx[nearest_idx] - ts_pd).total_seconds()) < 3600:
             return float(y_history.iloc[nearest_idx])
-        return self.seasonal_mean.get((ts.hour, ts.weekday()), self.global_mean)
+        return seasonal
 
     def save_state(self, path: str) -> None:
         """Feature engineer state'ini serialize et."""
