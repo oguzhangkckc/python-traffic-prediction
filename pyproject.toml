@@ -83,3 +83,6 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-v --cov=src --cov-report=html"
+markers = [
+    "integration: dev compose (DB 5433 + Redis) gerektirir; pytest -m integration",
+]

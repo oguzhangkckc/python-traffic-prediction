@@ -1,0 +1,194 @@
+"""monitor_system eşik mantığı (saf fonksiyonlar)."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from src.infrastructure.notify.base import Level
+from src.services.monitor_checks import (
+    ArchiveStats,
+    check_archive,
+    check_data_freshness,
+    check_disk,
+    check_job_heartbeat,
+    check_predictions,
+    check_secret_expiry,
+    check_tkm_frozen,
+    check_tkm_schema,
+)
+from src.services.tkm_metrics import TkmSnapshot
+
+NOW = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+
+
+def ago(**kwargs: float) -> datetime:
+    return NOW - timedelta(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("latest", "level"),
+    [(ago(minutes=2), None), (ago(minutes=10), None), (ago(minutes=11), Level.CRITICAL), (None, Level.CRITICAL)],
+)
+def test_data_freshness(latest, level):
+    result = check_data_freshness(latest, NOW)
+    assert result.key == "data_stale" and result.level == level
+
+
+def test_tkm_frozen_thresholds():
+    assert check_tkm_frozen(ago(minutes=19), NOW, data_fresh=True).level is None
+    assert check_tkm_frozen(ago(minutes=21), NOW, data_fresh=True).level is Level.WARNING
+    assert check_tkm_frozen(None, NOW, data_fresh=True).level is None
+
+
+def test_tkm_frozen_suppressed_when_collection_stopped():
+    assert check_tkm_frozen(ago(hours=3), NOW, data_fresh=False).level is None
+
+
+def _snapshot(count, skipped=0, history=()):
+    return TkmSnapshot(
+        last_count=count, last_skipped=skipped, last_collected_at=NOW,
+        counts_24h=list(history), data_date_changed_at=NOW,
+    )
+
+
+def test_tkm_schema_ok_without_data():
+    assert check_tkm_schema(_snapshot(None)).level is None
+
+
+def test_tkm_schema_skipped_ratio():
+    assert check_tkm_schema(_snapshot(12000, skipped=600)).level is None  # %4.8
+    result = check_tkm_schema(_snapshot(11000, skipped=1000))  # %8.3
+    assert result.level is Level.CRITICAL and "atlanan" in result.detail
+
+
+def test_tkm_schema_count_drop_vs_24h_median():
+    history = [12000] * 40
+    assert check_tkm_schema(_snapshot(6100, history=history)).level is None
+    result = check_tkm_schema(_snapshot(5900, history=history))
+    assert result.level is Level.CRITICAL and "medyan" in result.detail
+
+
+def test_tkm_schema_needs_enough_history():
+    assert check_tkm_schema(_snapshot(10, history=[12000] * 5)).level is None
+
+
+SILENCE = timedelta(minutes=10)
+
+
+def test_heartbeat_ok_warning_critical():
+    assert check_job_heartbeat("j", SILENCE, ago(minutes=9), None, None, NOW).level is None
+    assert check_job_heartbeat("j", SILENCE, ago(minutes=15), None, None, NOW).level is Level.WARNING
+    result = check_job_heartbeat("j", SILENCE, ago(minutes=25), ago(minutes=1), None, NOW)
+    assert result.level is Level.CRITICAL
+    assert result.key == "job_stale:j" and "son hata" in result.detail
+
+
+def test_heartbeat_never_succeeded_uses_worker_start():
+    assert check_job_heartbeat("j", SILENCE, None, None, None, NOW).level is None
+    assert check_job_heartbeat("j", SILENCE, None, None, ago(minutes=5), NOW).level is None
+    result = check_job_heartbeat("j", SILENCE, None, None, ago(minutes=12), NOW)
+    assert result.level is Level.WARNING and "açıldığından" in result.detail
+
+
+def test_heartbeat_grace_after_worker_restart():
+    # Worker 3 gün kapalıydı ve yeni açıldı: eski last_ok yüzünden anında alarm üretme.
+    assert check_job_heartbeat("j", SILENCE, ago(days=3), None, ago(minutes=2), NOW).level is None
+
+
+def _archive(failed=0, retry=0, oldest_unfinished=None, last_archived=None):
+    return ArchiveStats(failed, retry, oldest_unfinished, last_archived)
+
+
+def _by_key(results):
+    return {r.key: r.level for r in results}
+
+
+def test_archive_healthy():
+    levels = _by_key(check_archive(_archive(last_archived=ago(hours=2)), NOW))
+    assert levels == {"archive_failed": None, "archive_backlog": None, "archive_retry": None}
+
+
+def test_archive_failed_and_retry():
+    levels = _by_key(check_archive(
+        _archive(failed=2, retry=4, oldest_unfinished=ago(hours=3), last_archived=ago(hours=2)), NOW
+    ))
+    assert levels["archive_failed"] is Level.WARNING
+    assert levels["archive_retry"] is Level.CRITICAL
+    assert levels["archive_backlog"] is None
+
+
+@pytest.mark.parametrize(
+    ("last_archived", "level"),
+    [(ago(hours=5), None), (ago(hours=8), Level.WARNING), (ago(hours=80), Level.CRITICAL)],
+)
+def test_archive_backlog_from_last_archived(last_archived, level):
+    assert _by_key(check_archive(_archive(last_archived=last_archived), NOW))["archive_backlog"] is level
+
+
+def test_archive_backlog_uses_oldest_unfinished_hour():
+    stats = _archive(oldest_unfinished=ago(hours=10), last_archived=ago(hours=1))
+    assert _by_key(check_archive(stats, NOW))["archive_backlog"] is Level.WARNING
+    assert stats.backlog(NOW) == timedelta(hours=10)
+
+
+def test_archive_without_any_state():
+    assert _archive().backlog(NOW) is None
+    assert _by_key(check_archive(_archive(), NOW))["archive_backlog"] is None
+
+
+@pytest.mark.parametrize(("pct", "level"), [(79.9, None), (80, Level.WARNING), (90, Level.CRITICAL)])
+def test_disk(pct, level):
+    result = check_disk(pct, "/var/lib/traffic-archive", 3 * 1024**3)
+    assert result.key == "disk" and result.level is level
+    if level is not None:
+        assert "%" in result.detail and "3.00 GB" in result.detail
+
+
+def test_predictions():
+    assert check_predictions(ago(minutes=90), NOW).level is None
+    assert check_predictions(ago(hours=3), NOW).level is Level.WARNING
+    assert check_predictions(None, NOW).level is Level.WARNING
+
+
+def test_secret_expiry_levels():
+    today = date(2026, 12, 16)
+    env = {
+        "SECRET_EXPIRY_FAR": "2027-06-01",
+        "SECRET_EXPIRY_SOON": "2027-01-10",      # 25 gün
+        "SECRET_EXPIRY_URGENT": "2026-12-20",    # 4 gün
+        "SECRET_EXPIRY_GONE": "2026-12-01",
+        "SECRET_EXPIRY_BAD": "01.02.2027",
+        "PATH": "/usr/bin",
+        "SECRET_EXPIRY_": "2027-01-01",
+    }
+    results = {r.key: r for r in check_secret_expiry(env, today)}
+    assert set(results) == {
+        "secret_expiry:FAR", "secret_expiry:SOON", "secret_expiry:URGENT",
+        "secret_expiry:GONE", "secret_expiry:BAD",
+    }
+    assert results["secret_expiry:FAR"].level is None
+    assert results["secret_expiry:SOON"].level is Level.WARNING
+    assert results["secret_expiry:URGENT"].level is Level.CRITICAL
+    assert results["secret_expiry:GONE"].level is Level.CRITICAL
+    assert "süresi doldu" in results["secret_expiry:GONE"].detail
+    assert results["secret_expiry:BAD"].level is Level.WARNING
+
+
+def test_secret_expiry_boundaries():
+    today = date(2026, 12, 16)
+    levels = {
+        r.key: r.level
+        for r in check_secret_expiry(
+            {"SECRET_EXPIRY_A": "2027-01-15", "SECRET_EXPIRY_B": "2027-01-16",
+             "SECRET_EXPIRY_C": "2026-12-23", "SECRET_EXPIRY_D": "2026-12-24"},
+            today,
+        )
+    }
+    assert levels == {
+        "secret_expiry:A": Level.WARNING,   # 30 gün
+        "secret_expiry:B": None,            # 31 gün
+        "secret_expiry:C": Level.CRITICAL,  # 7 gün
+        "secret_expiry:D": Level.WARNING,   # 8 gün
+    }
