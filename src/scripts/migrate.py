@@ -5,9 +5,13 @@ volume) şema init.sql'den gelir ve alembic_version tablosu ya hiç yoktur ya da
 gerçeği yansıtmayan bir revision'da kalabilir — bu durumda `upgrade head` sessizce
 "yapacak bir şey yok" der ve segment_geometry gibi tablolar eksik kalır.
 
-Bu yüzden önce ORM metadata'sındaki tablolar DB'de var mı diye bakılır; eksik varsa
-alembic_version `base`e çekilip tüm zincir yeniden koşulur. Migration'ların hepsi
-idempotent olduğu için bu güvenlidir.
+Bu yüzden `upgrade head` sonrasında ORM metadata'sındaki tablolar DB'de var mı diye
+bakılır; eksik varsa alembic_version `base`e çekilip tüm zincir yeniden koşulur.
+Migration'ların hepsi idempotent olduğu için bu güvenlidir.
+
+Kontrol upgrade'den ÖNCE yapılmaz: yeni tablo ekleyen, henüz koşmamış bir migration da
+"eksik tablo" gibi görünür ve her böyle deploy'da tüm zincir gereksiz yere (0005'in büyük
+segment_traffic index'ini yeniden kurması dahil) baştan koşardı.
 
 Çalıştırma:
   python -m src.scripts.migrate
@@ -45,16 +49,17 @@ def _missing_tables() -> list[str]:
 def main() -> int:
     cfg = Config("alembic.ini")
 
+    command.upgrade(cfg, "head")
+
     missing = _missing_tables()
     if missing:
         logger.warning(
-            "Şemada eksik tablo(lar) var: %s — alembic geçmişi 'base'e alınıp "
-            "tüm migration'lar yeniden koşuluyor",
+            "upgrade head sonrası şemada eksik tablo(lar) var: %s — alembic geçmişi "
+            "'base'e alınıp tüm migration'lar yeniden koşuluyor",
             ", ".join(missing),
         )
         command.stamp(cfg, "base", purge=True)
-
-    command.upgrade(cfg, "head")
+        command.upgrade(cfg, "head")
 
     still_missing = _missing_tables()
     if still_missing:

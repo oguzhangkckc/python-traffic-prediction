@@ -17,7 +17,9 @@ from src.infrastructure.database import models  # noqa
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # src.scripts.migrate alembic'i süreç içinden çağırır; varsayılan True onun
+    # logger'ını kapatıp self-heal uyarısını deploy loglarından siler.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Model metadata (Alembic hangi tabloları yönetecek?)
 target_metadata = Base.metadata
