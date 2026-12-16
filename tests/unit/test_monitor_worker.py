@@ -314,3 +314,36 @@ async def test_daily_summary_body(world, fake_redis):
     assert "Arşiv: kapalı" in body
     assert "Disk: %81.5 · veritabanı 2.00 GB" in body
     assert "Açık alarm: 1" in body and "[warning] Disk doluyor" in body
+
+
+async def test_calendar_check_warns_when_next_year_bayrams_missing(world, fake_redis, notifier, monkeypatch):
+    from src.data.preprocessors import holiday_calendar
+
+    await _healthy_redis(fake_redis)
+    assert await _run(fake_redis, notifier) is True  # gerçek paket 2027 bayramlarını döndürür
+
+    asked = []
+
+    def no_bayrams(year):
+        asked.append(year)
+        return {"Ramazan Bayramı": (), "Kurban Bayramı": ()}
+
+    monkeypatch.setattr(holiday_calendar, "religious_holidays", no_bayrams)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    assert asked == [2027]
+    assert any("holidays paketi güncellenmeli" in m and "2027" in m for m in notifier.sent)
+
+
+async def test_calendar_check_crash_is_guarded(world, fake_redis, notifier, monkeypatch):
+    from src.data.preprocessors import holiday_calendar
+
+    def boom(year):
+        raise RuntimeError("paket bozuk")
+
+    await _healthy_redis(fake_redis)
+    monkeypatch.setattr(holiday_calendar, "religious_holidays", boom)
+    await _run(fake_redis, notifier)
+    titles = "\n".join(notifier.sent)
+    assert "İzleme kontrolü çalışmadı: calendar" in titles
+    assert "disk_used_pct" in json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+

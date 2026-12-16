@@ -43,6 +43,7 @@ from src.services.archive_worker import (
     write_daily_manifest,
     backup_schema_metadata,
 )
+from src.services.calendar_worker import calendar_startup, refresh_calendar_overrides
 from src.services.job_heartbeat import mark_worker_started, with_heartbeat
 from src.services.monitor_worker import daily_summary, monitor_system
 
@@ -177,6 +178,14 @@ _JOBS = [
         hour=6,
         minute=0,
     ),
+    # ── Takvim ────────────────────────────────────────────────────────────────
+    _job(
+        "calendar_overrides tablosunu okuyup process içi takvim cache'ini yeniler.",
+        "Her saat :05",
+        refresh_calendar_overrides,
+        timedelta(hours=3),
+        minute=5,
+    ),
 ]
 
 JOB_REGISTRY: dict[str, JobDefinition] = {job.name: job for job in _JOBS}
@@ -186,6 +195,7 @@ async def _unified_startup(ctx: dict) -> None:
     from src.infrastructure.logging.setup import setup_logging
     setup_logging()
     await _monitoring_startup()
+    await calendar_startup()
     try:
         await _prediction_startup(ctx)
         await _segment_startup(ctx)
@@ -235,7 +245,7 @@ class UnifiedWorkerSettings:
 
 # ── CLI: python -m src.services.job_manager ───────────────────────────────────
 def _print_jobs() -> None:
-    col_w = [22, 55, 40]
+    col_w = [26, 55, 40]
     header = f"{'JOB ADI':<{col_w[0]}}  {'AÇIKLAMA':<{col_w[1]}}  {'ZAMANLAMA'}"
     print(header)
     print("-" * (sum(col_w) + 4))

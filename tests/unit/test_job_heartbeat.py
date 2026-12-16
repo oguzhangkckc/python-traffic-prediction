@@ -140,7 +140,7 @@ def test_registry_names_unchanged_and_wrapped():
 
     names = list(JOB_REGISTRY)
     assert names[: len(PRE_FAZ1_JOBS)] == PRE_FAZ1_JOBS
-    assert names[len(PRE_FAZ1_JOBS):] == ["monitor_system", "daily_summary"]
+    assert names[len(PRE_FAZ1_JOBS):] == ["monitor_system", "daily_summary", "refresh_calendar_overrides"]
     for name, job in JOB_REGISTRY.items():
         assert job.name == name
         assert job.fn.__qualname__ == name
