@@ -91,23 +91,23 @@ var: `segment_forecast.patch` (bu planla birlikte verilir). İçeriği:
 `segment_forecast_metrics`), ORM modelleri, `SegmentForecastSettings`, `duckdb` + `holidays`
 bağımlılıkları, 10 birim testi.
 
-- [ ] 0.1 `main`'den `faz-0-hazirlik` branch'i aç.
-- [ ] 0.2 Bu dosyayı repoya `docs/PLAN_OTONOM_CALISMA.md` olarak ekle.
-- [ ] 0.3 Patch'i uygula: `git apply --index segment_forecast.patch` (temiz uygulanmalı; uygulanmazsa
+- [x] 0.1 `main`'den `faz-0-hazirlik` branch'i aç.
+- [x] 0.2 Bu dosyayı repoya `docs/PLAN_OTONOM_CALISMA.md` olarak ekle.
+- [x] 0.3 Patch'i uygula: `git apply --index segment_forecast.patch` (temiz uygulanmalı; uygulanmazsa
       çakışmayı çöz ve raporla).
-- [ ] 0.4 Bağımlılıkları kur (`pip install -r requirements.txt -c constraints.txt`) ve
+- [x] 0.4 Bağımlılıkları kur (`pip install -r requirements.txt -c constraints.txt`) ve
       `pytest tests/unit -q` çalıştır → tamamı yeşil olmalı (mevcut testler + 10 yeni test).
-- [ ] 0.5 Dev ortamı: `cd docker && docker compose -f docker-compose.dev.yml up -d`, sonra
+- [x] 0.5 Dev ortamı: `cd docker && docker compose -f docker-compose.dev.yml up -d`, sonra
       `python -m src.scripts.migrate`. `0015` uygulanmalı; `\d segment_traffic_15m` hypertable
       olarak görünmeli; migration'ı ikinci kez çalıştırmak hata vermemeli.
-- [ ] 0.6 Uçtan uca deneme (sentetik veri):
+- [x] 0.6 Uçtan uca deneme (sentetik veri):
       ```
       python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 500
       python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-09-20 --to 2026-11-22 --store /tmp/synth_bins
       python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp/synth/segment_geometry.json --models-dir /tmp/synth_models --max-train-rows 300000 --learning-rate 0.1 --num-leaves 63 --horizons 15,60,360 --no-refit
       ```
       Rapor tablosu basılmalı (sentetik veride model MAE'si 15 dk'da persistence ve profilden düşük).
-- [ ] 0.7 Bu fazda davranış değişikliği **yok** (hiçbir job kaydedilmedi). Raporda bunu teyit et.
+- [x] 0.7 Bu fazda davranış değişikliği **yok** (hiçbir job kaydedilmedi). Raporda bunu teyit et.
 
 **Kabul kriterleri:** testler yeşil; migration iki kez çalışıyor; sentetik backtest raporu çıktısı
 raporda; `python -m src.services.job_manager` çıktısı değişmemiş.
@@ -485,3 +485,184 @@ açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runboo
 ## Faz Raporları
 
 <!-- Claude Code her fazın sonunda şablona göre buraya ekler. -->
+
+### Faz 0 — Hazırlık ve hazır kodun eklenmesi
+- **Branch / PR:** `faz-0-hazirlik` (`main` @ `9474bff`'ten) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/5
+- **Yapılanlar:**
+  - 0.1 `main`'den `faz-0-hazirlik` açıldı.
+  - 0.2 Plan `docs/PLAN_OTONOM_CALISMA.md` olarak eklendi (kökteki kopya buraya taşındı).
+  - 0.3 `git apply --index segment_forecast.patch` çakışmasız uygulandı (20 dosya, +3466). Commit
+    `c74f7c3` patch'in birebir kendisi: `git patch-id --stable` iki tarafta da `3aeeadc3…`.
+    `segment_forecast.patch` dosyası repoya eklenmedi.
+  - 0.4 `pip install -r requirements.txt -c constraints.txt` → yerel venv prod pinlerine
+    hizalandı (duckdb 2.0.1, holidays 0.111, pandas 3.0.5, numpy 2.4.6, lightgbm 4.7.0);
+    `pip check`: "No broken requirements found". Yeni bağımlılıkların Pi için hazır wheel'i
+    var (`duckdb-2.0.1-cp311-…manylinux_2_28_aarch64.whl` 21.2 MB, `holidays-0.111-py3-none-any`
+    2.0 MB): CI'daki `linux/arm64` build'i kaynaktan derlemeye düşmez.
+  - 0.5 Dev TimescaleDB (2.32.3) + `src.scripts.migrate` → 0015 uygulandı, iki kez ve tekrar
+    senaryolarında hatasız (kanıt aşağıda).
+  - 0.6 Sentetik uçtan uca deneme koştu, rapor aşağıda.
+  - 0.7 Davranış değişikliği yok (kanıt aşağıda).
+  - Ek (kullanıcı onaylı, bkz. sapmalar): `src/scripts/migrate.py`, `migrations/env.py`,
+    `tests/unit/test_migrate.py` (commit `a6db72d`); `.env.example`.
+  - `CLAUDE.md`: yeni modül, ORM modelleri, migration aralığı, CLI komutları, SEGFC_* ve
+    migrate'in yeni self-heal sırası.
+- **Plandan sapmalar ve nedenleri:**
+  1. **`src/scripts/migrate.py` düzeltildi (kullanıcı onaylı).** Eksik tablo kontrolü
+     `upgrade head`'den *önce* yapılıyordu. Yeni tablo ekleyen, henüz koşmamış 0015 de "eksik
+     tablo" göründüğü için prod'daki ilk deploy'da `stamp base` + 0001→0015'in tamamı baştan
+     koşacaktı. Bu tekrarda 0005, 0014'ün sildiği `idx_segment_traffic_join` index'ini prod'daki
+     tüm `segment_traffic` üzerinde yeniden kuruyor, 0014 de hemen siliyor. `api`/`worker` bu
+     bitene kadar başlamadığından toplama boşluğu ve Pi'de disk/IO yükü oluşacaktı. Aynı şey
+     sonraki fazların her yeni tablosunda tekrar edecekti. Dev'de 0014'e indirilmiş DB ile
+     önce sorun, sonra düzeltme doğrulandı. Artık önce `upgrade head`, sonra kontrol; hâlâ
+     eksik varsa self-heal aynen çalışıyor.
+  2. **`migrations/env.py`: `fileConfig(..., disable_existing_loggers=False)`.** Varsayılan `True`,
+     alembic süreç içinden çağrılınca migrate'in logger'ını kapatıyordu. "Şema güncel." hiç
+     basılmıyordu; upgrade sonrasına taşınan self-heal uyarısı da deploy loglarından kaybolacaktı.
+  3. **`.env.example` oluşturuldu (kullanıcı onaylı).** Planın kuralı onu istiyor ama repoda
+     yoktu. Sır içermiyor, yalnızca SEGFC_* bölümü var; mevcut `.env`'e dokunulmadı.
+  4. Dev'de yalnızca `timescaledb` servisi başlatıldı (`up -d timescaledb`). 6379 portu
+     makinede başka bir projenin Redis container'ında; migration ve sentetik deneme Redis
+     kullanmıyor.
+  5. Sentetik deneme `/tmp/synth*` yerine oturumun geçici scratchpad dizininde
+     (`…/scratchpad/synth`, `synth_bins`, `synth_models`) koştu. Komutlar ve parametreler aynı.
+  6. Ruff: patch kodu reviewer'ın test ettiği hâliyle bırakıldı (kullanıcı kararı); döküm aşağıda.
+- **Yeni env değişkenleri** (hepsi `.env.example`'da açıklamalı; Faz 0'da hiçbir job/endpoint
+  okumuyor, yalnızca `get_settings()` örnekliyor): `SEGFC_ENABLED=true`, `SEGFC_BIN_MINUTES=15`,
+  `SEGFC_HORIZONS=15,30,60,120,180,360,720,1440`, `SEGFC_ARTIFACTS_DIR`, `SEGFC_BINS_DIR`,
+  `SEGFC_GEOMETRY_PATH`, `SEGFC_LATEST_TTL_SECONDS=3600`, `SEGFC_RUN_TTL_SECONDS=93600`,
+  `SEGFC_HISTORY_DAYS=7`, `SEGFC_PROFILE_WINDOW_DAYS=56`. Şablon dosyadan okununca
+  `SegmentForecastSettings` varsayılanlarının birebir aynısını veriyor (10 alan).
+- **Migration'lar:** `0015_add_segment_forecast_tables` (down_revision `0014`):
+  `segment_traffic_15m` (hypertable, 1 gün chunk, 21 gün retention) + `segment_forecast_metrics`
+  (+ `idx_segment_forecast_metrics_h`). Tümü `IF NOT EXISTS` / `if_not_exists => TRUE`.
+  `docker/init.sql`'e dokunulmadı.
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  tests/unit/test_archive_uploader.py ....                                 [ 23%]
+  tests/unit/test_migrate.py ...                                           [ 41%]
+  tests/unit/test_segment_forecast.py ..........                           [100%]
+  ============================= 17 passed in 28.28s ==============================
+  ```
+  Mevcut 4 + patch 10 + yeni 3. `test_migrate.py` eski `migrate.py`'ye karşı koşturuldu:
+  3/3 kırmızı (`assert [('stamp', 'b...ade', 'head')] == [('upgrade', 'head')]`), yani test
+  gerçekten sırayı denetliyor.
+  ```
+  $ ruff check <değişen dosyalar>          # main → branch
+  yeni dosyalar (patch, 16 .py dosyası)      0 → 214
+    126 E501 line-too-long
+     51 N806 / 11 N803 / 2 N802            (ML notasyonu: X, R, S, T, Xa …)
+     14 UP017 / 6 UP037                    (otomatik düzeltilebilir)
+      4 B905 zip-without-explicit-strict
+      F (pyflakes: tanımsız isim, kullanılmayan import): 0
+  src/infrastructure/database/models.py     40 → 52   (+12 UP045 Optional[...], dosyanın mevcut stili)
+  config/settings.py                         1 → 1
+  src/scripts/migrate.py                     1 → 1    (I001 import sırası, main'de de var)
+  migrations/env.py                          1 → 1    (I001, main'de de var)
+  tests/unit/test_migrate.py                 0
+  src+config+migrations+tests toplamı      259 → 485
+  ```
+  CI'da ruff kapısı yok; pre-commit yalnızca frontend eslint koşuyor (her commit'te geçti).
+- **Kabul kriterleri kanıtı:**
+  1. *Testler yeşil:* yukarıda (17 passed).
+  2. *Migration iki kez çalışıyor:* taze dev volume (init.sql) üzerinde son kodla:
+     ```
+     $ python -m src.scripts.migrate        # 1. koşu → exit 0
+     INFO  [alembic.runtime.migration] Running upgrade  -> 0001
+     …                                       (0001 → 0014)
+     INFO  [alembic.runtime.migration] Running upgrade 0014 -> 0015
+     INFO  [__main__] Şema güncel.
+     $ python -m src.scripts.migrate        # 2. koşu → exit 0
+     INFO  [__main__] Şema güncel.
+     $ psql -c '\d segment_traffic_15m'
+      bin_start timestamptz not null | segment_id integer not null | speed_kmh real |
+      speed_mean real | congestion_class smallint | n_obs smallint
+      Indexes: "pk_segment_traffic_15m" PRIMARY KEY, btree (bin_start, segment_id)
+               "segment_traffic_15m_bin_start_idx" btree (bin_start DESC)
+     timescaledb_information.hypertables  → segment_traffic_15m | num_dimensions 1
+     timescaledb_information.dimensions   → bin_start | 1 day
+     timescaledb_information.jobs         → policy_retention | {"drop_after": "21 days", …}
+     alembic_version → 0015 ; to_regclass('segment_forecast_metrics') → segment_forecast_metrics
+     ```
+     0015'in gerçekten idempotent olduğunu gösteren ek koşular (hepsi exit 0):
+     ```
+     alembic stamp 0014 && alembic upgrade head   → "Running upgrade 0014 -> 0015" mevcut tablolar üzerinde
+     alembic stamp base --purge && upgrade head   → 15 migration dolu (head) DB üzerinde baştan
+     alembic downgrade -1 && upgrade head         → tablolar silinip yeniden oluştu; son: 0015|hypertable 1|retention 1
+     ```
+     migrate düzeltmesinin kanıtı (dev'de prod durumu simülasyonu, DB 0014'te):
+     ```
+     # ESKİ kod
+     WARNING Şemada eksik tablo(lar) var: segment_forecast_metrics, segment_traffic_15m — alembic
+             geçmişi 'base'e alınıp tüm migration'lar yeniden koşuluyor
+     Running upgrade  -> 0001 … Running upgrade 0014 -> 0015           (15 migration)
+     # YENİ kod
+     INFO  [alembic.runtime.migration] Running upgrade 0014 -> 0015, Add segment_traffic_15m …
+     INFO  [__main__] Şema güncel.
+     # YENİ kod, takılmış revision (version=0015 ama segment_forecast_metrics silindi)
+     WARNI [__main__] upgrade head sonrası şemada eksik tablo(lar) var: segment_forecast_metrics — …
+     Running upgrade  -> 0001 … Running upgrade 0014 -> 0015
+     INFO  [__main__] Şema güncel.          → sonra: version=0015 tablo=segment_forecast_metrics
+     ```
+  3. *Sentetik backtest raporu* (520 segment, 63 gün; ingest: 64 gün yazıldı, 3,035,574 bin
+     satırı, 9 günde eksik saat = üreticinin simüle ettiği kesintiler + aralık kenarları).
+     Süre / tepe bellek (geliştirme Mac'i, `/usr/bin/time -l`): synth 53.5 sn / 277 MB RSS,
+     ingest 9.6 sn / 359 MB, train 74.0 sn / 1.33 GB.
+     ```
+     # Segment Trafik Tahmini — Backtest Raporu
+
+     - Model sürümü: `v20261216_0817`
+     - Veri aralığı: 2026-09-20 00:00:00+00:00 → 2026-11-23 00:00:00+00:00 (UTC)
+     - Test dönemi: 2026-11-16 00:00:00+00:00 → 2026-11-23 00:00:00+00:00 (eğitimde görülmedi)
+     - Segment sayısı: 520
+     - Bin: 15 dk · Ufuklar: 15 dk, 1 sa, 6 sa
+
+     ## Ufuk bazında doğruluk (test dönemi)
+
+     | Ufuk | MAE model | MAE persistence | MAE profil | Skill | Sınıf doğruluğu | ±1 sınıf | Yoğun F1 | Zirve MAE |
+     |---|---|---|---|---|---|---|---|---|
+     | 15 dk | 2.44 | 2.98 | 2.91 | %16.1 | %98.6 | %100.0 | 0.933 | 2.26 |
+     | 1 sa | 2.81 | 4.78 | 2.91 | %3.3 | %98.2 | %100.0 | 0.906 | 2.71 |
+     | 6 sa | 2.86 | 7.90 | 2.91 | %1.8 | %98.1 | %100.0 | 0.885 | 2.79 |
+
+     MAE: ortalama mutlak hata (km/h, 15 dk'lık medyan hız). Skill: en iyi baseline'a göre MAE iyileşmesi.
+     Sınıf: TKM yoğunluk sınıfı (1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun). Yoğun F1: sınıf ≥ 3 tespiti.
+     Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %99.9 sınıf doğruluğu.
+     ```
+     15 dk'da model MAE'si 2.44 < persistence 2.98 ve < profil 2.91 ✔.
+  4. *Davranış değişikliği yok / `job_manager` çıktısı değişmedi:*
+     ```
+     $ python -m src.services.job_manager   # main'de ve branch'te
+     diff before after → fark yok
+     sha256 (iki çıktı): 3b30864c27485305529494c4da87ad3e18a73568cbc14199293a977435c1e8ba
+     ```
+     Kayıtlı 9 job aynı (generate_predictions … backup_schema_metadata). `src/api`,
+     `job_manager.py`, `worker.py`, `segment_worker.py`, compose dosyaları, `Dockerfile` ve
+     `.github/` değişmedi. Yeni modülü kendi dosyaları dışında import eden yer yok; yalnızca
+     ayar sınıfı, ORM modelleri ve migration ona atıf yapıyor. Deploy'a etkisi: `migrate`
+     servisi 0015'i uygular (iki boş tablo + bir retention job'u) ve imaja duckdb + holidays
+     girer. `migrate.py`'nin sırası değişti (onaylı, sapma 1).
+- **Canlıya alırken yapılacak tek seferlik işler:** Faz 0 için elle iş yok. Merge sonrası
+  isteğe bağlı kontrol (Pi'de): `docker compose -f docker-compose.prod.yml logs migrate` →
+  yalnızca `Running upgrade 0014 -> 0015` ve `Şema güncel.` görünmeli; "eksik tablo" uyarısı
+  ve 0001'den başlayan zincir **görünmemeli**.
+- **Açık kalan riskler:**
+  - `src/services/segment_forecast_worker.py` henüz Postgres/Redis'e karşı çalıştırılmadı
+    (plan 6.7; Faz 3/6'da bağlanırken).
+  - `SEGFC_ENABLED` varsayılanı `true`. Planın "varsayılan güvenli" kuralı açısından Faz 6'da
+    job'lar bağlanırken gözden geçirilmeli (artefakt yoksa job zaten atlıyor).
+  - Merge sonrası prod'da `segment_traffic_15m` için 21 günlük retention job'u oluşacak; tabloya
+    Faz 3'e kadar yazan yok (boş, zararsız).
+  - Eğitim belleği: 300K satırlık sentetik eğitimin tepe RSS'i 1.33 GB. Varsayılan
+    `--max-train-rows 1_500_000` Pi worker sınırına (1536m) sığmaz; bu, plan 6.6'daki ayrı
+    trainer servisi kararıyla uyumlu.
+  - Ruff: patch yeni dosyalarda 214, models.py'de 12 bulgu ekliyor (kullanıcı kararıyla
+    bırakıldı; repo zaten temiz değil, ileride ayrı bir temizlik işi olabilir).
+  - `.env.example` şimdilik yalnızca SEGFC_* içeriyor; mevcut değişkenler (DB_*, TKM_*,
+    ARCHIVE_* …) listelenmedi.
+  - Yerel geliştirme venv'i prod pinlerine (pandas 3.x, numpy 2.4) yükseltildi. Bu
+    pinlerle test edilmemiş eski notebook'lar yerelde etkilenebilir; prod etkilenmez, zaten
+    bu pinlerle çalışıyor.
