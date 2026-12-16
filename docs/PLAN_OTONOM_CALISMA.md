@@ -1355,7 +1355,8 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
      `test_half_days_match_package_half_day_category`).
 
 ### Faz 3a — Canlı veriyi lokasyon tahminine bağlama (eşlemesi olan 4 lokasyon)
-- **Branch / PR:** `faz-3a-canli-veri` (`main` @ `cec1cf6`'dan) · PR_LINK
+- **Branch / PR:** `faz-3a-canli-veri` (`main` @ `cec1cf6`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/8
 - **Kapsam:** 3.1, 3.2'nin migration kısmı, 3.4–3.8 ve reviewer'ın ön notlarından 1–5. Kalan 8
   lokasyonun eşlemesi (aday tablosu → onay → migration) ve 3.3 Faz 3b'de.
 - **Yapılanlar:**
