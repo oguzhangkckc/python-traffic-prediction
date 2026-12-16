@@ -682,7 +682,8 @@ açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runboo
     bu pinlerle çalışıyor.
 
 ### Faz 1 — İzleme ve alarm
-- **Branch / PR:** `faz-1-alarm` (`main` @ `adffc4b`'den) · PR_LINK
+- **Branch / PR:** `faz-1-alarm` (`main` @ `adffc4b`'den) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/6
 - **Yapılanlar:**
   - 1.1 Bildirim katmanı `src/infrastructure/notify/`:
     - `base.py`: `Notifier` arayüzü, `NoopNotifier`, `CompositeNotifier`, seviyeler
