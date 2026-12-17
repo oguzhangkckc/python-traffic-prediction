@@ -118,6 +118,12 @@ _EXISTING_SQL = text("""
     WHERE location_id = ANY(:ids) AND time >= :lo AND time < :hi
 """)
 
+_VALUES_SQL = text("""
+    SELECT location_id, time, average_speed, source
+    FROM traffic_measurements
+    WHERE location_id = ANY(:ids) AND time >= :lo AND time < :hi
+""")
+
 
 async def load_mapped_locations(session: Any) -> list[MappedLocation]:
     rows = (await session.execute(_LOCATIONS_SQL)).all()
@@ -330,4 +336,99 @@ async def backfill_missing(
                 report.filled[name] += await _apply(session_factory, rows, pending, locations)
 
     report.missing_after = sum(len(v) for v in missing.values())
+    return report
+
+
+@dataclass
+class RecomputeReport:
+    days: int = 0
+    written: dict[str, int] = field(default_factory=lambda: {"segment_traffic_15m": 0, "bin_store": 0})
+    changed: int = 0
+    unchanged: int = 0
+    added: int = 0
+    values: dict[tuple[int, datetime], tuple[float | None, float]] = field(default_factory=dict)
+    not_recomputed: list[tuple[int, datetime]] = field(default_factory=list)
+
+    def abs_deltas(self) -> list[float]:
+        return [abs(new - old) for old, new in self.values.values() if old is not None]
+
+    def as_dict(self) -> dict:
+        deltas = self.abs_deltas()
+        return {
+            "days": self.days,
+            "written": dict(self.written),
+            "changed": self.changed,
+            "unchanged": self.unchanged,
+            "added": self.added,
+            "mean_abs_delta_kmh": round(float(np.mean(deltas)), 2) if deltas else None,
+            "max_abs_delta_kmh": round(float(np.max(deltas)), 2) if deltas else None,
+            "not_recomputed": len(self.not_recomputed),
+        }
+
+
+async def recompute_history(
+    session_factory: SessionFactory,
+    store: BinDayStore | None,
+    codes: list[str],
+    lo: datetime,
+    hi: datetime,
+    *,
+    dry_run: bool = False,
+) -> RecomputeReport:
+    """Seçilen lokasyonların [lo, hi) aralığındaki tkm_segment ölçümlerini güncel eşlemeyle yeniden
+    hesaplar: önce segment_traffic_15m, kalan saatler bin deposundan. Idempotent; seed/CSV satırlarına
+    dokunmaz. Kaynaklarda karşılığı bulunmayan eski satırlar silinmez, raporda sayılır."""
+    async with session_factory() as session:
+        mapped = {loc.code: loc for loc in await load_mapped_locations(session)}
+        unknown = sorted(set(codes) - set(mapped))
+        if unknown:
+            raise ValueError(f"Eşlemesi olmayan ya da pasif lokasyon: {', '.join(unknown)}")
+        locations = [mapped[c] for c in codes]
+        existing: dict[tuple[int, datetime], float] = {}
+        protected: set[tuple[int, datetime]] = set()
+        for r in (await session.execute(_VALUES_SQL, {
+            "ids": [loc.id for loc in locations], "lo": lo, "hi": hi,
+        })).all():
+            if r.source == SOURCE:
+                existing[(r.location_id, r.time)] = float(r.average_speed)
+            else:
+                protected.add((r.location_id, r.time))
+
+    report = RecomputeReport()
+    day, last = lo.date(), (hi - timedelta(microseconds=1)).date()
+    while day <= last:
+        start, end = _day_bounds(day)
+        start, end = max(start, lo), min(end, hi)
+        day += timedelta(days=1)
+        async with session_factory() as session:
+            rows = await hourly_from_15m(session, locations, start, end)
+        seen = {(r.location_id, r.hour) for r in rows}
+        rows = [r for r in rows if (r.location_id, r.hour) not in protected]
+        report.written["segment_traffic_15m"] += len(rows)
+        if store is not None and store.has_day(start.date()):
+            extra = [
+                r for r in await _rows_from_store(store, start.date(), locations)
+                if start <= r.hour < end and (r.location_id, r.hour) not in seen | protected
+            ]
+            report.written["bin_store"] += len(extra)
+            rows += extra
+        if not rows:
+            continue
+        report.days += 1
+        for r in rows:
+            key = (r.location_id, r.hour)
+            old, new = existing.get(key), round(r.speed, 2)
+            report.values[key] = (old, new)
+            if old is None:
+                report.added += 1
+            elif abs(new - old) >= 0.005:
+                report.changed += 1
+            else:
+                report.unchanged += 1
+        if not dry_run:
+            async with session_factory() as session:
+                await upsert_hourly(session, rows, locations)
+                await session.commit()
+
+    report.not_recomputed = sorted(set(existing) - set(report.values))
     return report
