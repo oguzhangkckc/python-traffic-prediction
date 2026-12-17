@@ -266,7 +266,7 @@ da kontrol et.
       catch-up (`segment_forecast_startup` içindeki aggregate kısmı). Dev'de Postgres'e karşı
       SQL'in çalıştığını ve DuckDB tarafıyla aynı sonucu verdiğini bir entegrasyon testiyle doğrula
       (aynı ham satırlar → aynı medyan/sınıf).
-- [ ] 3.2 *(3a: migration, mevcut 4 eşleme ve DB'den okuma yapıldı; kalan 8 lokasyon 3b'de)*
+- [x] 3.2 *(3a: migration, mevcut 4 eşleme ve DB'den okuma; 3b: kalan 8 lokasyon + 15 Temmuz düzeltmesi, migration 0019)*
       **Eşlemeyi DB'ye taşı:** migration ile `traffic_locations`'a
       `segment_ids INTEGER[]`, `segment_bearing REAL`, `mapping_updated_at TIMESTAMPTZ`.
   - Mevcut 4 eşlemeyi migration'da yaz.
@@ -277,7 +277,8 @@ da kontrol et.
     (Bu, planın tek elle adımıdır ve bir kez yapılır.)
   - `LOCATION_SEGMENT_MAP` kullanan her yer (`traffic.py`, `predictions.py` /comparison)
     DB'den okusun (process içi cache, 10 dk).
-- [ ] 3.3 **Eşlemenin kendini koruması:** `sync_location_segments` job'u (haftalık geometri
+- [x] 3.3 *(3b; zamanlama günlük 05:00, bkz. Faz 3b adım 2 sapma 1)*
+      **Eşlemenin kendini koruması:** `sync_location_segments` job'u (haftalık geometri
       senkronundan 30 dk sonra + günlük 05:00): her lokasyonun segmentleri `segment_geometry`'de var mı
       ve son 24 saatte verisi var mı? Yoksa saklı `segment_bearing` ile ±45° uyumlu, en yakın
       (≤ 200 m) veri gelen segmente yeniden eşle, `mapping_updated_at`'i güncelle ve
@@ -436,6 +437,12 @@ canlı doğrulukları ölçülmüyor.
 - [ ] 5.4 **Canlı doğruluk:** yeni tablo `location_forecast_metrics (date, location_id, horizon_hours, n, mae_kmh, model_version)`;
       günlük job dünkü 1h/6h/24h tahminlerini gerçekleşenle karşılaştırır. Günlük özete eklenir;
       7 günlük MAE önceki 4 haftanın ortalamasından %25 kötüleşirse `warning`.
+  - *(Faz 3b notu)* Kartal (`D100_KARTAL`/`_DONUS`) ve Kumkapı (`KUMKAPI`/`_DONUS`) özette ayrıca
+    raporlansın: iki yönün canlı MAE'si ve takaslı eşlemeyle hesaplanan MAE (`location_guard.swap_check`).
+    İkisi de kötüyse `warning`. Bugün bu kontrolü `sync_location_segments` 24 sa ufkuyla yapıyor
+    (`location_swap:*`). Yeniden eğitimden sonra model eşlenen yönün kendi verisini öğreneceği için
+    karşılaştırma eğitim verisinin (İBB dedektörü) profiline karşı yapılmalı; yeni modele karşı
+    takas görünmez.
 - [ ] 5.5 Bellek/süre: 12 lokasyon × birkaç bin satır küçük; job worker içinde sırayla çalışabilir.
       Süreyi raporla.
 
@@ -1889,9 +1896,10 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
      2 saat / eksik pencereyle sınırlı.
 
 ### Faz 3b — Kalan 8 lokasyonun eşlemesi ve eşlemenin kendini koruması
-- **Branch / PR:** `faz-3b-esleme` (`main` @ `f95d224`'dan) · PR adım 2'de açılacak.
-- **Durum: adım 1 bitti, seçim bekleniyor.** Bu adımda migration yok; 0018 ve 3.3 seçimden sonra.
-  Seçim beklenirken Faz 4a ayrı branch'te (`faz-4a-arsiv-kurtarma`) ilerliyor.
+- **Branch / PR:** `faz-3b-esleme` (`main` @ `f95d224`'dan; adım 2'de Faz 4a merge'ü sonrası
+  `main` @ `27607de`'ye rebase edildi) · PR adım 2'de açıldı (aşağıda).
+- **Durum: adım 2 bitti** (eşlemeler, migration 0019, 15 Temmuz geçmişi, 3.3). Adım 1'in metni
+  aşağıda olduğu gibi duruyor; adım 2 raporu bu bölümün sonunda.
 - **Yapılanlar (adım 1):**
   - **3a borcu: migration'lar uygulama koduna bağlı değil** (commit `4867179`).
     - `0017_add_location_segment_mapping`: `bearing_statement()` importu kaldırıldı. SQL, 0017
@@ -2350,6 +2358,245 @@ korelasyon için geçerli hafta içi / hafta sonu günü; son hız = 17.12 14:07
   3. **Faz 5'ten sonra yön etiketinin etkisi azalır.** Modeller TKM verisiyle yeniden eğitilince
      her lokasyon kendi segmentlerinin verisini öğrenir. Yanlış etiket o zaman yalnız gösterimi
      etkiler. Faz 5'e kadar yanlış eşleme, modele yanlış yönün lag'ini verir.
+
+#### Faz 3b — Adım 2: eşlemeler (0019), 15 Temmuz geçmişi, eşleme koruması (3.3)
+- **Rebase:** `faz-3b-esleme`, Faz 4a merge'ü sonrası `main` @ `27607de`'ye rebase edildi.
+  Çakışmalar kullanıcının talimatına göre çözüldü: 4a'nın metni korundu, 3b'ninki eklendi.
+  - `docs/ops.md`: iki parçada da 4a tarafı alındı. 4a, 3b'nin "Bin deposunu Pi dışında üretip
+    kopyalama" bölümünü zaten güncel haliyle içeriyordu; rebase sonrası dosya `main`'dekiyle aynı.
+  - Bu plan dosyası: iki taraf da tutuldu. Faz 3b raporu Faz 4a raporundan önce.
+  - `CLAUDE.md`: çakışma çıkmadı.
+- **İlk commit (`3cd7d9c`): TODO.md ilke 4**, 4a'nın davranışına göre güncellendi: önce vadesi
+  gelmiş en yeni saat, sonra kalan bütçeyle en eskiler; başarısız saat 1, 2, 4 … 24 saat arayla
+  yeniden denenir ve yeni saatleri bloklamaz.
+- **Yapılanlar:**
+  - **Migration 0019** (`migrations/versions/0019_location_mappings_phase_3b.py`; `src` import etmez):
+    - Yeni 8 eşleme, yalnız `segment_ids IS NULL` olan satırlara yazılır:
+
+      | Lokasyon | Gidiş | Dönüş |
+      |---|---|---|
+      | Çağlayan | 1746 | 11746 |
+      | Kumkapı | 2095 | 12095 |
+      | D100 Kozyatağı | 314 | 10314 |
+      | D100 Kartal | 325 | 10325 |
+
+    - 15 Temmuz düzeltmesi guard'lı: gidiş `[10444]` → `[442, 443]`, dönüş `[444]` → `[10443, 10442]`.
+      UPDATE yalnız eski değer duruyorsa uygulanır (`WHERE segment_ids = ARRAY[...]`). FSM değişmez.
+    - `segment_bearing` eşlemeli bütün satırlar için yeniden hesaplanır. SQL, 0017'deki sabit
+      metnin aynısı: `segment_ids[1]`'in ilk → son koordinatı.
+    - `mapping_updated_at = now()` yalnız değişen satırlarda yazılır. Downgrade aynı guard'larla
+      tersini yapar.
+  - **15 Temmuz geçmişini yeniden hesaplama:**
+    - `location_measurements.recompute_history` (yeni) ve `src/scripts/recompute_location_history.py`
+      (CLI; `--codes`, `--from/--to`, `--dry-run`, `--show-day`).
+    - Kaynaklar sırasıyla `segment_traffic_15m` ve bin deposu, güncel eşlemeyle.
+    - Idempotent; seed/CSV satırlarına dokunmaz (bu saatler okunurken ayıklanır, `written`'a girmez).
+    - Kaynaklarda karşılığı olmayan eski satırlar silinmez, `not_recomputed` olarak raporlanır.
+    - İşletim: `docs/ops.md` → "Eşleme değişince geçmişi yeniden hesaplama".
+  - **3.3 eşleme koruması:**
+    - `src/services/location_guard.py` (saf kararlar): kayıp segment, aday seçimi, lokasyon başına
+      ya hep ya hiç plan, yön takası MAE'si.
+    - `location_worker.sync_location_segments`: `guard_mappings` + `check_direction_swaps`.
+      JOB_REGISTRY'nin sonuna eklendi, her gün 05:00 UTC, `max_silence` 26 sa.
+    - Kayıp segment = `segment_geometry`'de yok ya da `segment_traffic_15m`'de son 24 saatte
+      (`[now-24h, now)`) hızı dolu bin yok.
+    - Aday: lokasyon noktasına ≤ 200 m, saklı `segment_bearing` ile ±45°, son 24 saatte canlı, en
+      yakın segment. Lokasyonun zaten kullandığı segmentler aday olmaz.
+    - Bütün kayıp segmentlere aday varsa:
+      - guard'lı UPDATE (`WHERE segment_ids = eski`) yapılır;
+      - `mapping_updated_at` güncellenir, `segment_bearing` korunur;
+      - tek seferlik warning gider: `Lokasyon eşlemesi değişti: <KOD>` (eski → yeni ID, uzaklık, açı farkı).
+    - Aday yoksa eşleme silinmez, `location_mapping:<KOD>` critical açılır. Sağlıklı lokasyonun
+      anahtarı her koşuda resolve edilir.
+    - Son 24 saatte hiç bin yoksa kontrol atlanır; bu durumu `data_stale` kapsar.
+    - **Kartal/Kumkapı yön takası:** her gün, son 7 gün, 24 sa ufku. Her hedef saat için en son
+      tahmin alınır ve `tkm_segment` ölçümüyle eşleştirilir. ≥ 72 saat varsa ve iki yönün de
+      canlı MAE'si takaslı MAE'den kötüyse `location_swap:<GİDİŞ_KODU>` warning açılır. Yeterli
+      saat varken düzelirse resolve edilir.
+  - `docs/ops.md`: iki yeni alarm anahtarı, tek seferlik olay, job satırı, "Eşleme koruması" ve
+    yeniden hesaplama bölümleri. `CLAUDE.md`: yeni dosyalar, 0019, Faz 3b durumu.
+  - Plan: 3.2 ve 3.3 işaretlendi. 5.4'e Kartal/Kumkapı notu eklendi; yeniden eğitimden sonra
+    karşılaştırmanın neye karşı yapılacağı da orada.
+- **Plandan sapmalar ve nedenleri:**
+  1. **Zamanlama yalnız günlük 05:00 UTC.** Plan "haftalık geometri senkronundan 30 dk sonra +
+     günlük 05:00" diyordu. ARQ'da tek bir cron bu iki zamanı ifade edemiyor. İkinci bir kayıt da
+     JOB_REGISTRY'ye yeni bir ad eklerdi. Geometri senkronu pazartesi 04:00'te, kontrol 1 saat
+     sonra koşuyor; gecikme 30 dk yerine 60 dk. `test_location_jobs_schedule` sıralamayı doğruluyor.
+  2. **Yön takası yalnız 24 sa ufkuyla bakılıyor.** 1 sa tahmini lag_1'i, yani eşlenen yönün kendi
+     son ölçümünü izler. Takaslı eşlemede de ölçüme yakın kalır, takası göstermez. 24 sa
+     tahmininde modelin o yön için öğrendiği gün içi şekil baskın. Pencere 7 gün; en az 72 saat
+     şartı tek bir kötü günün alarm üretmesini engeller. Değerler her gün logda (`yön takası
+     kontrolü — ...`).
+  3. **Arama noktası lokasyonun koordinatı.** Kayıp segmentin geometrisi silinmiş olabilir, bu
+     yüzden ona bakılmıyor. Açı referansı saklı `segment_bearing`; yeni segmentin açısıyla
+     güncellenmez, böylece art arda yeniden eşlemelerde yön kaymaz.
+  4. **Lokasyon başına ya hep ya hiç.** 15 Temmuz gibi iki segmentli bir eşlemede biri için aday
+     yoksa hiçbiri değişmez, critical gider.
+  5. **`not_recomputed` satırları silinmez.** Kaynakta karşılığı yoksa eski değer olduğu gibi kalır
+     ve sayılır. Dev'de 0.
+  6. **Kumkapı koordinatı 2091'e hizalı, eşleme 2095** (aralarında ~25 m). `location_alignment`
+     değiştirilmedi; harita ve arama noktası için 25 m fark önemsiz.
+- **Yeni env değişkenleri:** yok (`.env.example` değişmedi). Eşikler `location_guard.py`'de sabit
+  (200 m, ±45°, 24 sa, takas 7 gün / ≥ 72 saat / 24 sa ufku).
+- **Migration'lar:** 0019. Dev'de doğrulama:
+  ```
+  $ python -m src.scripts.migrate                      # 0018 → 0019, "Şema güncel"
+  FSM_AVRUPA {472}@86.5            FSM_AVRUPA_DONUS {10472}@266.6           (değişmedi)
+  D100_15TEMMUZ_AVRUPA {442,443}@128.5   D100_15TEMMUZ_AVRUPA_DONUS {10443,10442}@321.5
+  D100_KARTAL {325}@112.2          D100_KARTAL_DONUS {10325}@292.3
+  D100_KOZYATAGI {314}@154.2       D100_KOZYATAGI_DONUS {10314}@334.3
+  KUMKAPI {2095}@99.3              KUMKAPI_DONUS {12095}@279.3
+  CAGLAYAN {1746}@86.2             CAGLAYAN_DONUS {11746}@266.2
+  $ alembic downgrade 0018   → eski 4 eşleme geri geldi, diğer 8 NULL
+  $ alembic upgrade head; alembic stamp 0018; alembic upgrade head   → çıktı aynı (tekrar koşma güvenli)
+  ```
+  Her çiftte iki yönün açı farkı 180°. Entegrasyon testi farkın > 135° olduğunu kontrol ediyor.
+- **15 Temmuz geçmişi: önce / sonra (dev).**
+  - "Önce": 0019'dan önce, eski eşlemeyle bin deposundan backfill edildi (2026-11-14 → 12-16).
+  - "Sonra": `recompute_location_history --codes D100_15TEMMUZ_AVRUPA,D100_15TEMMUZ_AVRUPA_DONUS`.
+  ```
+  dry-run : 33 gün, written {15m: 4, bin_store: 1558}, changed 1548, unchanged 10, added 4
+  gerçek  : aynı sayılar, ortalama |Δ| 11.48 km/s, en büyük 53.88, not_recomputed 0
+  2. koşu : changed 0, unchanged 1562, added 0            (idempotent; dry-run 1,7 sn, ~390 MB)
+
+  2026-12-10 (TR)
+  saat | D100_15TEMMUZ_AVRUPA eski → yeni | D100_15TEMMUZ_AVRUPA_DONUS eski → yeni
+  00 | 75.8 → 80.8 | 78.9 → 83.9
+  01 | 77.5 → 85.9 | 84.8 → 85.8
+  02 | 79.0 → 86.4 | 84.2 → 88.4
+  03 | 81.5 → 88.2 | 85.2 → 88.0
+  04 | 85.0 → 87.1 | 81.5 → 89.6
+  05 | 81.0 → 86.8 | 83.8 → 88.1
+  06 | 47.5 → 81.4 | 79.5 → 72.2
+  07 | 37.0 → 69.9 | 68.0 → 55.4
+  08 | 32.2 → 65.8 | 70.2 → 53.5
+  09 | 37.0 → 48.6 | 66.2 → 53.2
+  10 | 41.0 → 63.6 | 68.5 → 69.2
+  11 | 39.4 → 51.2 | 63.9 → 72.2
+  12 | 38.2 → 49.6 | 66.5 → 72.8
+  13 | 40.2 → 38.2 | 62.2 → 71.8
+  14 | 40.8 → 36.9 | 62.8 → 69.5
+  15 | 57.5 → 39.9 | 65.8 → 63.8
+  16 | 50.8 → 37.1 | 60.5 → 66.5
+  17 | 27.8 → 33.6 | 52.2 → 29.2
+  18 | 25.2 → 36.8 | 61.0 → 26.4
+  19 | 59.0 → 34.2 | 56.5 → 60.4
+  20 | 61.8 → 35.2 | 62.8 → 68.9
+  21 | 58.4 → 37.9 | 61.9 → 70.3
+  22 | 58.5 → 36.8 | 61.0 → 72.1
+  23 | 64.5 → 39.0 | 64.2 → 74.9
+  ```
+  - Eski gidiş sabah dibi (06–09) gösteriyordu; bu dönüşün imzası.
+  - Yeni gidiş 13:00'ten gece yarısına kadar uzun bir yavaşlama gösteriyor. Bu, gidiş profilinin
+    imzası (eğitim verisinde "akşam 40, 12–22 arası uzun").
+  - Yeni dönüş sabah (07–09) ve akşam (17–18) diplerini gösteriyor; profildeki "sabah 56, akşam 49".
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  278 passed, 1 warning in 8.12s
+  $ REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/integration -m integration -q
+  18 passed in 6.22s
+  $ ruff check --select F,E9,B src/services/location_worker.py src/services/location_guard.py \
+      src/services/location_measurements.py src/services/job_manager.py \
+      src/scripts/recompute_location_history.py migrations/versions/0019_location_mappings_phase_3b.py \
+      tests/unit/test_location_guard.py tests/unit/test_location_worker.py \
+      tests/unit/test_location_measurements.py tests/unit/test_job_heartbeat.py \
+      tests/integration/test_location_measurements_integration.py
+  All checks passed!
+  $ python -m src.services.job_manager | tail -2      # mevcut adlar aynı; yeni ad en sonda
+  recover_archive          DB'de verisi kalmamış arşivlenmemiş saatleri yerel kop…  Her saat :50
+  sync_location_segments   Segmenti geometriden düşen/24 sa verisiz lokasyonu ±45…  Her gün 05:00 (pazartesi 04:00 geometri senkronundan sonra)
+  ```
+  - Yeni testler: `tests/unit/test_location_guard.py` (6) ve `test_location_worker.py`'de job
+    sarmalayıcısı (1).
+  - `test_location_measurements.py`'de recompute testleri (3) ve `test_job_heartbeat.py`'de ad
+    listesi, `max_silence` ve 05:00 > 04:00 sırası.
+  - Entegrasyon (4 yeni, 2 güncellenmiş):
+    - 0017+0019 eşleme ve açı durumu;
+    - recompute (15m + bin deposu + seed koruması + idempotent);
+    - eşleme kaybı → yeniden eşleme + warning;
+    - aday yok → critical, eşleme duruyor;
+    - hiç veri yok → atla;
+    - takas SQL'i (en son tahmin, 24 sa ufku, ≥ 72 saat → warning).
+- **Kabul kriterleri kanıtı (Faz 3, 3b'ye düşenler):**
+  - *12 lokasyonun hepsi saatlik `traffic_measurements` üretiyor.* Dev'de 0019'dan sonra
+    `backfill_location_measurements --from 2026-11-14 --to 2026-12-16` koşuldu (bin deposu + 15m;
+    ikinci koşu 0 yazdı):
+    ```
+    FSM_AVRUPA                   [472]              779  2026-11-14 11:00 → 2026-12-16 23:00  ort 73.0
+    FSM_AVRUPA_DONUS             [10472]            779  2026-11-14 11:00 → 2026-12-16 23:00  ort 73.4
+    D100_15TEMMUZ_AVRUPA         [442, 443]         781  2026-11-14 11:00 → 2026-12-16 23:00  ort 56.0
+    D100_15TEMMUZ_AVRUPA_DONUS   [10443, 10442]     781  2026-11-14 11:00 → 2026-12-16 23:00  ort 64.3
+    D100_KARTAL                  [325]              781  2026-11-14 11:00 → 2026-12-16 23:00  ort 78.0
+    D100_KARTAL_DONUS            [10325]            781  2026-11-14 11:00 → 2026-12-16 23:00  ort 84.2
+    D100_KOZYATAGI               [314]              781  2026-11-14 11:00 → 2026-12-16 23:00  ort 67.5
+    D100_KOZYATAGI_DONUS         [10314]            781  2026-11-14 11:00 → 2026-12-16 23:00  ort 57.0
+    KUMKAPI                      [2095]             772  2026-11-14 11:00 → 2026-12-16 21:00  ort 45.2
+    KUMKAPI_DONUS                [12095]            769  2026-11-14 11:00 → 2026-12-16 21:00  ort 66.3
+    CAGLAYAN                     [1746]             779  2026-11-14 11:00 → 2026-12-16 23:00  ort 56.8
+    CAGLAYAN_DONUS               [11746]            781  2026-11-14 11:00 → 2026-12-16 23:00  ort 69.5
+    ```
+    Aralık 781 saat. Eksikler, kaynakta 2'den az bin olan saatler; en çok Kumkapı'da (9 / 12 saat).
+  - *Eşleme kaybı simülasyonu (bir segment ID'yi geometriden sil) → yeniden eşleme + alarm.*
+    `test_guard_remaps_lost_segment_with_warning`. Rollback edilen bir transaction içinde dev
+    DB'den `segment_geometry`'deki 325 (D100_KARTAL) silinir. Lokasyon noktasından geçen üç sentetik
+    segment eklenir:
+    - 990100: ters yön, canlı;
+    - 990101: 115°, canlı;
+    - 990102: 112°, verisiz.
+
+    Sonuç:
+    - `remapped == [{"code": "D100_KARTAL", "old": [325], "new": [990101]}]`;
+    - tek warning olayı `"... 325 → 990101 (0 m, açı farkı 3°)"`;
+    - `segment_bearing` 112° olarak korunuyor, `mapping_updated_at` dolu;
+    - ikinci koşu bir şey değiştirmiyor.
+
+    Aday yok durumu `test_guard_without_candidate_keeps_mapping_and_fires_critical`: Kumkapı'da
+    `location_mapping:KUMKAPI` critical açılıyor, `segment_ids` `[2095]` olarak kalıyor.
+  - *Gerçek veriyle çalışma (dev, salt okuma, alarm göndermeyen sahte alarm yöneticisi).* Son 15m
+    bin'inden 1 saat sonrasına (2026-12-16 13:00 UTC) göre:
+    `guard: {"checked": 12, "remapped": [], "unresolved": []}`. 12 resolve çağrısı yapıldı, alarm
+    yok. Takas kontrolünde iki çift için `n: 0`, çünkü dev'de Kartal/Kumkapı tahmini yok.
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. Deploy. `migrate` servisi 0019'u koşar. `docker logs traffic_migrate` içinde 0018 → 0019 ve
+     "Şema güncel" görünmeli. Sonra `/api/v1/locations/KUMKAPI` → `segment_ids: [2095]`.
+  2. Bin deposunu Pi'ye kopyala (adım 1'deki iş 1; `docs/ops.md` → "Bin deposunu Pi dışında üretip
+     kopyalama"). 3. ve 4. adımlar bunu bekler.
+  3. 15 Temmuz geçmişini yeniden hesapla. Önce dry-run, sonra gerçek koşu:
+     ```bash
+     docker exec traffic_worker python -m src.scripts.recompute_location_history \
+       --codes D100_15TEMMUZ_AVRUPA,D100_15TEMMUZ_AVRUPA_DONUS --dry-run --show-day 2026-12-10
+     docker exec traffic_worker python -m src.scripts.recompute_location_history \
+       --codes D100_15TEMMUZ_AVRUPA,D100_15TEMMUZ_AVRUPA_DONUS
+     ```
+     Tekrar koşunca `"changed": 0` görünmeli.
+  4. Yeni 8 lokasyonun geçmişi. Son 8 günü `backfill_location_measurements` job'u kendisi
+     doldurur. Daha eskisi için:
+     `docker exec traffic_worker python -m src.scripts.backfill_location_measurements --from 2026-11-14`
+     (B2 varsayılan kapalı; depodaki günler depodan okunur).
+  5. İlk 05:00 UTC'den sonra worker logunda `sync_location_segments: {... "checked": 12 ...}` satırı
+     görünmeli. Takas kontrolü, Kartal/Kumkapı için 24 sa tahmini ve ölçümün en az 72 saat birikmesini
+     bekler; anlamlı ilk sonuç deploy'dan ~4 gün sonra (log satırı `yön takası kontrolü — ...`).
+- **Nisan–Temmuz ingest'i (2026-04-26 → 2026-07-31):** bu adımda denenmedi.
+  - Talimattaki koşul: B2 limiti yükseltilince ya da 03:00 TR'den sonra. İkisi de sağlanmıyordu:
+    deneme anı 17:13 TR'ydi ve limit artışına dair bir bilgi yoktu.
+  - Mac'te o an swap 22,5 GB'ın 21,7 GB'ı doluydu; ingest'in tepe RSS'i ~1,2 GB.
+  - 403 döngüsüne girmemek için bilerek denenmedi. Komut `docs/ops.md`'deki ingest-b2 satırı,
+    `--from 2026-04-26 --to 2026-07-31`.
+- **Açık kalan riskler:**
+  1. **Takas kontrolü Faz 5'e kadar anlamlı.** Bugünkü modeller İBB dedektör verisiyle eğitildi,
+     yani yönün "gerçek" profilini taşıyorlar. Faz 5 modelleri eşlenen segmentin kendi verisiyle
+     yeniden eğitince model takaslı eşlemeyi de öğrenir ve kontrol hiç tetiklenmez. 5.4 notu bunu
+     yazıyor: karşılaştırma eğitim profiline karşı yapılmalı.
+  2. **Seviye farkı.** TKM gece 12–19 km/s daha düşük. MAE seviyeye duyarlı. "İki yön birden" şartı
+     ortak ofseti büyük ölçüde sadeleştirir; Kartal'da iki yönün profili çok benzediği için kontrol
+     zayıf kalabilir. Bu durumda alarm gelmez, takas kanıtı da çıkmaz.
+  3. **Yeniden eşleme paralel yolu seçebilir.** 200 m içinde aynı yönde veri gelen bir yan yol ya
+     da rampa en yakın aday olabilir. Warning mesajı uzaklığı ve açı farkını yazar; şüphelenilirse
+     `find_nearest_segments` ile kontrol et. Başka bir lokasyonun segmenti aday olmaktan dışlanmıyor;
+     karşı yön zaten açı filtresine takılır.
+  4. **Dev DB'de bırakılan veri:** 12 lokasyonun 2026-11-14 → 12-16 `tkm_segment` satırları ve
+     yeniden hesaplanmış 15 Temmuz değerleri. Zararsız; testler 2020 tarihli ve rollback'li.
 
 ### Faz 4a — Arşiv kurtarma, indirme yolu, koşullu silme, monitor
 - **Branch / PR:** `faz-4a-arsiv-kurtarma` (`main` @ `f95d224`'dan) ·
