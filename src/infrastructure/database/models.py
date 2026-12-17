@@ -162,6 +162,7 @@ class ArchiveStateDB(Base):
     table_name: Mapped[str] = mapped_column(String(50), primary_key=True)
     hour_bucket: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     # pending → exported → uploaded → verified → cleaned  (veya herhangi adımda failed)
+    # lost: DB'de verisi, yerel kopyası ve B2'de nesnesi olmayan saat (terminal; kurtarma job'u yazar)
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'pending'"))
     row_count: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     file_size_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
@@ -173,6 +174,8 @@ class ArchiveStateDB(Base):
     cleaned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default=text("0"))
+    # Son deneme anı; failed saatin bir sonraki denemesi retry_count'a göre geri çekilir (migration 0018)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SegmentGeometryDB(Base):

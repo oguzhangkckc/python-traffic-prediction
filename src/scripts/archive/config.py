@@ -33,15 +33,24 @@ def local_manifest_path(settings: ArchiveSettings, table: str, hour_bucket: date
     return local_dir_for(settings, table, hour_bucket) / "manifest.json"
 
 
-def b2_dir_for(settings: ArchiveSettings, table: str, hour_bucket: datetime) -> str:
-    """B2 remote klasör yolu (rclone formatı)."""
+def remote_dir_for(remote: str, table: str, hour_bucket: datetime) -> str:
+    """Verilen remote altında bir saatin klasörü (yükleme ve indirme remote'ları aynı düzeni paylaşır)."""
     return (
-        f"{settings.b2_remote}/{table}"
+        f"{remote}/{table}"
         f"/year={hour_bucket.year}"
         f"/month={hour_bucket.month:02d}"
         f"/day={hour_bucket.day:02d}"
         f"/hour={hour_bucket.hour:02d}"
     )
+
+
+def parquet_name(table: str, hour_bucket: datetime) -> str:
+    return f"{table}_{hour_bucket.strftime('%Y-%m-%d_%H')}.parquet"
+
+
+def b2_dir_for(settings: ArchiveSettings, table: str, hour_bucket: datetime) -> str:
+    """B2 remote klasör yolu (rclone formatı)."""
+    return remote_dir_for(settings.b2_remote, table, hour_bucket)
 
 
 def b2_parquet_path(settings: ArchiveSettings, table: str, hour_bucket: datetime) -> str:

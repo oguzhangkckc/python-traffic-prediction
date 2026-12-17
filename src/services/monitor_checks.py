@@ -10,6 +10,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from src.infrastructure.notify.base import Level, istanbul_time
 from src.services.tkm_metrics import TkmSnapshot
@@ -129,18 +130,14 @@ def check_job_heartbeat(
 
 @dataclass(frozen=True)
 class ArchiveStats:
+    """failed/retry/backlog yalnız DB'de verisi duran saatler (arşivleyicinin işi) üzerinden;
+    verisi silinmiş ama arşivlenmemiş saatler recovery_pending; lost hiçbir kontrole girmez."""
+
     failed_count: int
     max_retry_unfinished: int
-    oldest_unfinished: datetime | None
-    last_archived: datetime | None
-
-    @property
-    def oldest_unarchived(self) -> datetime | None:
-        candidates = [self.oldest_unfinished]
-        if self.last_archived is not None:
-            candidates.append(self.last_archived + timedelta(hours=1))
-        present = [c for c in candidates if c is not None]
-        return min(present) if present else None
+    oldest_unarchived: datetime | None  # DB'de verisi olan, arşivlenmemiş en eski saat
+    recovery_pending: int = 0
+    lost_count: int = 0
 
     def backlog(self, now: datetime) -> timedelta | None:
         oldest = self.oldest_unarchived
@@ -178,7 +175,36 @@ def check_archive(stats: ArchiveStats, now: datetime) -> list[CheckResult]:
         ))
     else:
         results.append(_ok("archive_retry", title))
+
+    title = "Arşiv kurtarma bekliyor"
+    if stats.recovery_pending > 0:
+        results.append(CheckResult(
+            "archive_recovery_pending", Level.WARNING, title,
+            f"{stats.recovery_pending} saatin DB'de verisi kalmamış ama B2'ye yüklenmemiş; recover_archive "
+            "yerel kopyadan yüklüyor (yerel kopyası tutmayanlar elle karar bekler).",
+        ))
+    else:
+        results.append(_ok("archive_recovery_pending", title))
     return results
+
+
+def check_b2_access(probe: Mapping[str, Any] | None) -> CheckResult:
+    """B2 erişim kontrolünün (6 saatte bir) son sonucu: yükleme remote'unda listeleme ve indirme
+    remote'undan küçük bir dosya."""
+    key, title = "b2_access", "B2 erişim sorunu"
+    if not probe:
+        return _ok(key, title)
+    failed = [
+        f"{label} ({probe.get(remote_key)}): {probe[err_key]}"
+        for label, remote_key, err_key in (
+            ("yükleme/listeleme", "upload_remote", "upload_error"),
+            ("indirme", "download_remote", "download_error"),
+        )
+        if probe.get(err_key)
+    ]
+    if not failed:
+        return _ok(key, title)
+    return CheckResult(key, Level.WARNING, title, "B2'de yeni bir alan adı engellenmiş olabilir: " + "; ".join(failed))
 
 
 def check_disk(used_pct: float, path: str, db_size_bytes: int | None = None) -> CheckResult:

@@ -1,7 +1,7 @@
 """rclone tabanlı B2 upload ve doğrulama.
 
 Upload: rclone copy (3x exponential backoff)
-Verify: rclone lsjson ile boyut ve varlık kontrolü
+Verify: yükleme remote'unun listelemesinden (rclone lsjson) boyut + SHA-1; indirme yok
 """
 
 from __future__ import annotations
@@ -12,38 +12,23 @@ import subprocess
 from pathlib import Path
 
 from config.settings import ArchiveSettings
+from src.infrastructure.rclone import RemoteFile, list_files, rclone_base
+from src.scripts.archive.checksum import sha1_file
 
 logger = logging.getLogger(__name__)
 
 
 def _rclone_base(settings: ArchiveSettings) -> list[str]:
-    cmd = [
-        settings.rclone_bin,
-        "--config", settings.rclone_config,
+    return rclone_base(
+        settings,
         "--no-check-certificate",
-        # Hızlı-başarısız ağ ayarları: B2 host'una takılan bir TLS handshake'i
-        # 60s (default --contimeout) yerine 15s'de iptal et; böylece low-level
-        # retry'lar timeout bütçesi içinde hızlıca döner, job hard-kill olmaz.
-        "--contimeout", "15s",
-        "--timeout", "120s",
-        # B2'nin indirme host'u (f00X.backblazeb2.com) bu ağdan gelen bağlantıları
-        # resetliyor; 20 low-level retry + B2 pacer backoff 300s'lik upload
-        # bütçesini tek başına tüketiyordu.
-        "--low-level-retries", "3",
-        "--retries", "3",
-        # B2'de aynı içerikli dosya zaten varsa rclone mtime'ı güncellemek için
-        # o indirme host'una HEAD atıyor ve takılıyor; yeniden export edilen bir
-        # saat bu yüzden her saatlik job'ı 900s'de düşürüyordu.
-        "--no-update-modtime",
         # Pi + küçük dosyalar: paralel handshake açma, tek akışta yükle.
         "--transfers", "1",
         "--checkers", "1",
         # Non-TTY log: --progress binlerce satır basıyordu; tek-satır stats yeter.
         "--stats-one-line",
         "--stats", "30s",
-    ]
-    cmd.extend(settings.rclone_extra_argv)
-    return cmd
+    )
 
 
 async def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
@@ -178,22 +163,24 @@ async def upload_dir(
     raise RuntimeError(f"rclone upload_dir başarısız (3 deneme): {local_dir}") from last_error
 
 
-async def verify_remote_file(
-    b2_path: str,
-    expected_size: int,
-    settings: ArchiveSettings,  # noqa: ARG001
-) -> bool:
-    """B2 upload sonrası doğrulama.
+def remote_matches_local(remote: RemoteFile | None, local_path: Path) -> bool:
+    """B2 nesnesi yerel dosyayla aynı mı: boyut + listelemedeki SHA-1.
 
-    rclone copy zaten transfer sırasında checksum doğrulaması yapar (exit 0 = OK).
-    Bu fonksiyon upload_dir'in başarıyla tamamlandığını teyit eder — ayrı bir
-    ağ isteği yapmaz. upload_dir başarısız olsaydı exception fırlatır ve buraya
-    gelinmezdi; buraya geliniyorsa upload zaten doğrulanmış demektir.
+    B2 API sha256 vermez; SHA-1'i B2 yüklemede kendisi hesaplar. Yerel dosyanın sha256'sı
+    archive_state'tekiyle aynı olduğundan bu, uzak içeriğin kayıtlı sha256'yla aynı olduğunu indirmeden
+    kanıtlar. Hash dönmeyen remote'ta (ör. S3 ETag) eşleşme sayılmaz.
     """
-    # Upload exit 0 ile tamamlandıysa dosya B2'de tam ve bütün.
-    # rclone'un kendi hash doğrulamasına güveniyoruz.
-    logger.info("verify_remote_file: upload başarılı kabul edildi — %s (%d bytes)", b2_path, expected_size)
-    return True
+    if remote is None or remote.sha1 is None or remote.size != local_path.stat().st_size:
+        return False
+    return remote.sha1.lower() == sha1_file(local_path)
+
+
+async def verify_remote_file(b2_dir: str, local_path: Path, settings: ArchiveSettings) -> None:
+    """Yükleme sonrası doğrulama: yükleme remote'unun listelemesinden boyut + SHA-1 (indirme yok)."""
+    files = await asyncio.to_thread(list_files, settings, b2_dir)
+    if not remote_matches_local(files.get(local_path.name), local_path):
+        raise RuntimeError(f"B2 doğrulama başarısız (boyut/SHA-1 uyuşmuyor ya da nesne yok): {b2_dir}/{local_path.name}")
+    logger.info("verify_remote_file: %s/%s doğrulandı", b2_dir, local_path.name)
 
 
 def delete_local(*paths: Path) -> None:

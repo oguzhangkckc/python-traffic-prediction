@@ -81,7 +81,7 @@ async def _run(args: argparse.Namespace) -> int:
     async with AsyncSessionLocal() as session:
         for hour in all_hours:
             row = await arc_state.get(session, "segment_traffic", hour)
-            if row and row.status in ("verified", "cleaned"):
+            if row and row.status in arc_state.FINISHED:
                 continue
             to_process.append(hour)
 

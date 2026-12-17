@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import fnmatch
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -109,3 +111,141 @@ def notifier() -> RecordingNotifier:
 @pytest.fixture
 def notifier_cls() -> type[RecordingNotifier]:
     return RecordingNotifier
+
+
+class FakeArchiveSession:
+    """AsyncSession yerine: transaction modellemez; yalnız backstop'un satır DELETE'ini tanır."""
+
+    def __init__(self, store: FakeArchiveState) -> None:
+        self.store = store
+
+    async def __aenter__(self) -> FakeArchiveSession:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return False
+
+    def begin(self) -> FakeArchiveSession:
+        return self
+
+    async def commit(self) -> None:
+        self.store.commits += 1
+
+    async def rollback(self) -> None:
+        pass
+
+    async def flush(self) -> None:
+        pass
+
+    async def execute(self, statement: Any, params: dict | None = None) -> Any:
+        sql = str(statement)
+        if not sql.startswith("DELETE FROM segment_traffic"):
+            raise AssertionError(f"beklenmeyen SQL: {sql}")
+        hour = params["lo"]
+        had = hour in self.store.data_hours
+        self.store.data_hours.discard(hour)
+        self.store.deleted.append(hour)
+        return SimpleNamespace(rowcount=100 if had else 0)
+
+
+class FakeArchiveState:
+    """src.scripts.archive.state'in async API'sinin bellek içi karşılığı (archive_state + veri saatleri)."""
+
+    API = (
+        "get", "get_or_create_pending", "mark_exported", "mark_uploaded", "mark_verified", "mark_cleaned",
+        "mark_failed", "mark_attempt", "mark_lost", "list_states", "list_unfinished", "oldest_data_hour",
+        "hour_has_rows",
+    )
+
+    def __init__(self) -> None:
+        self.rows: dict[datetime, SimpleNamespace] = {}
+        self.data_hours: set[datetime] = set()
+        self.deleted: list[datetime] = []
+        self.commits = 0
+        self.now = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+
+    def session(self) -> FakeArchiveSession:
+        return FakeArchiveSession(self)
+
+    def add_row(self, hour: datetime, status: str = "pending", **fields: Any) -> SimpleNamespace:
+        row = SimpleNamespace(
+            table_name="segment_traffic", hour_bucket=hour, status=status, retry_count=0, row_count=None,
+            file_size_bytes=None, sha256=None, b2_path=None, error=None, last_attempt_at=None,
+            exported_at=None, uploaded_at=None, verified_at=None, cleaned_at=None,
+        )
+        for key, value in fields.items():
+            setattr(row, key, value)
+        self.rows[hour] = row
+        return row
+
+    def status(self, hour: datetime) -> str | None:
+        row = self.rows.get(hour)
+        return row.status if row else None
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from src.scripts.archive import state
+
+        for name in self.API:
+            monkeypatch.setattr(state, name, getattr(self, name))
+
+    def _require(self, hour: datetime) -> SimpleNamespace:
+        if hour not in self.rows:
+            raise RuntimeError(f"archive_state kaydı yok: {hour.isoformat()}")
+        return self.rows[hour]
+
+    async def get(self, session, table, hour):
+        return self.rows.get(hour)
+
+    async def get_or_create_pending(self, session, table, hour):
+        return self.rows.get(hour) or self.add_row(hour)
+
+    async def mark_exported(self, session, table, hour, row_count, file_size_bytes, sha256):
+        row = self._require(hour)
+        row.status, row.row_count, row.file_size_bytes, row.sha256 = "exported", row_count, file_size_bytes, sha256
+        row.error = None
+
+    async def mark_uploaded(self, session, table, hour, b2_path):
+        row = self._require(hour)
+        row.status, row.b2_path = "uploaded", b2_path
+
+    async def mark_verified(self, session, table, hour):
+        self._require(hour).status = "verified"
+
+    async def mark_cleaned(self, session, table, hour):
+        self._require(hour).status = "cleaned"
+
+    async def mark_failed(self, session, table, hour, error):
+        row = self.rows.get(hour)
+        if row is None:
+            row = self.add_row(hour, "failed")
+        else:
+            row.status, row.retry_count = "failed", (row.retry_count or 0) + 1
+        row.error, row.last_attempt_at = error[:2000], self.now
+
+    async def mark_attempt(self, session, table, hour):
+        self._require(hour).last_attempt_at = self.now
+
+    async def mark_lost(self, session, table, hour, reason):
+        row = self._require(hour)
+        row.status, row.error, row.last_attempt_at = "lost", reason, self.now
+
+    async def list_states(self, session, table, lo, hi):
+        return {h: r for h, r in self.rows.items() if lo <= h <= hi}
+
+    async def list_unfinished(self, session, table, before):
+        from src.scripts.archive.state import UNFINISHED
+
+        return [self.rows[h] for h in sorted(self.rows) if h < before and self.rows[h].status in UNFINISHED]
+
+    async def oldest_data_hour(self, session, table, before):
+        return min((h for h in self.data_hours if h < before), default=None)
+
+    async def hour_has_rows(self, session, table, hour):
+        return hour in self.data_hours
+
+
+@pytest.fixture
+def fake_archive(monkeypatch: pytest.MonkeyPatch) -> FakeArchiveState:
+    store = FakeArchiveState()
+    store.install(monkeypatch)
+    return store

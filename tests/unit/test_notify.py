@@ -128,6 +128,17 @@ async def test_info_level_is_not_an_alert(alerts):
         await alerts.fire("k", Level.INFO, "t", "d")
 
 
+async def test_notify_event_is_one_shot_without_state(alerts, notifier, fake_redis):
+    assert await alerts.notify_event(Level.WARNING, "B2 indirme yolu 24 saat kapatıldı", "2 hata")
+    assert notifier.sent[0].startswith("⚠️ WARNING: B2 indirme yolu 24 saat kapatıldı\n2 hata")
+    assert not any(key.startswith(STATE_PREFIX) for key in fake_redis.data)
+    assert await alerts.open_alerts() == {}
+
+    await alerts.notify_event(Level.INFO, "Arşiv kurtarma — ilk tur (dry-run)", "rapor")
+    assert "Arşiv kurtarma — ilk tur (dry-run)" in notifier.sent[1] and "rapor" in notifier.sent[1]
+    assert len(notifier.sent) == 2
+
+
 def test_format_helpers():
     assert format_resolved("X", 0.4) == "✅ Düzeldi: X (süre: 0 dk)"
     text = format_alert(Level.WARNING, "Başlık", "x" * 5000, T0)
