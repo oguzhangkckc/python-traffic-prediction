@@ -1897,7 +1897,8 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
 
 ### Faz 3b — Kalan 8 lokasyonun eşlemesi ve eşlemenin kendini koruması
 - **Branch / PR:** `faz-3b-esleme` (`main` @ `f95d224`'dan; adım 2'de Faz 4a merge'ü sonrası
-  `main` @ `27607de`'ye rebase edildi) · PR adım 2'de açıldı (aşağıda).
+  `main` @ `27607de`'ye rebase edildi) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/10
 - **Durum: adım 2 bitti** (eşlemeler, migration 0019, 15 Temmuz geçmişi, 3.3). Adım 1'in metni
   aşağıda olduğu gibi duruyor; adım 2 raporu bu bölümün sonunda.
 - **Yapılanlar (adım 1):**
