@@ -165,6 +165,18 @@ class ArchiveSettings(BaseSettings):
     rclone_config: str = Field(default="/home/oguzhan/.config/rclone/rclone.conf")
     rclone_timeout_seconds: int = Field(default=300, ge=30)
     rclone_extra_args: str = Field(default="")
+    # İçerik İNDİREN yollar (ingest_from_b2, B2 erişim kontrolü, restore drill) bu remote'u kullanır;
+    # boşsa b2_remote. B2'nin native indirme host'ları (f00X.backblazeb2.com) BTK engelli, S3 uyumlu
+    # endpoint açık. Yükleme/doğrulama/listeleme b2_remote'ta kalır (API/upload host'ları açık).
+    download_remote: str = Field(default="")
+    # verified saatlerin yerel parquet kopyası bu kadar gün tutulur (backfill kaynağı)
+    local_keep_days: int = Field(default=35, ge=1)
+    # Bu günden eski DB saatleri yalnız verified ya da geçerli yerel kopyası varsa silinir
+    backstop_days: int = Field(default=10, ge=2)
+    emergency_disk_pct: float = Field(default=90.0, gt=50, le=100)
+    # DB'de verisi kalmamış arşivlenmemiş saatleri yerel kopyadan yükleyen job
+    recovery_enabled: bool = Field(default=True)
+    recovery_hours_per_run: int = Field(default=12, ge=1, le=500)
     # Backfill CLI parametreleri
     backfill_batch_size: int = Field(default=24, ge=1)
     backfill_delay_seconds: float = Field(default=2.0, ge=0)

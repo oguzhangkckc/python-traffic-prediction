@@ -41,6 +41,8 @@ from src.services.segment_worker import (
 from src.services.archive_worker import (
     archive_segment_traffic,
     cleanup_archived_data,
+    enforce_retention_backstop,
+    recover_archive,
     write_daily_manifest,
     backup_schema_metadata,
 )
@@ -148,7 +150,7 @@ _JOBS = [
         minute=10,
     ),
     _job(
-        "B2'ye arşivlenmiş (verified) ve retention süresi dolmuş saatleri DB'den temizler.",
+        "B2'ye arşivlenmiş (verified) ve retention süresi dolmuş saatleri DB'den temizler; yerel kopya süresi.",
         "Her saat :30",
         cleanup_archived_data,
         timedelta(hours=3),
@@ -211,7 +213,7 @@ _JOBS = [
         minute=5,
     ),
     _job(
-        "Son 8 günde eksik saatlik ölçümleri 15m → bin deposu → B2 (≤1 gün) ile tamamlar.",
+        "Son 8 günde eksik saatlik ölçümleri 15m → bin deposu → yerel arşiv (≤2 gün) → B2 (≤1 gün) ile tamamlar.",
         "Her saat :25",
         backfill_location_measurements,
         timedelta(hours=3),
@@ -225,6 +227,21 @@ _JOBS = [
         _DAILY,
         hour=0,
         minute=40,
+    ),
+    # ── Arşiv güvenliği (Faz 4a) ──────────────────────────────────────────────
+    _job(
+        "Native retention yerine: eski saatleri yalnız verified/yerel kopyalıysa siler + disk acil durumu.",
+        "Her saat :40",
+        enforce_retention_backstop,
+        timedelta(hours=3),
+        minute=40,
+    ),
+    _job(
+        "DB'de verisi kalmamış arşivlenmemiş saatleri yerel kopyadan B2'ye yükler; yoksa 'lost' (ilk tur dry-run).",
+        "Her saat :50",
+        recover_archive,
+        timedelta(hours=3),
+        minute=50,
     ),
 ]
 

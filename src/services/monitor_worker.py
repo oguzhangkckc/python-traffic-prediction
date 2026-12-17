@@ -1,6 +1,6 @@
 """İzleme job'ları.
 
-monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv,
+monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv, B2 erişimi (6 saatte bir),
                   disk, tahmin tazeliği, lokasyon ölçüm yaşı (degraded tahmin), takvim paketi,
                   sır son kullanma tarihleri → alarm + health durumu
                   + dış ölü adam anahtarı (HEALTHCHECK_PING_URL) ping'i
@@ -28,6 +28,7 @@ from src.services.monitor_checks import (
     ArchiveStats,
     CheckResult,
     check_archive,
+    check_b2_access,
     check_calendar_package,
     check_data_freshness,
     check_disk,
@@ -48,14 +49,42 @@ UNDELIVERED_AFTER = timedelta(minutes=30)
 PING_BODY_MAX_BYTES = 1024
 ARCHIVE_TABLE = "segment_traffic"
 
+HOUR = timedelta(hours=1)
+B2_ACCESS_KEY = "monitor:b2_access"
+B2_ACCESS_INTERVAL = timedelta(hours=6)
+B2_ACCESS_TIMEOUT_SECONDS = 30
+
+# o.h: segment_traffic'teki en eski verinin saati. Ondan eski bitmemiş saatlerin DB'de verisi yok
+# (kurtarma bekler); failed/retry yalnız verisi duran saatlerden sayılır; lost hiçbir sayıya girmez.
 _ARCHIVE_STATS_SQL = text("""
+    WITH oldest AS (
+        SELECT date_trunc('hour', min(collected_at)) AS h FROM segment_traffic WHERE collected_at < :before
+    )
     SELECT
-        count(*) FILTER (WHERE status = 'failed'),
-        coalesce(max(retry_count) FILTER (WHERE status NOT IN ('verified', 'cleaned')), 0),
-        min(hour_bucket) FILTER (WHERE status NOT IN ('verified', 'cleaned')),
-        max(hour_bucket) FILTER (WHERE status IN ('verified', 'cleaned'))
-    FROM archive_state
-    WHERE table_name = :table
+        count(a.*) FILTER (WHERE a.status = 'failed' AND a.hour_bucket >= o.h),
+        coalesce(max(a.retry_count) FILTER (
+            WHERE a.status IN ('pending', 'exported', 'uploaded', 'failed') AND a.hour_bucket >= o.h), 0),
+        count(a.*) FILTER (
+            WHERE a.status IN ('pending', 'exported', 'uploaded', 'failed') AND (o.h IS NULL OR a.hour_bucket < o.h)),
+        count(a.*) FILTER (WHERE a.status = 'lost'),
+        o.h
+    FROM oldest o
+    LEFT JOIN archive_state a ON a.table_name = :table
+    GROUP BY o.h
+""")
+
+# DB'de verisi olan ve arşivlenmemiş en eski saat; ORDER BY + LIMIT ile ilk eşleşmede durur.
+_OLDEST_UNARCHIVED_SQL = text("""
+    SELECT g.h
+    FROM generate_series(CAST(:lo AS timestamptz), CAST(:hi AS timestamptz), interval '1 hour') AS g(h)
+    LEFT JOIN archive_state a ON a.table_name = :table AND a.hour_bucket = g.h
+    WHERE (a.status IS NULL OR a.status NOT IN ('verified', 'cleaned', 'lost'))
+      AND EXISTS (
+          SELECT 1 FROM segment_traffic s
+          WHERE s.collected_at >= g.h AND s.collected_at < g.h + interval '1 hour'
+      )
+    ORDER BY g.h
+    LIMIT 1
 """)
 
 
@@ -106,12 +135,61 @@ async def database_size_bytes() -> int | None:
     return await _scalar("SELECT pg_database_size(current_database())")
 
 
-async def archive_stats() -> ArchiveStats:
+async def archive_stats(now: datetime) -> ArchiveStats:
     from src.infrastructure.database.connection import AsyncSessionLocal
 
+    current_hour = now.replace(minute=0, second=0, microsecond=0)
     async with AsyncSessionLocal() as session:
-        row = (await session.execute(_ARCHIVE_STATS_SQL, {"table": ARCHIVE_TABLE})).one()
-    return ArchiveStats(int(row[0]), int(row[1]), row[2], row[3])
+        row = (await session.execute(
+            _ARCHIVE_STATS_SQL, {"table": ARCHIVE_TABLE, "before": current_hour}
+        )).one()
+        oldest_data = row[4]
+        oldest_unarchived = None
+        if oldest_data is not None and oldest_data < current_hour:
+            oldest_unarchived = await session.scalar(
+                _OLDEST_UNARCHIVED_SQL,
+                {"table": ARCHIVE_TABLE, "lo": oldest_data, "hi": current_hour - HOUR},
+            )
+    return ArchiveStats(int(row[0]), int(row[1]), oldest_unarchived, int(row[2]), int(row[3]))
+
+
+async def latest_archived_hour() -> datetime | None:
+    return await _scalar(
+        "SELECT max(hour_bucket) FROM archive_state WHERE table_name = :t AND status IN ('verified', 'cleaned')",
+        t=ARCHIVE_TABLE,
+    )
+
+
+async def probe_b2_access(archive_settings: Any, latest_hour: datetime | None, now: datetime) -> dict[str, Any]:
+    """Yükleme remote'unda kök listeleme + indirme remote'undan en son saatlik manifest.json."""
+    import asyncio
+
+    from src.infrastructure.rclone import cat_file, download_remote, list_top_dirs
+    from src.scripts.archive.config import remote_dir_for
+
+    probe: dict[str, Any] = {
+        "checked_at": now.isoformat(),
+        "upload_remote": archive_settings.b2_remote,
+        "download_remote": download_remote(archive_settings),
+        "upload_error": None,
+        "download_error": None,
+    }
+    try:
+        await asyncio.to_thread(
+            list_top_dirs, archive_settings, archive_settings.b2_remote, timeout=B2_ACCESS_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        probe["upload_error"] = str(exc)[:300]
+    if latest_hour is None:
+        probe["download_skipped"] = "arşivlenmiş saat yok"
+        return probe
+    path = f"{remote_dir_for(probe['download_remote'], ARCHIVE_TABLE, latest_hour)}/manifest.json"
+    probe["download_path"] = path
+    try:
+        await asyncio.to_thread(cat_file, archive_settings, path, timeout=B2_ACCESS_TIMEOUT_SECONDS)
+    except Exception as exc:
+        probe["download_error"] = str(exc)[:300]
+    return probe
 
 
 def disk_used_pct(path: str) -> float | None:
@@ -130,7 +208,7 @@ def secret_env() -> dict[str, str]:
     return merged
 
 
-def _alert_manager(redis: Any, settings: Any) -> Any:
+def build_alert_manager(redis: Any, settings: Any) -> Any:
     from src.infrastructure.notify import AlertManager, build_notifier
 
     return AlertManager(
@@ -139,6 +217,9 @@ def _alert_manager(redis: Any, settings: Any) -> Any:
         warning_repeat=timedelta(hours=settings.notify.warning_repeat_hours),
         critical_repeat=timedelta(hours=settings.notify.critical_repeat_hours),
     )
+
+
+_alert_manager = build_alert_manager
 
 
 def undelivered_alerts(open_alerts: dict[str, dict], now: datetime) -> list[str]:
@@ -256,10 +337,32 @@ async def run_checks(
     async def archive() -> None:
         if not settings.archive.enabled:
             return
-        stats = await archive_stats()
+        stats = await archive_stats(now)
         results.extend(check_archive(stats, now))
         backlog = stats.backlog(now)
         status["archive_backlog_hours"] = round(backlog.total_seconds() / 3600, 2) if backlog else 0.0
+        status["archive_recovery_pending"] = stats.recovery_pending
+        status["archive_lost_hours"] = stats.lost_count
+
+    async def b2_access() -> None:
+        from src.services.b2_download_breaker import DownloadBreaker
+
+        if not settings.archive.enabled:
+            return
+        raw = await redis.get(B2_ACCESS_KEY)
+        probe = json.loads(raw) if raw else None
+        checked_at = _parse_dt(probe.get("checked_at")) if probe else None
+        if checked_at is None or now - checked_at >= B2_ACCESS_INTERVAL:
+            probe = await probe_b2_access(settings.archive, await latest_archived_hour(), now)
+            await redis.set(B2_ACCESS_KEY, json.dumps(probe), ex=int(2 * B2_ACCESS_INTERVAL.total_seconds()))
+        results.append(check_b2_access(probe))
+        open_until = await DownloadBreaker(redis, now).open_until()
+        status["b2_access"] = {
+            "checked_at": probe.get("checked_at"),
+            "upload_ok": not probe.get("upload_error"),
+            "download_ok": None if probe.get("download_skipped") else not probe.get("download_error"),
+            "download_closed_until": open_until.isoformat() if open_until else None,
+        }
 
     async def disk() -> None:
         try:
@@ -307,6 +410,7 @@ async def run_checks(
     await guarded("tkm", tkm)
     await guarded("jobs", heartbeats)
     await guarded("archive", archive)
+    await guarded("b2_access", b2_access)
     await guarded("disk", disk)
     await guarded("predictions", predictions)
     await guarded("location_data", location_data)

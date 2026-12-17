@@ -234,12 +234,12 @@ async def test_backfill_fills_from_15m_and_bin_store(session_factory, tmp_path):
     report = await lm.backfill_missing(session_factory, lo, hi, store)
     n_mapped = len(locs)
     assert report.missing_before == 24 * n_mapped
-    assert report.filled == {"segment_traffic_15m": 1, "bin_store": 24, "b2": 0}
+    assert report.filled == {"segment_traffic_15m": 1, "bin_store": 24, "local_archive": 0, "b2": 0}
     assert report.missing_after == 24 * n_mapped - 25
 
     again = await lm.backfill_missing(session_factory, lo, hi, store)
     assert again.missing_before == report.missing_after
-    assert again.filled == {"segment_traffic_15m": 0, "bin_store": 0, "b2": 0}
+    assert again.filled == {"segment_traffic_15m": 0, "bin_store": 0, "local_archive": 0, "b2": 0}
 
 
 async def test_api_reads_mapping_from_db(session_factory):

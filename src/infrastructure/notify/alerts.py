@@ -95,6 +95,14 @@ class AlertManager:
         """Tekrar bastırması olmayan bilgi mesajı (günlük özet vb.)."""
         return await self._notifier.send(format_info(title, detail))
 
+    async def notify_event(self, level: Level, title: str, detail: str) -> bool:
+        """Durumsuz tek seferlik uyarı: tekrar ve düzelme mesajı yok (devre kesici açıldı, kayıp özeti)."""
+        log = logger.critical if level is Level.CRITICAL else logger.warning
+        log("OLAY [%s] %s — %s", level.value, title, detail)
+        if level is Level.INFO:
+            return await self.notify_info(title, detail)
+        return await self._notifier.send(format_alert(level, title, detail, self._clock()))
+
     async def open_alerts(self) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         async for redis_key in self._redis.scan_iter(match=STATE_PREFIX + "*"):

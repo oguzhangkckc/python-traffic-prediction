@@ -77,7 +77,7 @@
 | 1 | İzleme ve alarm | Sonraki her faz buraya rapor verecek; bugün hiçbir arıza fark edilmiyor | 0 |
 | 2 | Otomatik takvim (tatil, arife, Ramazan) | Yılda bir elle güncelleme ihtiyacını kaldırır; bugün production'da tatil özelliği hep 0 | 0 |
 | 3 | Canlı veriyi lokasyon tahminine bağlama | Bugün 12 lokasyon tahmini canlı veriyi hiç görmüyor | 1, 2 |
-| 4 | Arşiv güvenliği | B2 bozulursa 10 günde veri sessizce siliniyor | 1 |
+| 4a / 4b | Arşiv güvenliği (4a: kurtarma, indirme yolu, koşullu silme; 4b: restore drill, şema yedeği) | B2 bozulursa 10 günde veri sessizce siliniyor | 1 |
 | 5 | Lokasyon modellerinin otomatik yeniden eğitimi | Modeller 2025 verisiyle bir kez eğitilmiş, hiç güncellenmiyor | 2, 3 |
 | 6 | Tüm segmentler için tahmin (hazır modülü canlıya alma) | Ürünün asıl değeri; 12 nokta yerine ~12K segment | 1, 3 |
 | 7 | Operasyon sertleştirme (token süreleri, sürüm pinleri, güvenlik) | Yıllık elle işleri kaldırır | 1 |
@@ -321,7 +321,42 @@ geometriden sil) yeniden eşleme + alarm oluşuyor.
 **Bugünkü risk:** `segment_traffic` üzerindeki native 10 günlük retention (migration 0012) arşivden
 bağımsız siliyor. B2 10 gün çalışmazsa (anahtar süresi, kota, MTU sorunu) ham veri kalıcı kaybolur.
 
-- [ ] 4.1 **Koşullu yedek silme:** native policy'yi kaldıran migration
+**Prod'da gerçekleşen (2026-12-16 tespiti):**
+- `archive_segment_traffic` her tur en eski 3 başarısız saate takıldı (head-of-line blocking).
+- 0012'nin retention'ı 2026-08-11 → 2026-11-13 arasını sildi. `archive_state`'te 285 `failed` saat
+  kaldı; yerel parquet'leri `/var/lib/traffic-archive/exports`'ta duruyor olabilir.
+- B2'nin native indirme host'ları (f00X) BTK engelli; backfill her gün 600 sn takılıyor.
+
+**Bölünme (kullanıcı kararı, 2026-12-17):**
+- **Faz 4a:** aşağıdaki 4a.1–4a.11 + 4.1 + 4.2 + 4.3'ün backlog/failed/retry kısmı.
+- **Faz 4b:** 4.4 restore drill, 4.5, 4.3'ün rclone auth/kota kalıbı ve 4.6 (B2 403 kota sınıflandırması).
+
+- [x] 4a.1 **Kurtarma** (`recover_archive`, her saat :50; CLI `src.scripts.archive.recover`):
+      bitmemiş ve DB'de verisi kalmamış saatler için yerel parquet sha256 ile tutuyorsa → yükle →
+      doğrula → verified → cleaned. B2'de aynı nesne zaten varsa (listelemedeki boyut + SHA-1,
+      indirmeden) yüklemeden verified. Tur başına `ARCHIVE_RECOVERY_HOURS_PER_RUN`. Bir ortamda ilk
+      tur yalnız dry-run raporu gönderir.
+- [x] 4a.2 Terminal durum **`lost`**: DB'de verisi, yerel kopyası ve B2 nesnesi olmayan saat; tek
+      mesajda kayıp aralık özeti. Arşivleyici, kurtarma ve izleme `lost`'u bitmiş sayar.
+- [x] 4a.3 **Head-of-line blocking yok:** her tur önce vadesi gelmiş en yeni saat, kalan bütçeyle en
+      eskiler. Başarısız saatler `retry_count`'a göre 1, 2, 4 … saat (üst sınır 24) bekler.
+- [x] 4a.4 **Monitor:** `archive_backlog` yalnız DB'de verisi olan arşivlenmemiş en eski saatten;
+      `lost` hiçbir kontrole girmez; kurtarma bekleyenler ayrı warning (`archive_recovery_pending`).
+- [x] 4a.5 = 4.1 (aşağıda).
+- [x] 4a.6 **Tek rclone komut tabanı** (`src/infrastructure/rclone.py`): ağ bayrakları +
+      `ARCHIVE_RCLONE_EXTRA_ARGS`. `segment_forecast/ingest.py` da kullanıyor; indirme ≤ 120 sn/gün.
+- [x] 4a.7 **Ayrı indirme remote'u** `ARCHIVE_DOWNLOAD_REMOTE` (boşsa `ARCHIVE_B2_REMOTE`): içerik
+      indiren her yol bunu kullanır; yükleme/doğrulama/listeleme `ARCHIVE_B2_REMOTE`'ta. Sebep: BTK.
+- [x] 4a.8 **İndirme devre kesici:** arka arkaya 2 indirme hatası → B2 indirme yolu 24 saat kapalı +
+      tek warning.
+- [x] 4a.9 **B2 erişim kontrolü** (monitor, 6 saatte bir): yükleme remote'unda listeleme + indirme
+      remote'undan son saatlik `manifest.json`, 30 sn; başarısızsa `b2_access` warning.
+- [x] 4a.10 **Yerel kopya süresi** `ARCHIVE_LOCAL_KEEP_DAYS` (35); disk %80'i aşarsa yalnız
+      verified kopyalar en eskiden erken. Backfill kaynak sırası: 15m → bin deposu → yerel arşiv →
+      indirme remote'u (devre kesici açık değilse).
+- [x] 4a.11 `docs/ops.md`: BTK engeli, `b2s3` remote'u, anahtar yenileme, bin deposunu Pi dışında üretme.
+
+- [x] 4.1 **Koşullu yedek silme** (Faz 4a; migration `0018`): native policy'yi kaldıran migration
       (`remove_retention_policy('segment_traffic', if_exists => TRUE)`) + yerine
       `enforce_retention_backstop` job'u (her saat :40):
   - `ARCHIVE_BACKSTOP_DAYS` (varsayılan 10) günden eski saatler için: saat `verified/cleaned` ise
@@ -331,21 +366,36 @@ bağımsız siliyor. B2 10 gün çalışmazsa (anahtar süresi, kota, MTU sorunu
   - **Acil durum:** disk kullanımı `ARCHIVE_EMERGENCY_DISK_PCT`'yi (varsayılan 90) aşarsa:
     önce o saatleri yerel parquet'e export etmeyi dene (mevcut `exporter`), başarılıysa sil;
     export da yapılamıyorsa en eski saati sil ve `critical` alarmda hangi saatin kaybolduğunu yaz.
-- [ ] 4.2 Upload/verify başarısız olduğunda yerel parquet'in silinmediğini doğrulayan test yaz;
+- [x] 4.2 (Faz 4a) Upload/verify başarısız olduğunda yerel parquet'in silinmediğini doğrulayan test yaz;
       retry yolunun DB'den yeniden export etmek yerine **önce mevcut yerel dosyayı** kullanmasını sağla
       (DB'deki satırlar o sırada silinmiş olabilir).
 - [ ] 4.3 Faz 1 arşiv kontrollerini bu yeni durumlara göre bağla (backlog yaşı, `failed`,
       `retry_count > 3`, rclone çıktısında auth/kota hatası kalıbı → `critical`).
+      Faz 4a backlog/failed/retry kısmını yaptı. **Faz 4b:** auth/kota kalıbı (ör. "Class B cap
+      exceeded", 401) → `critical`.
 - [ ] 4.4 **Haftalık geri yükleme tatbikatı** (`restore_drill`, Pazar 04:00): rastgele bir `verified`
       saati B2'den indir, sha256 + satır sayısını `archive_state` ile karşılaştır, `pyarrow` ile oku;
       uyuşmazlıkta `critical`. (TODO.md'deki "DR drill" maddesini karşılar.)
-- [ ] 4.5 `backup_schema_metadata`'yı genişlet: `traffic_locations`, `model_registry`,
+      **Faz 4b:** Pi'de, worker'da çalışır ve indirmeyi `ARCHIVE_DOWNLOAD_REMOTE` ile yapar
+      (BTK engeli; GitHub Actions gerekmez). Bir dosya en fazla birkaç MB; B2 günlük indirme kotasını
+      zorlamaz.
+- [ ] 4.5 (**Faz 4b**) `backup_schema_metadata`'yı genişlet: `traffic_locations`, `model_registry`,
       `weather_data`, `calendar_overrides`, `traffic_measurements` (yalnızca `source='tkm_segment'`)
       tabloları da haftalık parquet olarak B2'ye.
+- [ ] 4.6 (**Faz 4b**) B2'nin 403 "cap exceeded" yanıtlarını (günlük indirme / Class B kotası) ayrı
+      sınıflandır: indirme devre kesicisi (`b2_download_breaker`) ve `b2_access` kontrolü bu durumda genel
+      indirme hatası yerine **"B2 günlük kotası doldu"** desin (kota günlük sıfırlanır; anahtar/ağ sorunu
+      değildir). 2026-12-17'de Mac'teki Nisan–Temmuz `ingest-b2` indirmesi bu yüzden 403 aldı: rclone'un
+      S3 yolunda HeadObject gövdesiz `403 Forbidden` döndü, listeleme (Class C) çalışmaya devam etti.
+      Gövdesiz 403'te kota ile yetki hatasını ayırmak için "listeleme çalışıyor + indirme 403" birleşimi
+      ya da GET yanıt gövdesindeki hata kodu kullanılır.
 
-**Kabul kriterleri:** testlerde: arşiv başarısızken 10 günü geçen saat silinmiyor; yerel export
-varken siliniyor; disk acil durumu yolu; migration idempotent. Dev'de `restore_drill` bir kez
-başarıyla çalışmış.
+**Kabul kriterleri (4a):** testlerde: arşiv başarısızken 10 günü geçen saat silinmiyor; yerel export
+varken siliniyor; disk acil durumu yolu; migration idempotent; en eski 3 saat sürekli başarısızken
+yeni saatler arşivleniyor; kurtarma dry-run raporu. Prod'da kurtarma bittikten sonra açık arşiv
+alarmı kalmamalı.
+**Kabul kriterleri (4b):** `restore_drill` Pi'de bir kez başarıyla çalışmış; B2'nin 403 kota yanıtı testte
+"B2 günlük kotası doldu" mesajı üretiyor (genel indirme hatası değil).
 
 ---
 
@@ -1823,3 +1873,337 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
      alacağı için çalışmasını etkilemez.
   6. Materialize ve backfill'in Pi'deki süreleri ölçülmedi (dev'de < 0.1 sn). Sorgular 4 segment ve
      2 saat / eksik pencereyle sınırlı.
+
+### Faz 4a — Arşiv kurtarma, indirme yolu, koşullu silme, monitor
+- **Branch / PR:** `faz-4a-arsiv-kurtarma` (`main` @ `f95d224`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/9
+- **Kapsam:** kullanıcının 2026-12-17 talimatındaki 4a.1–4a.11 + plan 4.1, 4.2, 4.3'ün
+  backlog/failed/retry kısmı. 4.4 (restore drill), 4.5 ve 4.3'ün auth/kota kalıbı Faz 4b'de.
+- **Yapılanlar:**
+  - **4a.6 Tek rclone komut tabanı** — `src/infrastructure/rclone.py`:
+    - `rclone_base()`: config + ağ bayrakları (`--contimeout 15s --timeout 120s
+      --low-level-retries 3 --retries 3 --no-update-modtime`) + çağıranın bayrakları +
+      `ARCHIVE_RCLONE_EXTRA_ARGS` (en sonda; env aynı bayrağı ezebilir).
+    - `uploader._rclone_base` ve `segment_forecast/ingest.rclone_copy_days` buradan türer.
+      İndirme zaman aşımı gün başına 120 sn (eskiden ağ bayrağı yoktu, gün başına 600 sn takılıyordu).
+    - Yardımcılar: `list_files` (lsjson; dizin yoksa `{}`, başka her hata `RcloneError`),
+      `cat_file`, `list_top_dirs`.
+  - **4a.7 Ayrı indirme remote'u** `ARCHIVE_DOWNLOAD_REMOTE` (boşsa `ARCHIVE_B2_REMOTE`;
+    `rclone.download_remote()`). Bunu kullananlar: `ingest_from_b2` (backfill, `ingest-b2`), B2 erişim
+    kontrolü, kurtarmanın `.sha256` okuması. Yükleme, doğrulama ve listeleme `ARCHIVE_B2_REMOTE`'ta
+    kaldı. Sebep yorumda (`config/settings.py`, `rclone.py`) ve `docs/ops.md`'de.
+  - **Gerçek doğrulama.** Eski `verify_remote_file` hiçbir şey kontrol etmeden `True` dönüyordu. Artık
+    yükleme remote'unun listelemesinden boyut + SHA-1'i yerel dosyayla karşılaştırıyor (B2 Class C,
+    indirme yok); hash dönmezse doğrulanmış sayılmaz.
+  - **4a.3 Head-of-line blocking** — `src/scripts/archive/scheduling.py`:
+    - `select_hours`: vadesi gelmiş en yeni saat + kalan bütçeyle (`ARCHIVE_MAX_CATCHUP_HOURS`) en
+      eskiler.
+    - `retry_delay`: 1, 2, 4, 8, 16, 24, 24 … saat (`archive_state.last_attempt_at`, migration 0018).
+    - `archive_segment_traffic` yalnız DB'de verisi olan aralığa bakar; verisi silinmiş saatler
+      kurtarmanın işi.
+  - **4.2 + 4a.1 pipeline** (`pipeline.archive_one_hour`):
+    - Retry önce geçerli yerel kopyayı (sha256 tutuyorsa) kullanır, DB'den yeniden export etmez.
+    - Önceki export satır içeriyordu ama DB'de veri yok ve geçerli kopya yoksa `SourceMissingError`:
+      eskiden aynı yola boş parquet yazılabiliyordu.
+    - Yerel kopya verify'dan sonra silinmez; `ARCHIVE_LOCAL_KEEP_DAYS` boyunca backfill kaynağıdır.
+  - **4a.1 + 4a.2 Kurtarma** — `src/scripts/archive/recovery.py`, job `recover_archive` (her saat :50),
+    CLI `python -m src.scripts.archive.recover [--dry-run] [--limit N]`:
+    - Aday: bitmemiş (pending/exported/uploaded/failed) ve DB'de verisi olmayan saat.
+    - Sınıflandırma:
+
+      | Durum | Eylem |
+      |---|---|
+      | yerel kopya sha256 ile tutuyor, B2'de aynısı var (boyut + SHA-1) | yüklemeden verified → cleaned |
+      | yerel kopya tutuyor, B2'de yok | yükle → doğrula → verified → cleaned (tur başına 12) |
+      | yerel kopya tutmuyor | dokunulmaz, `error`'a not, raporda listelenir |
+      | yerel yok, B2'de var | `.sha256` eşi indirme remote'undan okunur + boyut → verified |
+      | yerel yok, B2'de yok (listeleme başarılı) | `lost` + tek mesajda aralık özeti |
+      | B2 listelenemedi | karar yok (sonraki tur) |
+
+    - Bir ortamda ilk tur dry-run: hiçbir şey değiştirmez, raporu Telegram'a gönderir (Redis
+      `archive:recovery:dry_run_at`). `ARCHIVE_RECOVERY_ENABLED=false` kapatır.
+    - Yüklemeler de geri çekilmeye uyar (`is_due`); 600 sn yumuşak bütçe.
+  - **4a.4 Monitor** (`monitor_checks.ArchiveStats`, `monitor_worker.archive_stats(now)`):
+    - `archive_failed` / `archive_retry` / `archive_backlog` yalnız DB'de verisi olan saatlerden.
+      Backlog = DB'de verisi olan arşivlenmemiş en eski saatin yaşı (`generate_series` + `EXISTS`,
+      tablo taraması yok).
+    - Verisi kalmamış bitmemiş saatler ayrı `archive_recovery_pending` warning'i.
+    - `lost` hiçbir kontrole girmez; `monitor:status`'ta `archive_lost_hours` olarak görünür.
+  - **4a.9 B2 erişim kontrolü** (`b2_access`): `monitor_system` içinde 6 saatte bir (sonuç Redis
+    `monitor:b2_access`'te), yükleme remote'unda kök listeleme + indirme remote'undan en son
+    arşivlenmiş saatin `manifest.json`'u, 30 sn. Mesaj: `B2'de yeni bir alan adı engellenmiş olabilir:
+    indirme (b2s3:traffic-archive): …`.
+  - **4a.8 İndirme devre kesici** — `src/services/b2_download_breaker.py`: arka arkaya 2 hata → 24 sa
+    kapalı + tek warning (`AlertManager.notify_event`, durumsuz). Süre dolunca tek deneme (yarı açık).
+    `ArchiveB2Fetcher` açıkken hiç denemez.
+  - **4a.10 Yerel kopyalar** — `src/scripts/archive/local_copies.py`, `cleanup_archived_data` sonunda:
+    verified/cleaned kopyalar 35 gün sonra; disk %80'i aşarsa en eskiden erken. Bitmemiş saatlerin
+    kopyasına dokunulmaz. Backfill sırası 15m → bin deposu → **yerel arşiv** (`LocalArchiveFetcher`,
+    `ingest_local`, çalıştırma başına 2 gün) → indirme remote'u (1 gün, devre kesici kapalıysa).
+    Elle backfill CLI'ı da aynı sırayı kullanır.
+  - **4.1 / 4a.5 Koşullu silme:**
+    - Migration `0018_archive_recovery_and_conditional_retention`: `remove_retention_policy(
+      'segment_traffic', if_exists => TRUE)` + `archive_state.last_attempt_at`. İdempotent; downgrade
+      10 günlük policy'yi geri koyar.
+    - `src/scripts/archive/backstop.py`, job `enforce_retention_backstop` (her saat :40):
+      - `ARCHIVE_BACKSTOP_DAYS`'ten eski saat yalnız verified ya da geçerli yerel kopyalıysa silinir.
+      - Değilse silinmez, `archive_backstop_blocked` critical.
+      - Disk `ARCHIVE_EMERGENCY_DISK_PCT`'yi aşarsa en eski saatler (tur başına ≤ 24) önce yerel
+        parquet'e export edilip silinir. Export olmazsa silinir, `lost` olur, critical olay.
+  - **4a.11 `docs/ops.md`:**
+    - alarm tablosu (3 yeni anahtar + tek seferlik olaylar);
+    - yeni "Arşiv (B2) ve kurtarma" bölümü (job'lar, durumlar, ilk tur, CLI);
+    - "B2 indirme yolu (BTK engeli)": `b2s3`'ün nedeni, container'a ekleme ve anahtar yenileme
+      (gizli istem, komut satırında anahtar yok);
+    - "Bin deposunu Pi dışında üretip kopyalama" (3b'den alındı, `ARCHIVE_DOWNLOAD_REMOTE` +
+      `--memory-limit` ile güncellendi).
+  - `.env.example`'a Faz 4a bölümü, `CLAUDE.md` güncellendi; plan 4.4 → Faz 4b (yukarıda).
+- **Plandan sapmalar ve nedenleri:**
+  1. **Migration numarası.** 0018'i Faz 4a aldı. Faz 3b adım 2'nin eşleme migration'ı (planda
+     "0018") 4a merge edildikten sonra `0019` olacak.
+  2. **Doğrulama sha256 değil SHA-1 ile** (TODO.md ilke 2: "boyut + sha256").
+     - B2 API sha256 vermez. sha256'yı uzaktan doğrulamak dosyayı indirmeyi gerektirir: BTK
+       engeli + Class B kotası.
+     - Kullanılan zincir: yerel dosyanın sha256'sı `archive_state`'tekiyle aynı (export ya da
+       `valid_local_copy`), uzak nesnenin SHA-1'i yerel dosyanınkiyle aynı. Yani uzak içerik kayıtlı
+       sha256'lı dosyayla aynı. `.sha256` eşi de B2'ye yükleniyor.
+     - İndirerek tam sha256 kontrolü 4b'nin restore drill'i.
+     - Eskisi hiçbir şeye bakmıyordu; bu, ilkeye eskisinden çok daha yakın.
+     - Review'da kabul edildi; TODO.md ilke 2'nin metni buna göre güncellendi.
+  3. **Koşullu silme TODO.md ilke 1'den ("yalnız verified ise silinir") ayrılıyor.** Geçerli yerel
+     kopyalı saat de silinir, disk acil durumunda kopyasız saat de. Plan 4.1 ve talimat 4a.5 bunu
+     açıkça istiyor. Önceki durum (0012) koşulsuz siliyordu. Review'da kabul edildi; TODO.md ilke 1'in
+     metni buna göre güncellendi.
+  4. **Yerel kopya verify'dan sonra silinmiyor** (eskiden hemen siliniyordu). Talimat 4a.1 "yalnız
+     verify sonrası sil", 4a.10 "35 gün sonra" diyor; ikisi birlikte uygulandı. Disk etkisi: saat
+     başı ~2.7 MB → 35 günde ~2.3 GB; %80 üstünde erken budama var.
+  5. **Talimatta olmayan durum: yerel kopya yok ama B2'de nesne var.** `.sha256` eşi (64 bayt)
+     indirme remote'undan okunup `archive_state.sha256` ve boyutla karşılaştırılıyor. Böyle saat
+     prod'da muhtemelen yok; dry-run'da sayısı görünür.
+  6. **`lost` için B2 listelemesi başarılı olmalı.** Listeleme hatasında (kota, ağ) saat `lost`
+     yapılmaz; yanlışlıkla kayıp ilan etmemek için.
+  7. **4.5 ve 4.3'ün auth/kota kalıbı da 4b'ye** (talimat yalnız 4.4'ü söylüyordu). İkisi de B2'ye yeni
+     yazma/okuma yolları; restore drill ile aynı PR'da daha anlamlı.
+  8. **`--no-check-certificate`** ilk sürümde yalnız yükleme yolunda kalmıştı (eski `_rclone_base`'den).
+     Review'da gerekçesiz bulundu ve kaldırıldı; artık hiçbir rclone komutunda yok.
+  9. **Yeni job'lar `_JOBS` listesinin sonuna eklendi** (cleanup'ın yanına değil). Kayıt sırası
+     testi ilk adların sırasını sabitliyor; 16 mevcut job'un adı ve sırası aynı.
+- **Yeni env değişkenleri:** `ARCHIVE_DOWNLOAD_REMOTE`, `ARCHIVE_LOCAL_KEEP_DAYS` (35),
+  `ARCHIVE_BACKSTOP_DAYS` (10), `ARCHIVE_EMERGENCY_DISK_PCT` (90), `ARCHIVE_RECOVERY_ENABLED` (true),
+  `ARCHIVE_RECOVERY_HOURS_PER_RUN` (12). Hepsi `.env.example`'da.
+- **Migration'lar:** `0018_archive_recovery_and_conditional_retention`. Dev'de:
+  ```
+  upgrade 0017 -> 0018
+    retention job'ları: policy_retention|segment_traffic_15m   (segment_traffic'inki yok)
+    archive_state.last_attempt_at|timestamp with time zone
+  downgrade 0018 -> 0017
+    policy_retention|segment_traffic|10 days ; policy_retention|segment_traffic_15m|21 days ; kolon 0
+  upgrade → stamp 0017 → upgrade (yeniden koşma): hata yok, retention job 1 (15m), kolon 1, 0018 (head)
+  ```
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  ======================== 256 passed, 1 warning in 9.85s ========================
+  $ REDIS_PORT=6380 pytest tests/integration -m integration -q
+  ============================== 13 passed in 5.59s ==============================
+  $ ruff check --select F,E9,B <değişen 40 .py dosyası>
+  All checks passed!
+  ```
+  - Yeni test dosyaları: `test_archive_scheduling.py`, `test_archive_pipeline.py`,
+    `test_archive_recovery.py`, `test_archive_retention.py`, `test_rclone.py`,
+    `test_b2_download_breaker.py`, `tests/integration/test_archive_integration.py`.
+  - Mevcutlar güncellendi: monitor, location, heartbeat, notify; `conftest.py`'a bellek içi
+    `FakeArchiveState`.
+  - rclone gerektiren testler yerel rclone'la (local backend, B2 yerine klasör) koşar; rclone yoksa
+    atlanır.
+  - Entegrasyon testi dev'deki 220.201 satırı transaction içinde siler ve geri alır (sonra sayım aynı).
+- **Kabul kriterleri kanıtı:**
+
+  | Kriter | Kanıt |
+  |---|---|
+  | En eski 3 saat sürekli başarısızken yeni saatler arşivleniyor | `test_oldest_three_hours_failing_forever_do_not_block_new_hours`: 72 saatlik simülasyon (gerçek `archive_segment_traffic`, sahte pipeline). Her yeni saat ilk turunda tek denemeyle verified; tur başına ≤ 3 deneme; takılı saatin denemeleri arası 1, 2, 4, 8, 16, 24 sa |
+  | Arşiv başarısızken 10 günü geçen saat silinmiyor / yerel export varken siliniyor | `test_backstop_deletes_only_archived_or_locally_copied_hours` (verified + yerel kopyalı silindi, ikisi blocked); entegrasyonda gerçek DELETE ile aynı |
+  | Disk acil durumu | `test_emergency_exports_then_deletes_oldest_until_disk_recovers` (export → sil; export hatası → `lost` + critical; disk inince durur), `test_backstop_job_fires_and_resolves_blocked_alarm` |
+  | 4.2 upload/verify hatasında yerel parquet kalıyor, retry yerel dosyayı kullanıyor | `test_upload_failure_keeps_local_copy`, `test_verify_detects_remote_content_mismatch`, `test_retry_reuses_valid_local_copy_without_reexport`, `test_hour_without_rows_or_local_copy_is_not_exported_empty` |
+  | Migration idempotent | yukarıdaki dev komutları |
+  | Kurtarma: yükleme/yüklemeden verified/lost + tek mesaj/tur sınırı | `test_run_recovers_marks_lost_once_and_leaves_mismatch`, `test_upload_batch_is_limited_and_backed_off_hours_wait`, `test_listing_error_never_marks_lost`; entegrasyonda gerçek şemayla uçtan uca |
+  | İlk koşu dry-run raporu | `test_recover_archive_job_first_run_is_dry_run_with_report` + dev simülasyonu (aşağıda) |
+  | Monitor: backlog yalnız verisi olan saatlerden, lost sessiz, kurtarma ayrı warning | `test_archive_backlog_from_oldest_unarchived_hour_with_data`, `test_recovery_pending_is_a_separate_warning_and_lost_enters_no_check`, `test_recovery_pending_warns_separately_and_lost_stays_silent`; gerçek SQL: `test_archive_stats_backlog_only_from_hours_with_data` |
+  | Tek rclone tabanı, indirme remote'u, ≤ 120 sn/gün | `test_base_has_network_flags_then_own_flags_then_env_extras`, `test_ingest_downloads_from_download_remote_with_per_day_timeout` |
+  | Devre kesici | `test_two_consecutive_failures_close_for_24h_with_one_warning`, `test_b2_fetcher_trips_breaker_then_skips_every_day` |
+  | B2 erişim kontrolü 6 sa'de bir | `test_b2_access_probe_runs_every_6_hours_and_warns` |
+  | Yerel kopya süresi / %80 erken budama | `test_prune_expired_and_early_only_for_archived_hours` |
+  | JOB_REGISTRY adları değişmedi | `python -m src.services.job_manager`: ilk 16 job aynı ad ve sırada, sonda `enforce_retention_backstop` (Her saat :40) ve `recover_archive` (Her saat :50) |
+  | Kurtarma sonrası prod'da arşiv alarmı açık kalmamalı | Prod'da doğrulanacak (tek seferlik işler 4). Mantık: 285 saat DB'de verisi olan aralığın dışında, deploy sonrası ilk monitor turunda `archive_failed`/`archive_retry` kapanır. Yerine `archive_recovery_pending` warning'i açılır; saatler `cleaned` ya da `lost` olunca kapanır |
+
+  **Dry-run çıktısı — dev simülasyonu** (prod sayıları değil; prod komutu tek seferlik işler 3'te).
+  Kurgu: dev DB'ye prod'daki gibi 285 `failed` satır (2026-08-11 → 2026-11-13, her gün UTC 11/12/13,
+  retry 23–239); yerel kopyaların 280'i tutuyor, 3'ü bozuk, 2'si yok; "B2" klasöründe yalnız 2026-11-14
+  sonrası var.
+  ```
+  $ python -m src.scripts.archive.recover --dry-run
+  Kurtarma adayı (bitmemiş, DB'de verisi yok): 285 saat, 95 gün, 2026-08-11 11:00 → 2026-11-13 13:00 UTC, 95 aralık
+  Yerel dosyası olan: 283 · sha256 tutan: 280 · tutmayan: 3
+  B2'de aynısı zaten var (yüklemeden verified): 0
+  Yerel kopyadan yüklenecek: 280 (tur başına 12)
+  Yerel yok, B2'de var (.sha256 ile doğrulanacak): 0
+  Kayıp (DB, yerel kopya ve B2'de yok → lost): 2 — 2 saat, 1 gün, 2026-08-24 12:00 → 2026-08-24 13:00 UTC, 1 aralık: 2026-08-24 12:00–13:00
+  sha256 tutmayan saatler: 3 saat, 3 gün, 2026-09-13 12:00 → 2026-11-02 12:00 UTC, 3 aralık: 2026-09-13 12:00, 2026-10-16 13:00, 2026-11-02 12:00
+  --dry-run: işlem yapılmadı.
+  (archive_state sonrası: failed|285 — değişiklik yok)
+
+  $ python -m src.scripts.archive.recover --limit 3
+  … (aynı rapor) …
+  Bu tur: kurtarılan 3, lost işaretlenen 2, başarısız 0, sonraki tura kalan 277
+  (archive_state: cleaned|3, failed|280, lost|2; "B2" klasöründe 3 parquet + 3 manifest)
+  ```
+  Simülasyon satırları sonra dev DB'den silindi (`DELETE 285`).
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. Deploy. `migrate` servisi 0018'i koşar; `segment_traffic`'in 10 günlük native retention'ı
+     kalkar. Bundan sonra DB'den silmeyi `cleanup_archived_data` ve `enforce_retention_backstop` yapar.
+  2. `ARCHIVE_DOWNLOAD_REMOTE=b2s3:traffic-archive` Pi `.env`'de ve `b2s3` remote'u container'da
+     zaten var (kullanıcı kurdu). Deploy sonrası doğrula:
+     `docker exec traffic_worker rclone lsd b2s3:traffic-archive/segment_traffic/year=2026`.
+  3. Kurtarmanın gerçek sayıları:
+     - Deploy sonrası ilk :50'de Telegram'a "Arşiv kurtarma — ilk tur (dry-run)" gelir.
+     - Beklemeden görmek için: `docker exec traffic_worker python -m src.scripts.archive.recover --dry-run`.
+     - Gerçek kurtarma ikinci turda başlar (tur başına 12 saat → 285 saat ≈ 24 saat). Hızlandırmak
+       için: `docker exec traffic_worker python -m src.scripts.archive.recover --limit 48`.
+     - Raporu görmeden hiçbir şey yüklenmesin istersen: deploy'dan önce
+       `ARCHIVE_RECOVERY_ENABLED=false`; CLI dry-run'a bak, sonra `true` + worker'ı yeniden başlat.
+       CLI job kapalıyken de çalışır. Job açıldığında ilk turu yine yalnız rapor gönderir.
+     - sha256 tutmayan saatler kendiliğinden çözülür: okunup satır sayısı tutanlar yeniden hash'lenip
+       yüklenir, tutmayanlar `/var/lib/traffic-archive/exports/_quarantine/`'e taşınır (B2'de de yoksa
+       `lost`). `_quarantine/`'deki dosyaları inceleyip elle sil.
+  4. Kurtarma bitince: `curl -s https://traffic.oguzhangokcekoca.com/api/v1/health` →
+     `open_alerts` içinde `archive_*` kalmamalı. "Arşivde kalıcı kayıp saatler" mesajı bir kez gelir.
+  5. (İsteğe bağlı) `SECRET_EXPIRY_B2_DOWNLOAD_KEY=YYYY-MM-DD` (b2s3 anahtarının süresi verildiyse).
+  6. `--no-check-certificate` kalktı: deploy sonrası ilk `archive_segment_traffic` turunda (:10) yeni
+     saat `verified` olmalı ve `docker logs traffic_worker 2>&1 | grep -i 'x509\|certificate'` boş
+     dönmeli. Yükleme host'unda TLS sorunu çıkarsa arşivleyici saati `failed` bırakır, veri silinmez.
+- **Soru (reviewer / kullanıcı):** ~~Yükleme komutundaki `--no-check-certificate` bilinçli mi?~~
+  Cevaplandı: gerekçesiz, review'da kaldırıldı.
+- **Açık kalan riskler:**
+  1. Prod'daki 771 MB'lık yerel klasörün gerçekten bu 285 saatin tam parquet'leri olduğu
+     varsayım. Dry-run hangilerinin tuttuğunu gösterecek. Tutmayanlar artık elle karar beklemiyor
+     (review düzeltmesi 1), kalıcı `archive_recovery_pending` warning'i oluşmuyor.
+  2. Yerel kopyalar artık 35 gün kalıyor (~2.3 GB). Disk küçükse %80 erken budaması devreye girer.
+     Bu, backfill'in yerel kaynağını kısaltır.
+  3. Disk acil durumunda export da başarısız olursa veri silinir (`lost` + critical). Plan 4.1'in
+     bilinçli seçimi.
+  4. B2 indirme kotası (Class B) hesap genelinde. Mac'teki `ingest-b2` koşuları Pi'nin indirmesiyle
+     aynı kotayı paylaşır; 2026-12-16'da kota doldu (00:00 UTC'de sıfırlanır).
+  5. Faz 3b dalıyla çakışma. Şu dosyalarda merge çakışması bekleniyor: `docs/ops.md` (bin deposu
+     bölümü bu PR'da güncellendi), plan dosyasının sonu (raporlar), `CLAUDE.md` STATUS. 3b,
+     main'e rebase edilirken çözülecek; eşleme migration'ı 0019 olacak.
+
+#### Review düzeltmeleri (2026-12-17)
+Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
+
+1. **sha256'sı tutmayan yerel kopyalar artık kendiliğinden çözülüyor** (eskiden sonsuza dek `failed`
+   kalıp `archive_recovery_pending` warning'ini açık tutuyordu). `recovery.py`:
+   - Dosya pyarrow ile tüm row group'ları okunarak sayılıyor (`parquet_row_count`); yalnız footer'a
+     bakmak bozuk sayfaları yakalamazdı.
+   - **Okunuyor ve satır sayısı `archive_state.row_count` ile aynı** →
+     - `.sha256` eşi yeniden yazılıyor (`archive_one_hour` eşi yalnız yoksa yazar; eski hash'li eş
+       B2'ye gitmesin diye);
+     - `sha256` ve `file_size_bytes` güncelleniyor, eski sha `error` alanına yazılıyor
+       ("sha256 güncellendi (eski: …)");
+     - saat normal yoldan devam ediyor: B2'de aynısı varsa yüklemeden `verified`, yoksa yükleme
+       (tur sınırı ve geri çekilme aynı).
+   - **Okunamıyor, satır sayısı farklı ya da `row_count` boş** →
+     - saat klasörü `<ARCHIVE_LOCAL_DIR>/_quarantine/segment_traffic/…/hour=HH/`'e taşınıyor
+       (silinmiyor; hedef doluysa `hour=HH.1`);
+     - sonra saat yerel kopyası yokmuş gibi ele alınıyor. B2'de de yoksa `lost` olup tek kayıp
+       mesajına giriyor; mesaja "N saatin yerel kopyası … `_quarantine` altına taşındı" ekleniyor.
+   - Dry-run'da iki ayrı satır var: yeniden hash'lenecekler ve karantinaya gidecekler (saat
+     aralıklarıyla).
+   - `LOCAL_MISMATCH` ve `MISMATCH_NOTE` kaldırıldı; plan tuple'ı `PlanItem` dataclass'ı oldu.
+   - `_quarantine/`'i yerel kopya temizliği ve backfill görmez: ikisi de `<local_dir>/segment_traffic`
+     altına bakar.
+   - Testler (`tests/unit/test_archive_recovery.py`):
+     - `test_inspect_mismatched`: geçerli, kesik ve parquet olmayan dosya; satır sayısı farkı;
+       `row_count` boş.
+     - `world` fixture'ına okunan ama sha'sı tutmayan G saati eklendi; C saati bozuk dosya.
+     - `test_run_recovers_reshas_quarantines_and_marks_lost_once`: G yeniden hash'lenip yükleniyor,
+       uzak `.sha256` eşi yeni hash'i taşıyor; C karantinada ve `lost`; tek mesaj. İkinci turda aday
+       kalmıyor (eskiden C kalıyordu).
+     - `test_row_count_mismatch_is_quarantined_next_to_earlier_copy`: satır sayısı farkı ve `hour=HH.1`
+       soneki.
+     - `test_quarantined_hour_with_b2_object_is_verified_not_lost`.
+     - `test_resha_with_identical_b2_object_skips_upload`.
+2. **`--no-check-certificate` kaldırıldı** (`uploader._rclone_base`). Artık hiçbir rclone komutunda
+   yok (`grep -rn no-check-certificate src` boş). Yüklemenin doğrulamalı TLS ile çalıştığı buradan
+   denenemedi: B2'ye yazma yasak, testler yerel remote kullanıyor. Kontrol "Canlıya alırken yapılacak
+   tek seferlik işler" madde 6'da.
+3. **TODO.md ilke 1 ve 2** 4a'nın kabul edilen davranışına göre yeniden yazıldı:
+   - silme = B2'de doğrulanmış YA DA aynı diskte geçerli yerel kopyası olan saat;
+   - doğrulama = boyut + B2'nin yüklemede hesapladığı SHA-1; tam okuma kontrolü 4b restore drill'inde
+     örneklemeyle.
+4. **CLI job kapalıyken.** `recover.py` zaten `ARCHIVE_RECOVERY_ENABLED`'a bakmıyordu; bu artık teste
+   bağlı.
+   - `test_cli_dry_run_works_while_job_is_disabled`: `recovery_enabled=False` ile `main()` `--dry-run`
+     koşuyor. Çıkış kodu 0, rapor basılıyor, DB ve dosyalar değişmiyor, engine kapatılıyor; aynı
+     ayarla job `None` dönüyor.
+   - Aşağıdaki simülasyon da `ARCHIVE_RECOVERY_ENABLED=false` ile koşuldu.
+   - CLI docstring'i, `docs/ops.md` ("Kurtarma, ilk tur" ve "sha256'sı tutmayan yerel kopyalar") ve
+     tek seferlik işler madde 3 güncellendi.
+5. **Plan 4.6 (Faz 4b)** eklendi: B2'nin 403 "cap exceeded" yanıtı ayrı sınıflandırılacak; devre
+   kesici ve `b2_access` "B2 günlük kotası doldu" diyecek. 4b kapsam satırı ve kabul kriteri de
+   güncellendi.
+
+- **Plandan sapmalar (review düzeltmeleri):**
+  1. **Karantinadaki saatin B2'de nesnesi varsa `lost` yapılmıyor**; `.sha256` eşiyle doğrulanıyor
+     (talimat "lost yap" diyordu). Yerel dosya bozuk ama B2'de geçerli kopya varsa saat kayıp değil,
+     ve `lost` terminal. B2 listelemesi başarısızsa da `lost` yok (sapma 6 ile aynı kural).
+  2. **`row_count` boşsa satır sayısı karşılaştırılamıyor → karantina.** Talimattaki "satır sayısı
+     tutmuyorsa" kapsamında saydım.
+  3. **TODO.md ilke 4'e dokunmadım.** İlke "en eskiden yeniye" diyor; 4a'da sıra "önce vadesi gelmiş
+     en yeni saat, sonra en eskiler" oldu. Talimat yalnız 1 ve 2'yi istediği için değiştirmedim;
+     istersen onu da güncellerim.
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  261 passed, 1 warning in 10.75s      (önce 256; uyarı fastapi/starlette testclient deprecation, önceden vardı)
+  $ REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/integration -m integration -q
+  13 passed in 6.10s
+  $ ruff check --select F,E9,B src/scripts/archive/recovery.py src/scripts/archive/recover.py \
+      src/scripts/archive/uploader.py tests/unit/test_archive_recovery.py
+  All checks passed!
+  $ python -m src.services.job_manager
+  18 job; adlar ve sıra değişmedi (… enforce_retention_backstop :40, recover_archive :50)
+  ```
+- **Simülasyon (dev DB + yerel rclone remote'ları, gerçek küçük parquet'ler):** 285 `failed` saat.
+  279'u sha256 tutuyor, 2'sinin yerel dosyası yok. 2'si aynı satırlarla farklı sıkıştırmayla yeniden
+  yazılmış (sha tutmuyor, okunuyor). 1'i yarıdan kesik. 1'inde 5 satır eksik.
+  ```
+  $ ARCHIVE_RECOVERY_ENABLED=false python -m src.scripts.archive.recover --dry-run
+  Kurtarma adayı (bitmemiş, DB'de verisi yok): 285 saat, 95 gün, 2026-08-11 11:00 → 2026-11-13 13:00 UTC, 95 aralık
+  Yerel dosyası olan: 283 · sha256 tutan: 279 · tutmayan: 4
+  sha256 tutmayan, okunabilen ve satır sayısı tutan (sha256 yenilenip yüklenecek): 2 — 2 saat, 2 gün, 2026-09-13 12:00 → 2026-10-16 13:00 UTC, 2 aralık: 2026-09-13 12:00, 2026-10-16 13:00
+  sha256 tutmayan, okunamayan ya da satır sayısı tutmayan (_quarantine/ altına taşınacak, B2'de de yoksa lost): 2 — 2 saat, 2 gün, 2026-09-30 11:00 → 2026-11-02 12:00 UTC, 2 aralık: 2026-09-30 11:00, 2026-11-02 12:00
+  B2'de aynısı zaten var (yüklemeden verified): 0
+  Yerel kopyadan yüklenecek: 281 (tur başına 12)
+  Yerel yok, B2'de var (.sha256 ile doğrulanacak): 0
+  Kayıp (DB'de ve B2'de yok, geçerli yerel kopya yok → lost): 4 — 4 saat, 3 gün, 2026-08-24 12:00 → 2026-11-02 12:00 UTC, 3 aralık: 2026-08-24 12:00–13:00, 2026-09-30 11:00, 2026-11-02 12:00
+  --dry-run: işlem yapılmadı.
+  (çıkış 0; archive_state: failed|285, değişiklik yok)
+
+  $ python -m src.scripts.archive.recover --limit 300
+  WARNING kurtarma: 2026-09-30 11:00 yerel kopya okunamıyor (ArrowInvalid: Parquet magic bytes not found in footer. …); …/exports/_quarantine/segment_traffic/year=2026/month=09/day=30/hour=11 altına taşındı
+  WARNING kurtarma: 2026-11-02 12:00 yerel kopya satır sayısı tutmuyor (dosyada 50, archive_state'te 55); …/_quarantine/…/hour=12 altına taşındı
+  WARNING kurtarma: 2026-09-13 12:00 yerel kopya okunabiliyor, 52 satır archive_state ile aynı; sha256 df5a6dbc… → ff28d650…
+  WARNING kurtarma: 2026-10-16 13:00 yerel kopya okunabiliyor, 54 satır archive_state ile aynı; sha256 399d727f… → 43f5adff…
+  … (aynı rapor) …
+  Bu tur: kurtarılan 281, sha256 yenilenen 2, karantinaya taşınan 2, lost işaretlenen 4, başarısız 0, sonraki tura kalan 0
+  (30 sn; archive_state: cleaned|281, lost|4; 2026-09-13 12:00'ün yerel ve "B2" .sha256 eşi ff28d6505ce7…)
+
+  $ python -m src.scripts.archive.recover --dry-run
+  Kurtarma adayı yok (DB'de verisi kalmamış bitmemiş saat yok).
+
+  monitor_worker.archive_stats → failed_count=0, recovery_pending=0, lost_count=4
+  ```
+  `lost` satırlarının `error` alanı nedeni ve karantina yolunu taşıyor. Yeniden hash'lenenlerde
+  "sha256 güncellendi (eski: <64 hane>)" yazıyor. Simülasyon satırları sonra dev DB'den silindi
+  (`DELETE 285`; `archive_state` 0 satır, `segment_traffic` 220.201 satır, dokunulmadı).
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

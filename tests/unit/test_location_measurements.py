@@ -202,7 +202,7 @@ async def test_backfill_uses_sources_in_order_and_one_b2_day_per_run():
 
     report = await lm.backfill_missing(db.factory, lo, hi, store, b2, b2_budget=1)
     assert report.missing_before == 72
-    assert report.filled == {"segment_traffic_15m": 24, "bin_store": 12, "b2": 12}
+    assert report.filled == {"segment_traffic_15m": 24, "bin_store": 12, "local_archive": 0, "b2": 12}
     assert b2.fetched == [d2]                       # en yeni eksik gün önce, tek B2 günü
     assert report.missing_after == 24               # d1 bir sonraki çalıştırmaya kaldı
 
@@ -237,8 +237,26 @@ async def test_backfill_without_mapped_locations_is_noop():
     )
     assert report.as_dict() == {
         "missing_before": 0, "missing_after": 0,
-        "filled": {"segment_traffic_15m": 0, "bin_store": 0, "b2": 0}, "b2_days": [],
+        "filled": {"segment_traffic_15m": 0, "bin_store": 0, "local_archive": 0, "b2": 0},
+        "local_days": [], "b2_days": [],
     }
+
+
+async def test_backfill_tries_local_archive_before_b2_within_budget():
+    d1, d2, d3 = date(2026, 12, 13), date(2026, 12, 14), date(2026, 12, 15)
+    segs = [472]
+    db = FakeDB(LOCS[:1], bins([]))
+    store = FakeStore()
+    local = FakeB2(store, {d3: full_hours(d3, range(24), segs), d2: full_hours(d2, range(20), segs)})
+    b2 = FakeB2(store, {d2: full_hours(d2, range(24), segs), d1: full_hours(d1, range(24), segs)})
+    lo, hi = datetime(2026, 12, 13, tzinfo=UTC), datetime(2026, 12, 16, tzinfo=UTC)
+
+    report = await lm.backfill_missing(db.factory, lo, hi, store, b2, b2_budget=1, local=local, local_budget=2)
+    assert local.fetched == [d3, d2]                # en yeni gün önce, yerel bütçe 2 gün
+    assert b2.fetched == [d2]                       # yerelde eksik kalan 4 saat B2'den
+    assert report.filled == {"segment_traffic_15m": 0, "bin_store": 0, "local_archive": 44, "b2": 4}
+    assert report.local_days == ["2026-12-15", "2026-12-14"] and report.b2_days == ["2026-12-14"]
+    assert report.missing_after == 24               # d1: yerel bütçe ve B2 bütçesi doldu
 
 
 async def test_store_rows_read_only_mapped_segments():

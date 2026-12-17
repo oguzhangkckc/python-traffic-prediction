@@ -130,8 +130,46 @@ async def test_data_stale_fires_and_recovers(redis_client, rolled_back_db):
 
 
 async def test_real_queries_against_schema(rolled_back_db):
-    stats = await monitor_worker.archive_stats()
+    stats = await monitor_worker.archive_stats(datetime.now(timezone.utc))
     assert stats.failed_count >= 0 and stats.max_retry_unfinished >= 0
+    await monitor_worker.latest_archived_hour()
     assert await monitor_worker.database_size_bytes() > 0
     await monitor_worker.latest_prediction_at()
     await monitor_worker.latest_collected_at()
+
+
+async def _archive_row(conn, hour: datetime, status: str, retry: int = 0) -> None:
+    await conn.execute(
+        text(
+            "INSERT INTO archive_state (table_name, hour_bucket, status, retry_count) "
+            "VALUES ('segment_traffic', :h, :s, :r)"
+        ),
+        {"h": hour, "s": status, "r": retry},
+    )
+
+
+async def test_archive_stats_backlog_only_from_hours_with_data(rolled_back_db):
+    conn = rolled_back_db
+    now = datetime.now(timezone.utc)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    await conn.execute(text("DELETE FROM segment_traffic"))
+    await conn.execute(text("DELETE FROM archive_state WHERE table_name = 'segment_traffic'"))
+    for back in (5, 4, 3, 2):
+        await _insert_reading(conn, hour - timedelta(hours=back, minutes=-10))
+    await _archive_row(conn, hour - timedelta(hours=5), "verified")
+    await _archive_row(conn, hour - timedelta(hours=4), "failed", 3)
+    await _archive_row(conn, hour - timedelta(hours=30), "failed", 200)   # verisi yok → kurtarma
+    await _archive_row(conn, hour - timedelta(hours=31), "pending")
+    await _archive_row(conn, hour - timedelta(hours=40), "lost", 9)
+    await _archive_row(conn, hour - timedelta(hours=41), "cleaned")
+
+    stats = await monitor_worker.archive_stats(now)
+    assert (stats.failed_count, stats.max_retry_unfinished) == (1, 3)
+    assert stats.oldest_unarchived == hour - timedelta(hours=4)
+    assert (stats.recovery_pending, stats.lost_count) == (2, 1)
+    assert await monitor_worker.latest_archived_hour() == hour - timedelta(hours=5)
+
+    await conn.execute(
+        text("UPDATE archive_state SET status = 'verified' WHERE hour_bucket = :h"), {"h": hour - timedelta(hours=4)}
+    )
+    assert (await monitor_worker.archive_stats(now)).oldest_unarchived == hour - timedelta(hours=3)

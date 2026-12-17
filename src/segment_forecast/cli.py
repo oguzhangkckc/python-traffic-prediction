@@ -57,7 +57,8 @@ def cmd_ingest(a) -> None:
     s = _settings().segment_forecast
     store = BinStore(a.store or s.bins_dir)
     end = _date(a.to) if a.to else (datetime.now(timezone.utc).date() - timedelta(days=1))
-    stats = ingest_local(a.archive_root, store, _date(a.start), end, s.bin_minutes, a.overwrite, a.threads)
+    stats = ingest_local(a.archive_root, store, _date(a.start), end, s.bin_minutes, a.overwrite,
+                         a.threads or s.duckdb_threads, memory_limit=a.memory_limit or s.duckdb_memory_limit)
     print(json.dumps(stats, indent=2, default=str))
 
 
@@ -66,10 +67,11 @@ def cmd_ingest_b2(a) -> None:
     from src.segment_forecast.store import BinStore
 
     st = _settings()
-    store = BinStore(a.store or st.segment_forecast.bins_dir)
+    s = st.segment_forecast
+    store = BinStore(a.store or s.bins_dir)
     end = _date(a.to) if a.to else (datetime.now(timezone.utc).date() - timedelta(days=1))
-    stats = ingest_from_b2(st.archive, store, _date(a.start), end, a.tmp_dir, st.segment_forecast.bin_minutes,
-                           a.overwrite, a.threads)
+    stats = ingest_from_b2(st.archive, store, _date(a.start), end, a.tmp_dir, s.bin_minutes, a.overwrite,
+                           a.threads or s.duckdb_threads, memory_limit=a.memory_limit or s.duckdb_memory_limit)
     print(json.dumps(stats, indent=2, default=str))
 
 
@@ -158,7 +160,8 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--to", default=None, help="dahil; varsayılan dün (UTC)")
     sp.add_argument("--store", default=None)
     sp.add_argument("--overwrite", action="store_true")
-    sp.add_argument("--threads", type=int, default=None)
+    sp.add_argument("--threads", type=int, default=None, help="DuckDB; varsayılan SEGFC_DUCKDB_THREADS")
+    sp.add_argument("--memory-limit", default=None, help="DuckDB, örn. 1.5GB; varsayılan SEGFC_DUCKDB_MEMORY_LIMIT")
     sp.set_defaults(fn=cmd_ingest)
 
     sp = sub.add_parser("ingest-b2", help="B2'den gün gün indir → özetle → sil")
@@ -167,7 +170,8 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--store", default=None)
     sp.add_argument("--tmp-dir", default=None)
     sp.add_argument("--overwrite", action="store_true")
-    sp.add_argument("--threads", type=int, default=None)
+    sp.add_argument("--threads", type=int, default=None, help="DuckDB; varsayılan SEGFC_DUCKDB_THREADS")
+    sp.add_argument("--memory-limit", default=None, help="DuckDB, örn. 1.5GB; varsayılan SEGFC_DUCKDB_MEMORY_LIMIT")
     sp.set_defaults(fn=cmd_ingest_b2)
 
     sp = sub.add_parser("export-geometry", help="segment_geometry tablosunu JSON'a yaz")

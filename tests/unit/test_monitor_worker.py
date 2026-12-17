@@ -28,7 +28,9 @@ class World:
         self.latest: datetime | None | Exception = NOW - timedelta(minutes=2)
         self.prediction: datetime | None = NOW - timedelta(minutes=30)
         self.db_size: int | Exception = 2 * 1024**3
-        self.archive: ArchiveStats | Exception = ArchiveStats(0, 0, None, NOW - timedelta(hours=2))
+        self.archive: ArchiveStats | Exception = ArchiveStats(0, 0, NOW - timedelta(hours=1))
+        self.probe_error: dict[str, str | None] = {"upload_error": None, "download_error": None}
+        self.probes: list[datetime] = []
         self.disk: float | None = 40.0
         self.secrets: dict[str, str] = {}
         self.pings: list[tuple[str, str | None]] = []
@@ -57,8 +59,18 @@ def world(monkeypatch) -> World:
     async def db_size():
         return w._value(w.db_size)
 
-    async def archive():
+    async def archive(now):
         return w._value(w.archive)
+
+    async def latest_archived():
+        return NOW - timedelta(hours=2)
+
+    async def probe(archive_settings, latest_hour, now):
+        w.probes.append(now)
+        return {
+            "checked_at": now.isoformat(), "upload_remote": "b2:traffic-archive",
+            "download_remote": "b2s3:traffic-archive", **w.probe_error,
+        }
 
     async def ping(url, failure_reason):
         w.pings.append((url, failure_reason))
@@ -70,6 +82,8 @@ def world(monkeypatch) -> World:
     monkeypatch.setattr(monitor_worker, "latest_prediction_at", prediction)
     monkeypatch.setattr(monitor_worker, "database_size_bytes", db_size)
     monkeypatch.setattr(monitor_worker, "archive_stats", archive)
+    monkeypatch.setattr(monitor_worker, "latest_archived_hour", latest_archived)
+    monkeypatch.setattr(monitor_worker, "probe_b2_access", probe)
     monkeypatch.setattr(monitor_worker, "disk_used_pct", lambda path: w.disk)
     monkeypatch.setattr(monitor_worker, "secret_env", lambda: w.secrets)
     monkeypatch.setattr(monitor_worker, "_ping_healthcheck", ping)
@@ -105,7 +119,11 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
     assert status["open_alerts"] == 0
     assert status["data_latest_at"] == world.latest.isoformat()
-    assert status["archive_backlog_hours"] == 1.0  # NOW-2h saati arşivli → en eski eksik NOW-1h
+    assert status["archive_backlog_hours"] == 1.0
+    assert status["archive_recovery_pending"] == 0 and status["archive_lost_hours"] == 0
+    assert status["b2_access"] == {
+        "checked_at": NOW.isoformat(), "upload_ok": True, "download_ok": True, "download_closed_until": None,
+    }
     assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
     assert status["disk_used_pct"] == 40.0
     assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
@@ -170,9 +188,62 @@ async def test_check_error_resolves_when_check_works_again(world, fake_redis, no
     await _healthy_redis(fake_redis)
     world.archive = RuntimeError("x")
     await _run(fake_redis, notifier)
-    world.archive = ArchiveStats(0, 0, None, NOW - timedelta(hours=1))
+    world.archive = ArchiveStats(0, 0, NOW - timedelta(hours=1))
     assert await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5)) is True
     assert notifier.sent[-1].startswith("✅ Düzeldi: İzleme kontrolü çalışmadı: archive")
+
+
+async def test_recovery_pending_warns_separately_and_lost_stays_silent(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.archive = ArchiveStats(0, 0, NOW - timedelta(hours=1), recovery_pending=285, lost_count=40)
+    assert await _run(fake_redis, notifier) is True
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["open_alert_keys"] == ["archive_recovery_pending"]
+    assert status["archive_backlog_hours"] == 1.0
+    assert status["archive_lost_hours"] == 40
+    assert len(notifier.sent) == 1 and "Arşiv kurtarma bekliyor" in notifier.sent[0]
+
+    world.archive = ArchiveStats(0, 0, None, recovery_pending=0, lost_count=325)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    assert notifier.sent[-1].startswith("✅ Düzeldi: Arşiv kurtarma bekliyor")
+    assert json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["open_alert_keys"] == []
+
+
+async def test_b2_access_probe_runs_every_6_hours_and_warns(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    await _run(fake_redis, notifier)
+    await _run(fake_redis, notifier, now=NOW + timedelta(hours=5, minutes=55))
+    assert world.probes == [NOW]
+
+    world.probe_error = {"upload_error": None, "download_error": "Couldn't connect: f003 (30 sn)"}
+    later = NOW + timedelta(hours=6)
+    await _keep_fresh(fake_redis, world, later)
+    await _run(fake_redis, notifier, now=later)
+    assert world.probes == [NOW, later]
+    warning = [m for m in notifier.sent if "B2 erişim sorunu" in m]
+    assert len(warning) == 1
+    assert "B2'de yeni bir alan adı engellenmiş olabilir: indirme (b2s3:traffic-archive)" in warning[0]
+    b2 = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["b2_access"]
+    assert b2["upload_ok"] is True and b2["download_ok"] is False
+
+
+async def test_b2_access_status_shows_open_download_breaker(world, fake_redis, notifier):
+    from src.services.b2_download_breaker import DownloadBreaker
+
+    await _healthy_redis(fake_redis)
+    breaker = DownloadBreaker(fake_redis, NOW - timedelta(hours=1))
+    await breaker.record_failure("e1")
+    await breaker.record_failure("e2")
+    await _run(fake_redis, notifier)
+    closed = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["b2_access"]["download_closed_until"]
+    assert closed == (NOW + timedelta(hours=23)).isoformat()
+
+
+async def test_b2_access_skipped_when_archive_disabled(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    await _run(fake_redis, notifier, settings=_settings(archive_enabled=False))
+    assert world.probes == []
+    assert "b2_access" not in json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
 
 
 async def test_db_down_reports_data_stale_once(world, fake_redis, notifier):

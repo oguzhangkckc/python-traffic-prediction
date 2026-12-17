@@ -6,7 +6,7 @@ Her fonksiyon bir SQLAlchemy async session alır; commit/rollback çağıranın 
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import select, text
@@ -17,6 +17,15 @@ from src.infrastructure.database.models import ArchiveStateDB
 logger = logging.getLogger(__name__)
 
 TABLE_SEGMENT_TRAFFIC = "segment_traffic"
+HOUR = timedelta(hours=1)
+ARCHIVED = ("verified", "cleaned")
+# lost terminaldir: arşivleyici, kurtarma ve monitor onu bitmiş sayar
+FINISHED = ("verified", "cleaned", "lost")
+UNFINISHED = ("pending", "exported", "uploaded", "failed")
+
+
+def _now() -> datetime:
+    return datetime.now(tz=timezone.utc)
 
 
 async def get(
@@ -109,6 +118,72 @@ async def mark_failed(
         row.status = "failed"
         row.retry_count = (row.retry_count or 0) + 1
     row.error = error[:2000]  # sütun sınırı için kırp
+    row.last_attempt_at = _now()
+
+
+async def mark_attempt(session: AsyncSession, table: str, hour_bucket: datetime) -> None:
+    row = await _require(session, table, hour_bucket)
+    row.last_attempt_at = _now()
+
+
+async def mark_lost(session: AsyncSession, table: str, hour_bucket: datetime, reason: str) -> None:
+    row = await _require(session, table, hour_bucket)
+    row.status = "lost"
+    row.error = reason[:2000]
+    row.last_attempt_at = _now()
+
+
+async def list_states(
+    session: AsyncSession, table: str, lo: datetime, hi: datetime
+) -> dict[datetime, ArchiveStateDB]:
+    """lo <= hour_bucket <= hi aralığındaki kayıtlar (saat → satır)."""
+    result = await session.execute(
+        select(ArchiveStateDB).where(
+            ArchiveStateDB.table_name == table,
+            ArchiveStateDB.hour_bucket >= lo,
+            ArchiveStateDB.hour_bucket <= hi,
+        )
+    )
+    return {r.hour_bucket: r for r in result.scalars().all()}
+
+
+async def list_unfinished(
+    session: AsyncSession, table: str, before: datetime
+) -> list[ArchiveStateDB]:
+    """Bitmemiş (pending/exported/uploaded/failed) ve hour_bucket < before olan kayıtlar, en eski önce."""
+    result = await session.execute(
+        select(ArchiveStateDB)
+        .where(
+            ArchiveStateDB.table_name == table,
+            ArchiveStateDB.status.in_(UNFINISHED),
+            ArchiveStateDB.hour_bucket < before,
+        )
+        .order_by(ArchiveStateDB.hour_bucket.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def oldest_data_hour(session: AsyncSession, table: str, before: datetime) -> Optional[datetime]:
+    """Tablodaki (collected_at < before) en eski verinin saati; bundan eski saatlerde DB'de veri yok."""
+    result = await session.execute(
+        text(
+            f"SELECT date_trunc('hour', MIN(collected_at)) FROM {table} "  # noqa: S608
+            f"WHERE collected_at < :before"
+        ),
+        {"before": before},
+    )
+    return result.scalar_one_or_none()
+
+
+async def hour_has_rows(session: AsyncSession, table: str, hour_bucket: datetime) -> bool:
+    result = await session.execute(
+        text(
+            f"SELECT EXISTS (SELECT 1 FROM {table} "  # noqa: S608
+            f"WHERE collected_at >= :lo AND collected_at < :hi)"
+        ),
+        {"lo": hour_bucket, "hi": hour_bucket + HOUR},
+    )
+    return bool(result.scalar_one())
 
 
 async def list_verified_unclean(
@@ -146,44 +221,21 @@ async def list_pending_or_failed(
 async def oldest_unarchived_hour(
     session: AsyncSession, table: str, cutoff: datetime
 ) -> Optional[datetime]:
-    """DB'deki en eski arşivlenmemiş saati döner.
+    """DB'de verisi olan (collected_at < cutoff) ve verified/cleaned olmayan en eski saat.
 
-    segment_traffic'teki en eski collected_at'i saat'e truncate eder,
-    sonra bunu archive_state ile karşılaştırır.
+    Saatleri en eski veriden yürür; yalnız arşivlenmemiş saatlerde EXISTS sorgular (eskiden
+    tablonun tamamını GROUP BY ile tarıyordu).
     """
-    # Tablo adına göre dinamik sorgu — şimdilik sadece segment_traffic destekleniyor
-    result = await session.execute(
-        text(
-            f"SELECT date_trunc('hour', MIN(collected_at)) "  # noqa: S608
-            f"FROM {table} WHERE collected_at < :cutoff"
-        ),
-        {"cutoff": cutoff},
-    )
-    oldest_in_db = result.scalar_one_or_none()
-    if oldest_in_db is None:
+    hour = await oldest_data_hour(session, table, cutoff)
+    if hour is None:
         return None
-
-    # Bu saat zaten verified/cleaned mi?
-    state = await get(session, table, oldest_in_db)
-    if state and state.status in ("verified", "cleaned"):
-        # En eski arşivlenmemiş saati bul (archive_state'e bakarak)
-        result2 = await session.execute(
-            text(
-                f"SELECT date_trunc('hour', collected_at) AS h "  # noqa: S608
-                f"FROM {table} "
-                f"WHERE collected_at < :cutoff "
-                f"GROUP BY h "
-                f"ORDER BY h ASC"
-            ),
-            {"cutoff": cutoff},
-        )
-        for (hour,) in result2.fetchall():
-            s = await get(session, table, hour)
-            if s is None or s.status not in ("verified", "cleaned"):
-                return hour
-        return None
-
-    return oldest_in_db
+    states = await list_states(session, table, hour, cutoff)
+    while hour < cutoff:
+        state = states.get(hour)
+        if (state is None or state.status not in ARCHIVED) and await hour_has_rows(session, table, hour):
+            return hour
+        hour += HOUR
+    return None
 
 
 async def _require(

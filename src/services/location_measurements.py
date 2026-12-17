@@ -5,7 +5,8 @@ medyanlarının ortalaması, ardından bu bin değerlerinin ortalaması (her bin
 En az MIN_VALID_BINS geçerli bin yoksa o saat yazılmaz.
 
 Eksik saatleri dolduran kaynaklar, ucuzdan pahalıya:
-  segment_traffic_15m (canlı, 21 gün) → bin deposu (günlük parquet) → B2 ham arşivi (gün başına)
+  segment_traffic_15m (canlı, 21 gün) → bin deposu (günlük parquet) → yerel arşiv kopyası
+  (ARCHIVE_LOCAL_DIR, verified saatler ARCHIVE_LOCAL_KEEP_DAYS gün) → B2 indirme remote'u (gün başına)
 """
 
 from __future__ import annotations
@@ -222,17 +223,23 @@ class BinDayStore(Protocol):
                    segment_ids: np.ndarray | None = None) -> pd.DataFrame: ...
 
 
-class B2DayFetcher(Protocol):
+class DayFetcher(Protocol):
     async def can_fetch(self, day: date) -> bool: ...
     async def fetch(self, day: date) -> None:
         """Günün ham arşivini özetleyip bin deposuna (üzerine) yazar."""
+
+
+B2DayFetcher = DayFetcher
 
 
 @dataclass
 class BackfillReport:
     missing_before: int = 0
     missing_after: int = 0
-    filled: dict[str, int] = field(default_factory=lambda: {"segment_traffic_15m": 0, "bin_store": 0, "b2": 0})
+    filled: dict[str, int] = field(
+        default_factory=lambda: {"segment_traffic_15m": 0, "bin_store": 0, "local_archive": 0, "b2": 0}
+    )
+    local_days: list[str] = field(default_factory=list)
     b2_days: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -240,6 +247,7 @@ class BackfillReport:
             "missing_before": self.missing_before,
             "missing_after": self.missing_after,
             "filled": dict(self.filled),
+            "local_days": list(self.local_days),
             "b2_days": list(self.b2_days),
         }
 
@@ -279,11 +287,15 @@ async def backfill_missing(
     lo: datetime,
     hi: datetime,
     store: BinDayStore | None,
-    b2: B2DayFetcher | None = None,
+    b2: DayFetcher | None = None,
     b2_budget: int = 1,
+    *,
+    local: DayFetcher | None = None,
+    local_budget: int = 2,
 ) -> BackfillReport:
     """[lo, hi) aralığında eksik saatleri kaynak sırasıyla doldurur; en yeni gün önce
-    (lag_1..lag_24 en çok son günü kullanır). B2'den çalıştırma başına en fazla b2_budget gün."""
+    (lag_1..lag_24 en çok son günü kullanır): 15m → bin deposu → yerel arşiv kopyası
+    (çalıştırma başına ≤ local_budget gün) → B2 indirme remote'u (≤ b2_budget gün)."""
     report = BackfillReport()
     async with session_factory() as session:
         locations = await load_mapped_locations(session)
@@ -292,7 +304,8 @@ async def backfill_missing(
     if not missing:
         return report
 
-    b2_used = 0
+    used = {"local_archive": 0, "b2": 0}
+    fetchers = [("local_archive", local, local_budget, report.local_days), ("b2", b2, b2_budget, report.b2_days)]
     for day in sorted(missing, reverse=True):
         pending = missing[day]
         hours = [h for _, h in pending]
@@ -304,13 +317,17 @@ async def backfill_missing(
             rows = await _rows_from_store(store, day, locations)
             report.filled["bin_store"] += await _apply(session_factory, rows, pending, locations)
 
-        if pending and store is not None and b2 is not None and b2_used < b2_budget and await b2.can_fetch(day):
-            b2_used += 1
-            report.b2_days.append(day.isoformat())
-            await b2.fetch(day)
+        for name, fetcher, budget, days in fetchers:
+            if not pending or store is None or fetcher is None or used[name] >= budget:
+                continue
+            if not await fetcher.can_fetch(day):
+                continue
+            used[name] += 1
+            days.append(day.isoformat())
+            await fetcher.fetch(day)
             if store.has_day(day):
                 rows = await _rows_from_store(store, day, locations)
-                report.filled["b2"] += await _apply(session_factory, rows, pending, locations)
+                report.filled[name] += await _apply(session_factory, rows, pending, locations)
 
     report.missing_after = sum(len(v) for v in missing.values())
     return report

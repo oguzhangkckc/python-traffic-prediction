@@ -47,15 +47,22 @@ src/
     segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins + export_daily_segment_bins
                            #   bağlı (Faz 3a); tahmin/profil/doğrulama job'ları henüz bağlı değil (Faz 6)
     location_measurements.py # TKM 15 dk bin → lokasyon saatlik ölçümü (source='tkm_segment'), eksik saat
-                           #   tespiti, 15m → bin deposu → B2 sırasıyla backfill (saf mantık + SQL)
+                           #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL)
     location_worker.py     # materialize_location_measurements (:05), backfill_location_measurements (:25),
                            #   location_startup_catchup (açılışta kuyruğa atılır; on_startup'ı bloklamaz)
+    archive_worker.py      # Arşiv job'ları: archive_segment_traffic (:10, önce en yeni saat, başarısızlar
+                           #   1→24 sa geri çekilir), cleanup_archived_data (:30, + yerel kopya tutma süresi),
+                           #   enforce_retention_backstop (:40, native retention yerine koşullu silme + disk
+                           #   acil durumu), recover_archive (:50, ilk tur dry-run), daily manifest, şema yedeği
+    b2_download_breaker.py # B2 indirme devre kesici (2 ardışık hata → 24 sa kapalı + tek warning; Redis b2dl:*)
     job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada;
                            #   her job with_heartbeat ile sarılı, max_silence alanı var)
     job_heartbeat.py       # job:last_ok/last_err:{ad} Redis kaydı (functools.wraps — ARQ adları korunur)
     monitor_worker.py      # monitor_system (5 dk) + daily_summary (06:00 UTC) job'ları, health durumu
-    monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*,
-                           #   disk, predictions_stale, predictions_degraded, secret_expiry, calendar_package
+    monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*
+                           #   (backlog yalnız DB'de verisi olan saatlerden; lost hiçbir kontrole girmez),
+                           #   archive_recovery_pending, b2_access (6 sa'de bir), disk, predictions_stale,
+                           #   predictions_degraded, secret_expiry, calendar_package
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
@@ -69,10 +76,17 @@ src/
     cache/redis_manager.py # Redis cache (prediction key format: prediction:{code}:{horizon}h)
     logging/setup.py       # Structured logging config
     notify/                # Bildirim: Telegram (birincil) + SMTP, AlertManager (tekrar bastırma,
-                           #   düzelme mesajı; Redis alert:state:{key}), kanal yoksa no-op
+                           #   düzelme mesajı; Redis alert:state:{key}; notify_event = durumsuz tek mesaj),
+                           #   kanal yoksa no-op
+    rclone.py              # Tek rclone komut tabanı (ağ bayrakları + ARCHIVE_RCLONE_EXTRA_ARGS), download_remote
+                           #   (ARCHIVE_DOWNLOAD_REMOTE, boşsa ARCHIVE_B2_REMOTE), lsjson/cat/lsf yardımcıları
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder (CSV saatleri Europe/Istanbul olarak yorumlanır)
     backfill_location_measurements.py # Elle saatlik lokasyon ölçümü doldurma (job'la aynı mantık)
+    archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
+                    #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
+                    #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
+                    #   backstop (koşullu silme), local_copies (yerel kopya tutma süresi), state (archive_state)
     source_diff_report.py # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur)
     train_model.py  # Model training pipeline
 
@@ -80,7 +94,7 @@ config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, Tk
                     #                    SegmentForecast)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0017)
+migrations/         # Alembic migrations (0001→0018)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -153,7 +167,10 @@ cd docker && docker compose -f docker-compose.dev.yml -f docker-compose.dev.redi
 python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 500
 python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-09-20 --to 2026-11-22 --store /tmp/synth_bins
 python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp/synth/segment_geometry.json --models-dir /tmp/synth_models
-# Gerçek veri: ingest-b2 (B2'den gün gün), export-geometry (DB'den), predict (çevrimdışı)
+# Gerçek veri: ingest-b2 (indirme remote'undan gün gün; --threads/--memory-limit), export-geometry, predict
+
+# Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run; ARCHIVE_RECOVERY_ENABLED=false iken de çalışır)
+python -m src.scripts.archive.recover --dry-run
 ```
 
 ## Şema Yönetimi
@@ -192,6 +209,13 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
 - SEGFC_* (segment tahmini; BIN_MINUTES/BINS_DIR/TMP_DIR/DUCKDB_* Faz 3a job'larınca kullanılıyor) → `.env.example`
 - PREDICTION_MAX_DATA_AGE_HOURS=3 (bundan eski gerçek ölçümle tahmin degraded)
+- ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)
+  bunu kullanır, boşsa ARCHIVE_B2_REMOTE. B2'nin native indirme host'ları (f00X) BTK engelli → prod'da
+  S3 endpoint'li salt okunur `b2s3:traffic-archive`. Yükleme/doğrulama/listeleme ARCHIVE_B2_REMOTE'ta
+- ARCHIVE_LOCAL_KEEP_DAYS=35, ARCHIVE_BACKSTOP_DAYS=10, ARCHIVE_EMERGENCY_DISK_PCT=90,
+  ARCHIVE_RECOVERY_ENABLED / _HOURS_PER_RUN → `.env.example`, işletim `docs/ops.md` "Arşiv"
+- segment_traffic'te native retention yok (0018 kaldırdı): DB'den silme yalnız verified ya da geçerli yerel
+  kopyalı saatlerde (enforce_retention_backstop); archive_state.status'ta 'lost' terminaldir
 - Takvim için env yok: tatiller `holidays` paketinden (sürüm constraints.txt'te sabit), istisnalar
   admin panelinden. `datasets_for_preprocessing/tr_holidays_official_and_religious.csv` yalnız
   notebook'lar ve eski-anlam testi için (imaja girmez)
@@ -260,8 +284,13 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 - [x] Faz 3a — canlı veri: lokasyon eşlemesi DB'de (migration 0017), 15 dk özet + saatlik lokasyon
       ölçümü + kendini tamamlayan backfill job'ları, tahmin-lag dalı kaldırıldı (degraded mod),
       özellikler yerel saatle, predictions_degraded alarmı
-- [ ] Faz 3b — kalan 8 lokasyonun eşlemesi + sync_location_segments (3.3)
-- [ ] Faz 4–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
+- [ ] Faz 3b — kalan 8 lokasyonun eşlemesi + sync_location_segments (3.3); adım 1 (aday tablosu) hazır
+- [x] Faz 4a — arşiv kurtarma ('lost' + tek mesaj), head-of-line blocking yok (en yeni saat önce + geri
+      çekilme), native retention → koşullu silme (migration 0018), tek rclone komut tabanı, ayrı indirme
+      remote'u (BTK), indirme devre kesici, B2 erişim kontrolü, yerel kopya tutma süresi
+- [ ] Faz 4b — restore drill (Pi'de, indirme remote'uyla), şema yedeğinin genişletilmesi (4.5),
+      rclone auth/kota hata kalıbı alarmı (4.3 kalanı)
+- [ ] Faz 5–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

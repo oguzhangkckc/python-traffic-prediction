@@ -10,6 +10,7 @@ from src.infrastructure.notify.base import Level
 from src.services.monitor_checks import (
     ArchiveStats,
     check_archive,
+    check_b2_access,
     check_calendar_package,
     check_data_freshness,
     check_disk,
@@ -138,8 +139,8 @@ def test_failing_job_without_any_success_alarms_despite_restarts():
     ).level is None
 
 
-def _archive(failed=0, retry=0, oldest_unfinished=None, last_archived=None):
-    return ArchiveStats(failed, retry, oldest_unfinished, last_archived)
+def _archive(failed=0, retry=0, oldest_unarchived=None, recovery_pending=0, lost=0):
+    return ArchiveStats(failed, retry, oldest_unarchived, recovery_pending, lost)
 
 
 def _by_key(results):
@@ -147,36 +148,62 @@ def _by_key(results):
 
 
 def test_archive_healthy():
-    levels = _by_key(check_archive(_archive(last_archived=ago(hours=2)), NOW))
-    assert levels == {"archive_failed": None, "archive_backlog": None, "archive_retry": None}
+    levels = _by_key(check_archive(_archive(oldest_unarchived=ago(hours=1)), NOW))
+    assert levels == {
+        "archive_failed": None, "archive_backlog": None, "archive_retry": None,
+        "archive_recovery_pending": None,
+    }
 
 
 def test_archive_failed_and_retry():
-    levels = _by_key(check_archive(
-        _archive(failed=2, retry=4, oldest_unfinished=ago(hours=3), last_archived=ago(hours=2)), NOW
-    ))
+    levels = _by_key(check_archive(_archive(failed=2, retry=4, oldest_unarchived=ago(hours=3)), NOW))
     assert levels["archive_failed"] is Level.WARNING
     assert levels["archive_retry"] is Level.CRITICAL
     assert levels["archive_backlog"] is None
 
 
 @pytest.mark.parametrize(
-    ("last_archived", "level"),
+    ("oldest", "level"),
     [(ago(hours=5), None), (ago(hours=8), Level.WARNING), (ago(hours=80), Level.CRITICAL)],
 )
-def test_archive_backlog_from_last_archived(last_archived, level):
-    assert _by_key(check_archive(_archive(last_archived=last_archived), NOW))["archive_backlog"] is level
+def test_archive_backlog_from_oldest_unarchived_hour_with_data(oldest, level):
+    stats = _archive(oldest_unarchived=oldest)
+    assert _by_key(check_archive(stats, NOW))["archive_backlog"] is level
+    assert stats.backlog(NOW) == NOW - oldest
 
 
-def test_archive_backlog_uses_oldest_unfinished_hour():
-    stats = _archive(oldest_unfinished=ago(hours=10), last_archived=ago(hours=1))
-    assert _by_key(check_archive(stats, NOW))["archive_backlog"] is Level.WARNING
-    assert stats.backlog(NOW) == timedelta(hours=10)
-
-
-def test_archive_without_any_state():
+def test_archive_without_unarchived_data_has_no_backlog():
     assert _archive().backlog(NOW) is None
     assert _by_key(check_archive(_archive(), NOW))["archive_backlog"] is None
+
+
+def test_recovery_pending_is_a_separate_warning_and_lost_enters_no_check():
+    results = {r.key: r for r in check_archive(_archive(recovery_pending=285, lost=40), NOW)}
+    assert {k: r.level for k, r in results.items()} == {
+        "archive_failed": None, "archive_backlog": None, "archive_retry": None,
+        "archive_recovery_pending": Level.WARNING,
+    }
+    detail = results["archive_recovery_pending"].detail
+    assert "285 saat" in detail and "recover_archive" in detail
+
+    assert set(_by_key(check_archive(_archive(lost=325), NOW)).values()) == {None}
+
+
+def test_b2_access_check():
+    assert check_b2_access(None).level is None
+    ok = {"upload_remote": "b2:traffic-archive", "download_remote": "b2s3:traffic-archive",
+          "upload_error": None, "download_error": None}
+    assert check_b2_access(ok).level is None
+
+    result = check_b2_access({**ok, "download_error": "zaman aşımı (30 sn)"})
+    assert result.key == "b2_access" and result.level is Level.WARNING
+    assert result.detail.startswith(
+        "B2'de yeni bir alan adı engellenmiş olabilir: indirme (b2s3:traffic-archive)"
+    )
+
+    both = check_b2_access({**ok, "upload_error": "exit 1", "download_error": "exit 3"})
+    assert "yükleme/listeleme (b2:traffic-archive): exit 1" in both.detail
+    assert "indirme (b2s3:traffic-archive): exit 3" in both.detail
 
 
 @pytest.mark.parametrize(("pct", "level"), [(79.9, None), (80, Level.WARNING), (90, Level.CRITICAL)])

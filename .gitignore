@@ -46,3 +46,6 @@ dist/
 # Logs
 logs/
 *.log
+
+# 15 dk bin deposu (yerelde üretilir, Pi'ye kopyalanır; repoya girmez)
+segment_bins/

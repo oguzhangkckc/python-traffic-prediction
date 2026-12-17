@@ -164,16 +164,10 @@ def ingest_local(
 
 # ── B2 (rclone) ────────────────────────────────────────────────────────────────
 
-def _rclone_base(archive_settings) -> list[str]:
-    cmd = [archive_settings.rclone_bin]
-    if archive_settings.rclone_config:
-        cmd += ["--config", archive_settings.rclone_config]
-    cmd += list(getattr(archive_settings, "rclone_extra_argv", []) or [])
-    return cmd
-
-
 def rclone_copy_days(archive_settings, dest_root: Path, days: list[date], transfers: int = 8) -> None:
-    """Verilen günlerin ham arşiv dosyalarını B2'den dest_root altına kopyala."""
+    """Verilen günlerin ham arşiv dosyalarını indirme remote'undan dest_root altına kopyala."""
+    from src.infrastructure.rclone import DOWNLOAD_TIMEOUT_PER_DAY_SECONDS, download_remote, rclone_base
+
     dest_root = Path(dest_root)
     # rclone filtre kuralları sırayla değerlendirilir, ilk eşleşen kazanır:
     # önce checksum/manifest'i dışla, sonra istenen günleri al, gerisini dışla.
@@ -184,17 +178,17 @@ def rclone_copy_days(archive_settings, dest_root: Path, days: list[date], transf
         fh.write("- **\n")
         filter_file = fh.name
     try:
-        cmd = _rclone_base(archive_settings) + [
+        remote = download_remote(archive_settings)
+        cmd = rclone_base(
+            archive_settings, "--transfers", str(transfers), "--checkers", str(transfers * 2), "--fast-list",
+        ) + [
             "copy",
-            f"{archive_settings.b2_remote}/{TABLE}",
+            f"{remote}/{TABLE}",
             str(dest_root / TABLE),
             "--filter-from", filter_file,
-            "--transfers", str(transfers),
-            "--checkers", str(transfers * 2),
-            "--fast-list",
         ]
-        logger.info("rclone: %d gün indiriliyor → %s", len(days), dest_root)
-        subprocess.run(cmd, check=True, timeout=max(600, 300 * len(days)))
+        logger.info("rclone: %d gün indiriliyor (%s) → %s", len(days), remote, dest_root)
+        subprocess.run(cmd, check=True, timeout=DOWNLOAD_TIMEOUT_PER_DAY_SECONDS * len(days))
     finally:
         Path(filter_file).unlink(missing_ok=True)
 
