@@ -408,6 +408,17 @@ canlı doğrulukları ölçülmüyor.
       `traffic_measurements` (`source='tkm_segment'`), hava Open-Meteo Archive (mevcut
       `preprocess_locations.py` fonksiyonları, `weather_cache` ile), takvim Faz 2 modülünden.
       `--source csv` eski yol olarak kalsın.
+  - **Derin geçmiş kendiliğinden dolsun (Faz 3b'de eklenen not):** 3a'nın
+    `backfill_location_measurements` job'u yalnız son 8 günü dolduruyor. 5.3'ün "≥ 28 gün
+    `tkm_segment`" şartı için retrain job'u yetersiz geçmiş gördüğünde eksik günleri arşivden
+    geriye doğru doldurmalı. Kaynak sırası: bin deposu (`SEGFC_BINS_DIR`) → B2 ham arşivi
+    (`ingest_from_b2`). B2'den çalıştırma başına sınırlı sayıda gün çekilir; aynı Redis işareti
+    (`backfill:b2_tried:<gün>`) ve Pi limitleri (`SEGFC_DUCKDB_*`, `SEGFC_TMP_DIR`) kullanılır.
+    Mevcut `location_measurements.backfill_missing(lo, hi, …)` pencere aldığı için yeniden
+    kullanılabilir. Böylece Faz 5 de elle adım gerektirmez. Geçmiş tamamlanana kadar lokasyon
+    "atlandı (geçmiş X/28 gün)" diye raporlanır. Haftalık retrain'de günlük bütçe yavaş
+    kalırsa, istenen geniş pencereyi saatlik backfill job'unun B2 bütçesiyle doldurmak da
+    seçenek; tasarım Faz 5'te.
 - [ ] 5.2 **Model deposu kalıcı volume'de:** prod'da `MODELS_DIR=/var/lib/traffic-archive/models`
       (worker ve api için; api'ye volume'ü salt okunur bağla). `model_loader` önce bu dizine, yoksa
       imajdaki `models_saved/`'e baksın. Aktif sürüm `model_registry.is_active`'ten okunsun;
@@ -1528,7 +1539,8 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
   3. **asyncpg + naive datetime tuzağı.** asyncpg naive datetime'ı timestamptz'ye **process'in yerel
      saat dilimiyle** çeviriyor. Mac'te (TZ +03) seed doğru yazılıyor (naive 08:00 → 05:00Z).
      Container'da (`TZ` tanımsız = UTC) aynı satır 08:00Z oluyor, yani 3 saat kayık. Prod'daki 2025
-     `csv_seed` satırları seed'in nerede koşulduğuna göre kayık olabilir.
+     `csv_seed` satırları seed'in nerede koşulduğuna göre kayık olabilir. *(Faz 3b başı: prod'da
+     `traffic_measurements` boş; sorun prod'da yok.)*
      - Canlı tahmini etkilemez: son 168 saatte 2025 satırı yok.
      - Faz 5 eğitimi DB'den okursa etkiler. Kontrol sorgusu tek seferlik işler 1'de.
      - `seed_data` artık TZ'den bağımsız; test `TZ=UTC` altında da geçiyor.
@@ -1831,7 +1843,9 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
       İlk 12 satır Faz 2 ile aynı ad ve sırada (yalnız `generate_predictions` zamanı :07). Yeni 4
       job sona eklendi. `location_startup_catchup` cron değil, yalnız `functions` listesinde.
 - **Canlıya alırken yapılacak tek seferlik işler:**
-  1. **Prod `csv_seed` saat kayması kontrolü** (bulgu 3; karar senin). Pi'de `psql`:
+  1. ~~**Prod `csv_seed` saat kayması kontrolü**~~ — **gerek kalmadı** (Faz 3b başı): prod'da
+     `traffic_measurements` tamamen boş (admin panelinde exact count 0), kayık satır yok.
+     Aşağıdaki sorgu yalnız kayıt için duruyor. (bulgu 3) Pi'de `psql`:
      ```sql
      SELECT (m.time AT TIME ZONE 'Europe/Istanbul') AS yerel, m.average_speed
      FROM traffic_measurements m JOIN traffic_locations l ON l.id = m.location_id
