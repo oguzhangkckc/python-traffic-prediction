@@ -1,12 +1,14 @@
 """Faz 3a gerçek dev DB ile (pytest -m integration).
 
-Gereken: docker/docker-compose.dev.yml timescaledb (5433), migration 0017 uygulanmış.
+Gereken: docker/docker-compose.dev.yml timescaledb (5433), migration 0019 uygulanmış.
 Tüm yazmalar tek bir transaction içinde yapılır ve test sonunda geri alınır; sentetik veriler
 gerçek veriyle çakışmasın diye 2020 tarihli ve 99xxxx segment id'li.
 """
 
 from __future__ import annotations
 
+import json
+import math
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -23,7 +25,10 @@ from config.settings import get_settings
 from src.infrastructure.database import connection
 from src.segment_forecast.ingest import aggregate_files
 from src.segment_forecast.store import BinStore
+from src.infrastructure.notify import Level
 from src.services import location_measurements as lm
+from src.services import location_worker as lw
+from src.services.location_mapping import bearing_diff
 from src.services import segment_forecast_worker as sfw
 
 pytestmark = pytest.mark.integration
@@ -141,7 +146,8 @@ async def _mapped(session_factory):
     async with session_factory() as session:
         locations = await lm.load_mapped_locations(session)
     by_code = {loc.code: loc for loc in locations}
-    assert set(by_code) >= {"FSM_AVRUPA", "FSM_AVRUPA_DONUS", "D100_15TEMMUZ_AVRUPA", "D100_15TEMMUZ_AVRUPA_DONUS"}
+    assert set(by_code) >= {"FSM_AVRUPA", "FSM_AVRUPA_DONUS", "D100_15TEMMUZ_AVRUPA", "D100_15TEMMUZ_AVRUPA_DONUS",
+                            "D100_KARTAL", "D100_KARTAL_DONUS", "KUMKAPI", "KUMKAPI_DONUS"}
     return by_code
 
 
@@ -153,7 +159,7 @@ async def _insert_bins(session_factory, rows) -> None:
         await session.commit()
 
 
-async def test_migration_0017_mapping_and_bearing(session_factory):
+async def test_migrations_0017_0019_mapping_and_bearing(session_factory):
     async with session_factory() as session:
         rows = (await session.execute(text(
             "SELECT code, segment_ids, segment_bearing, mapping_updated_at "
@@ -161,14 +167,20 @@ async def test_migration_0017_mapping_and_bearing(session_factory):
         ))).all()
     got = {r.code: r.segment_ids for r in rows}
     assert got == {
-        "D100_15TEMMUZ_AVRUPA": [10444], "D100_15TEMMUZ_AVRUPA_DONUS": [444],
+        "CAGLAYAN": [1746], "CAGLAYAN_DONUS": [11746],
+        "D100_15TEMMUZ_AVRUPA": [442, 443], "D100_15TEMMUZ_AVRUPA_DONUS": [10443, 10442],
+        "D100_KARTAL": [325], "D100_KARTAL_DONUS": [10325],
+        "D100_KOZYATAGI": [314], "D100_KOZYATAGI_DONUS": [10314],
         "FSM_AVRUPA": [472], "FSM_AVRUPA_DONUS": [10472],
+        "KUMKAPI": [2095], "KUMKAPI_DONUS": [12095],
     }
     assert all(r.mapping_updated_at is not None for r in rows)
     bearings = {r.code: r.segment_bearing for r in rows}
     if bearings["FSM_AVRUPA"] is not None:  # geometri senkronlu DB'de dolu
         assert 45 < bearings["FSM_AVRUPA"] < 135          # Avrupa → Anadolu: doğu
-        assert 225 < bearings["FSM_AVRUPA_DONUS"] < 315
+        for code in got:
+            if not code.endswith("_DONUS"):
+                assert bearing_diff(bearings[code], bearings[f"{code}_DONUS"]) > 135, code
 
 
 async def test_materialize_sql_matches_pandas_and_respects_seed_rows(session_factory):
@@ -255,6 +267,7 @@ async def test_api_reads_mapping_from_db(session_factory):
         await session.execute(text(
             "UPDATE traffic_locations SET segment_ids = ARRAY[990010, 472] WHERE code = 'FSM_AVRUPA'"
         ))
+        await session.execute(text("UPDATE traffic_locations SET segment_ids = NULL WHERE code = 'KUMKAPI'"))
         await session.commit()
 
     app = FastAPI()
@@ -268,3 +281,187 @@ async def test_api_reads_mapping_from_db(session_factory):
 
         cmp = (await client.get("/api/v1/predictions/FSM_AVRUPA/comparison")).json()
         assert cmp["actual"], cmp   # yeni eşlemedeki 990010 segmentinin verisi geldi
+
+
+# ── Faz 3b ────────────────────────────────────────────────────────────────────
+
+async def test_recompute_history_rewrites_with_new_segments(session_factory, tmp_path):
+    locs = await _mapped(session_factory)
+    fwd, back = locs["D100_15TEMMUZ_AVRUPA"], locs["D100_15TEMMUZ_AVRUPA_DONUS"]
+    rows = []
+    for q in range(4):
+        b = T0 + timedelta(minutes=15 * q)
+        rows += [(b, 10444, 20.0), (b, 442, 60.0), (b, 443, 70.0), (b, 444, 80.0), (b, 10443, 30.0)]
+    await _insert_bins(session_factory, rows)
+    async with session_factory() as session:
+        await session.execute(text(
+            "INSERT INTO traffic_measurements (time, location_id, average_speed, direction, source) VALUES "
+            "(:t, :f, 20.0, 'avrupa_to_anadolu', 'tkm_segment'), "
+            "(:t, :b, 80.0, 'anadolu_to_avrupa', 'tkm_segment'), "
+            "(:t2, :f, 33.0, 'avrupa_to_anadolu', 'csv_seed')"
+        ), {"t": T0, "t2": T0 + timedelta(hours=1), "f": fwd.id, "b": back.id})
+        await session.commit()
+    store = BinStore(tmp_path / "bins")
+    times = pd.date_range("2020-01-06T11:00Z", periods=4, freq="15min")
+    store.write_day(DAY, pa.Table.from_pandas(pd.DataFrame({
+        "bin_start": list(times) * 2,
+        "segment_id": np.array([442] * 4 + [10442] * 4, dtype=np.int32),
+        "speed_kmh": np.float32(50.0),
+    }), preserve_index=False))
+
+    codes = [fwd.code, back.code]
+    lo, hi = datetime(2020, 1, 6, tzinfo=UTC), datetime(2020, 1, 7, tzinfo=UTC)
+    report = await lm.recompute_history(session_factory, store, codes, lo, hi)
+    assert report.written == {"segment_traffic_15m": 2, "bin_store": 1}
+    assert (report.changed, report.unchanged, report.added) == (2, 0, 1)
+    assert report.values[(fwd.id, T0)] == (20.0, 65.0)
+    assert report.values[(back.id, T0)] == (80.0, 30.0)
+    async with session_factory() as session:
+        got = dict((await session.execute(text(
+            "SELECT location_id::text || '@' || to_char(time AT TIME ZONE 'UTC', 'HH24'), average_speed "
+            "FROM traffic_measurements WHERE location_id IN (:f, :b) AND time >= :lo AND time < :hi"
+        ), {"f": fwd.id, "b": back.id, "lo": lo, "hi": hi})).all())
+    assert got == {f"{fwd.id}@10": 65.0, f"{back.id}@10": 30.0, f"{fwd.id}@11": 33.0, f"{back.id}@11": 50.0}
+
+    again = await lm.recompute_history(session_factory, store, codes, lo, hi)
+    assert (again.changed, again.unchanged, again.added) == (0, 3, 0)
+
+
+GUARD_NOW = datetime(2020, 2, 3, 5, 0, tzinfo=UTC)
+
+
+class _Alerts:
+    def __init__(self):
+        self.calls = []
+
+    async def fire(self, key, level, title, detail):
+        self.calls.append(("fire", key, level, detail))
+        return True
+
+    async def resolve(self, key):
+        self.calls.append(("resolve", key))
+        return False
+
+    async def notify_event(self, level, title, detail):
+        self.calls.append(("event", title, level, detail))
+        return True
+
+
+def _line_through(lat, lon, bearing, half_m=60.0):
+    dy = half_m * math.cos(math.radians(bearing)) / 111_320
+    dx = half_m * math.sin(math.radians(bearing)) / (111_320 * math.cos(math.radians(lat)))
+    return [[lat - dy, lon - dx], [lat + dy, lon + dx]]
+
+
+async def _healthy_network(session_factory, locs, drop: int) -> None:
+    """Düşürülen segment dışında her eşlemeli segment geometride ve GUARD_NOW'dan önceki 24 saatte canlı."""
+    ids = sorted({s for loc in locs.values() for s in loc.segment_ids} - {drop})
+    async with session_factory() as session:
+        await session.execute(text(
+            "INSERT INTO segment_geometry (segment_id, coordinates) VALUES (:s, CAST(:c AS jsonb)) "
+            "ON CONFLICT (segment_id) DO NOTHING"
+        ), [{"s": s, "c": json.dumps([[41.0, 29.0], [41.001, 29.001]])} for s in ids])
+        await session.execute(text("DELETE FROM segment_geometry WHERE segment_id = :s"), {"s": drop})
+        await session.commit()
+    await _insert_bins(session_factory, [(GUARD_NOW - timedelta(hours=1), s, 50.0) for s in ids])
+
+
+async def test_guard_remaps_lost_segment_with_warning(session_factory):
+    """Kabul kriteri: bir segment ID'yi geometriden sil → yeniden eşleme + alarm."""
+    locs = await _mapped(session_factory)
+    kartal = locs["D100_KARTAL"]
+    await _healthy_network(session_factory, locs, drop=325)
+    async with session_factory() as session:
+        lat, lon = (await session.execute(text(
+            "SELECT lat, lon FROM traffic_locations WHERE id = :id"), {"id": kartal.id})).one()
+        await session.execute(text(
+            "UPDATE traffic_locations SET segment_bearing = 112.0 WHERE id = :id"), {"id": kartal.id})
+        await session.execute(text(
+            "INSERT INTO segment_geometry (segment_id, coordinates) VALUES (:s, CAST(:c AS jsonb))"
+        ), [
+            {"s": 990100, "c": json.dumps(_line_through(lat, lon, 292.0))},   # en yakın ama ters yön
+            {"s": 990101, "c": json.dumps(_line_through(lat, lon, 115.0))},
+            {"s": 990102, "c": json.dumps(_line_through(lat, lon, 112.0))},   # uygun ama verisiz
+        ])
+        await session.commit()
+    await _insert_bins(session_factory, [(GUARD_NOW - timedelta(hours=2), s, 40.0) for s in (990100, 990101)])
+
+    alerts = _Alerts()
+    out = await lw.guard_mappings(session_factory, alerts, GUARD_NOW)
+    assert out["remapped"] == [{"code": "D100_KARTAL", "old": [325], "new": [990101]}]
+    assert out["unresolved"] == []
+    events = [c for c in alerts.calls if c[0] == "event"]
+    assert len(events) == 1 and events[0][2] is Level.WARNING
+    assert "325 → 990101" in events[0][3]
+    assert ("resolve", "location_mapping:D100_KARTAL") in alerts.calls
+    assert not [c for c in alerts.calls if c[0] == "fire"]
+    async with session_factory() as session:
+        ids, bearing, updated = (await session.execute(text(
+            "SELECT segment_ids, segment_bearing, mapping_updated_at FROM traffic_locations WHERE id = :id"
+        ), {"id": kartal.id})).one()
+    assert ids == [990101] and bearing == pytest.approx(112.0) and updated is not None
+
+    again = await lw.guard_mappings(session_factory, _Alerts(), GUARD_NOW)
+    assert again["remapped"] == [] and again["unresolved"] == []
+
+
+async def test_guard_without_candidate_keeps_mapping_and_fires_critical(session_factory):
+    locs = await _mapped(session_factory)
+    kumkapi = locs["KUMKAPI"]
+    await _healthy_network(session_factory, locs, drop=2095)
+    async with session_factory() as session:
+        await session.execute(text(
+            "UPDATE traffic_locations SET segment_bearing = 99.0 WHERE id = :id"), {"id": kumkapi.id})
+        await session.commit()
+
+    alerts = _Alerts()
+    out = await lw.guard_mappings(session_factory, alerts, GUARD_NOW)
+    assert out["unresolved"] == ["KUMKAPI"] and out["remapped"] == []
+    fires = [c for c in alerts.calls if c[0] == "fire"]
+    assert [(c[1], c[2]) for c in fires] == [("location_mapping:KUMKAPI", Level.CRITICAL)]
+    assert "Eşleme silinmedi" in fires[0][3]
+    async with session_factory() as session:
+        ids = await session.scalar(text("SELECT segment_ids FROM traffic_locations WHERE id = :id"),
+                                   {"id": kumkapi.id})
+    assert ids == [2095]
+
+
+async def test_guard_skips_when_no_live_data_at_all(session_factory):
+    alerts = _Alerts()
+    out = await lw.guard_mappings(session_factory, alerts, datetime(2019, 6, 1, tzinfo=UTC))
+    assert "skipped" in out and alerts.calls == []
+
+
+async def test_swap_check_reads_24h_predictions_and_tkm_actuals(session_factory):
+    locs = await _mapped(session_factory)
+    fwd, back = locs["KUMKAPI"], locs["KUMKAPI_DONUS"]
+    hi = GUARD_NOW.replace(minute=0)
+    hours = [hi - timedelta(hours=h) for h in range(1, 81)]
+    preds, actuals = [], []
+    for t in hours:
+        for loc, pred, actual in ((fwd, 30.0, 70.0), (back, 70.0, 32.0)):   # ölçümler ters yönden
+            preds.append({"c": t - timedelta(hours=24), "t": t, "l": loc.id, "p": pred})
+            preds.append({"c": t - timedelta(hours=30), "t": t, "l": loc.id, "p": actual})   # eski tahmin
+            actuals.append({"t": t, "l": loc.id, "v": actual})
+    async with session_factory() as session:
+        await session.execute(text(
+            "INSERT INTO predictions (created_at, target_time, location_id, horizon_hours, predicted_speed, "
+            "density_index) VALUES (:c, :t, :l, 24, :p, 0.5)"
+        ), preds)
+        await session.execute(text(
+            "INSERT INTO traffic_measurements (time, location_id, average_speed, direction, source) "
+            "VALUES (:t, :l, :v, 'avrupa_to_anadolu', 'tkm_segment')"
+        ), actuals)
+        await session.commit()
+
+    alerts = _Alerts()
+    out = await lw.check_direction_swaps(session_factory, alerts, GUARD_NOW)
+    by_pair = {tuple(r["pair"]): r for r in out}
+    kumkapi = by_pair[("KUMKAPI", "KUMKAPI_DONUS")]
+    assert kumkapi["n"] == 80   # her saat için en son (24 sa önce) yapılmış tahmin
+    assert kumkapi["suspect"] is True
+    assert kumkapi["mae_direct"] == [40.0, 38.0] and kumkapi["mae_swapped"] == [2.0, 0.0]
+    fires = [c for c in alerts.calls if c[0] == "fire"]
+    assert [(c[1], c[2]) for c in fires] == [("location_swap:KUMKAPI", Level.WARNING)]
+    assert by_pair[("D100_KARTAL", "D100_KARTAL_DONUS")]["n"] == 0
+    assert ("resolve", "location_swap:D100_KARTAL") not in alerts.calls
