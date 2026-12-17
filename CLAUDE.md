@@ -84,7 +84,8 @@ src/
     seed_data.py    # CSV -> TimescaleDB seeder (CSV saatleri Europe/Istanbul olarak yorumlanır)
     backfill_location_measurements.py # Elle saatlik lokasyon ölçümü doldurma (job'la aynı mantık)
     archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
-                    #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'),
+                    #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
+                    #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
                     #   backstop (koşullu silme), local_copies (yerel kopya tutma süresi), state (archive_state)
     source_diff_report.py # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur)
     train_model.py  # Model training pipeline
@@ -168,7 +169,7 @@ python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-
 python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp/synth/segment_geometry.json --models-dir /tmp/synth_models
 # Gerçek veri: ingest-b2 (indirme remote'undan gün gün; --threads/--memory-limit), export-geometry, predict
 
-# Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run)
+# Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run; ARCHIVE_RECOVERY_ENABLED=false iken de çalışır)
 python -m src.scripts.archive.recover --dry-run
 ```
 

@@ -97,7 +97,7 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `archive_failed` | warning | DB'de verisi duran saatlerden `failed` olan var. Arşivleyici 1, 2, 4 … 24 saat arayla yeniden dener, yeni saatleri bekletmez |
 | `archive_backlog` | warning (6 sa) / critical (72 sa) | DB'de verisi duran, arşivlenmemiş en eski saat çok geride. Verisi silinmiş ve `lost` saatler bu hesaba girmez. rclone/B2 erişimi, `b2_access` |
 | `archive_retry` | critical | DB'de verisi duran arşivlenmemiş bir saat 3'ten fazla denendi |
-| `archive_recovery_pending` | warning | DB'de verisi kalmamış ama B2'ye yüklenmemiş saat var. `recover_archive` (her saat :50) yerel kopyadan yükler; yerel kopyası sha256 ile tutmayanlar elle karar bekler. Aşağıdaki "Arşiv" bölümü |
+| `archive_recovery_pending` | warning | DB'de verisi kalmamış ama B2'ye yüklenmemiş saat var. `recover_archive` (her saat :50) yerel kopyadan yükler; sha256'sı tutmayan yerel kopya okunup satır sayısı tutuyorsa yenilenip yüklenir, tutmuyorsa `_quarantine/`'e taşınır. Aşağıdaki "Arşiv" bölümü |
 | `archive_backstop_blocked` | critical | `ARCHIVE_BACKSTOP_DAYS`'ten (10 gün) eski bir saat ne B2'de doğrulanmış ne de geçerli yerel kopyası var; DB'den silinmiyor, disk dolabilir. Arşivleyici ve kurtarma logları, `b2_access` |
 | `b2_access` | warning | 6 saatte bir: yükleme remote'unda listeleme ya da indirme remote'undan son saatlik `manifest.json` başarısız (30 sn). Mesaj hangi yolun düştüğünü yazar. Aşağıdaki "B2 indirme yolu" |
 | `disk` | warning (%80) / critical (%90) | Disk doluyor; mesajda veritabanı boyutu da yazar |
@@ -227,22 +227,32 @@ eğitimi depodaki günler için B2'ye gitmez.
 | `archive_segment_traffic` | her saat :10 | Önce vadesi gelmiş en yeni saat, kalan bütçeyle (`ARCHIVE_MAX_CATCHUP_HOURS`) en eskiler: export → B2'ye yükleme → doğrulama (yükleme remote'unun listelemesinden boyut + SHA-1; indirme yok) → `verified`. Başarısız saat 1, 2, 4 … 24 saat arayla yeniden denenir. Yerel kopya silinmez |
 | `cleanup_archived_data` | her saat :30 | `verified` saatleri DB'den siler (`cleaned`). Yerel kopyalar: verified/cleaned saatlerin kopyası `ARCHIVE_LOCAL_KEEP_DAYS` (35) gün sonra; disk %80'i aşarsa en eskiden erken. Bitmemiş saatlerin kopyasına dokunmaz |
 | `enforce_retention_backstop` | her saat :40 | 0012'nin koşulsuz 10 günlük native retention'ı yerine: `ARCHIVE_BACKSTOP_DAYS`'ten eski saatleri yalnız verified ya da geçerli yerel kopyalıysa siler; silemediğini `archive_backstop_blocked` ile bildirir. Disk `ARCHIVE_EMERGENCY_DISK_PCT`'yi (%90) aşarsa acil durum: en eski saatler önce yerel parquet'e alınıp silinir |
-| `recover_archive` | her saat :50 | DB'de verisi kalmamış bitmemiş saatler: yerel kopya sha256 ile tutuyorsa B2'ye yükler (B2'de aynısı varsa yüklemeden `verified`); yerel kopya yoksa ve B2'de varsa `.sha256` eşiyle doğrular; hiçbiri yoksa `lost` yapar. Tur başına `ARCHIVE_RECOVERY_HOURS_PER_RUN` (12) saat |
+| `recover_archive` | her saat :50 | DB'de verisi kalmamış bitmemiş saatler: yerel kopya sha256 ile tutuyorsa B2'ye yükler (B2'de aynısı varsa yüklemeden `verified`); yerel kopya yoksa ve B2'de varsa `.sha256` eşiyle doğrular; hiçbiri yoksa `lost` yapar. sha256'sı tutmayan yerel kopya: pyarrow ile okunuyor ve satır sayısı `archive_state` ile aynıysa sha256'sı yenilenip yüklenir; değilse saat klasörü `<ARCHIVE_LOCAL_DIR>/_quarantine/`'e taşınır ve saat yerel kopyası yokmuş gibi ele alınır. Tur başına `ARCHIVE_RECOVERY_HOURS_PER_RUN` (12) saat |
 
 `archive_state.status`: `pending` → `exported` → `uploaded` → `verified` → `cleaned`; hata `failed`
 (`retry_count`, `last_attempt_at`). `lost` terminaldir: DB'de verisi, yerel kopyası ve B2 nesnesi
 olmayan saat; arşivleyici, kurtarma ve izleme onu bitmiş sayar.
 
 **Kurtarma, ilk tur:** bir ortamda `recover_archive`'ın ilk turu hiçbir şey değiştirmez, raporu
-Telegram'a gönderir: kaç saatin yerel dosyası var, kaçı tutuyor, kaçı yüklenecek, kaçı kayıp. Gerçek
-kurtarma bir sonraki turda başlar. Raporu elle görmek ya da tek seferde daha çok saat yüklemek:
+Telegram'a gönderir: kaç saatin yerel dosyası var, kaçı tutuyor, kaçı yüklenecek, kaçı karantinaya
+gidecek, kaçı kayıp. Gerçek kurtarma bir sonraki turda başlar. Raporu elle görmek ya da tek seferde
+daha çok saat yüklemek:
 ```bash
 docker exec traffic_worker python -m src.scripts.archive.recover --dry-run
 docker exec traffic_worker python -m src.scripts.archive.recover --limit 48
 ```
-Durdurmak için `ARCHIVE_RECOVERY_ENABLED=false` + worker'ı yeniden başlat. Yerel kopyası sha256 ile
-tutmayan saatlere dokunulmaz (`archive_state.error` notu); dosyayı incele, ya sil (saat sonraki turda
-`lost` olur) ya da elle yükle.
+`ARCHIVE_RECOVERY_ENABLED=false` yalnız job'u durdurur (worker yeniden başlatılınca); CLI ondan
+bağımsız çalışır. Raporu job'dan önce görmek için: job kapalıyken deploy et, `--dry-run` çıktısını
+incele, sonra `ARCHIVE_RECOVERY_ENABLED=true` + worker'ı yeniden başlat. CLI dry-run'ı job'un ilk-tur
+kaydını (`archive:recovery:dry_run_at`) yazmaz; job açıldığında ilk turu yine yalnız rapor gönderir.
+
+**sha256'sı tutmayan yerel kopyalar:** dosya pyarrow ile baştan sona okunuyor ve satır sayısı
+`archive_state.row_count` ile aynıysa yeni sha256/boyut `archive_state`'e yazılır (eskisi `error`
+alanında), `.sha256` eşi yenilenir, saat normal yükleme yoluna girer. Okunamıyor ya da satır sayısı
+farklıysa saat klasörü `<ARCHIVE_LOCAL_DIR>/_quarantine/segment_traffic/year=…/hour=HH/` altına
+taşınır (silinmez; hedef doluysa `hour=HH.1`). Sonra saat yerel kopyası yokmuş gibi ele alınır:
+B2'de nesnesi varsa `.sha256` eşiyle doğrulanır, yoksa `lost` olur ve kayıp özetine girer.
+`_quarantine/`'i yerel kopya temizliği ve backfill görmez; inceledikten sonra elle silinir.
 
 ### B2 indirme yolu (BTK engeli)
 

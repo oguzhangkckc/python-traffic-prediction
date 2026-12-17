@@ -8,6 +8,7 @@ Kullanım:
   python -m src.scripts.archive.recover --limit 24    # bu koşuda en fazla 24 saat yükle
 
 Not: CLI kayıp özetini yalnız ekrana basar; Telegram mesajı job'dan (recover_archive) gider.
+ARCHIVE_RECOVERY_ENABLED yalnız job'u durdurur; CLI ondan bağımsız çalışır (job kapalıyken rapor alınır).
 """
 
 from __future__ import annotations

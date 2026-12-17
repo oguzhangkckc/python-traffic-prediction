@@ -10,8 +10,11 @@ Scheduling `src/services/job_manager.py` içinde, iş mantığı `src/scripts/ar
 ## Güvenlik Prensipleri (Değiştirilemez)
 
 ```
-1. Veri DB'den ASLA doğrudan silinmez — yalnızca archive_state.status='verified' ise silinir
-2. 'verified' = dosya B2'de var + boyut eşleşiyor + sha256 eşleşiyor (üç koşul birden)
+1. Veri DB'den ASLA doğrudan silinmez — bir saat yalnızca B2'de doğrulanmışsa (status verified/cleaned)
+   YA DA aynı diskte geçerli yerel kopyası varsa (sha256'sı archive_state ile tutan parquet) silinir
+2. 'verified' = dosya B2'de var + boyut eşleşiyor + B2'nin yüklemede hesapladığı SHA-1 yerel dosyanınkiyle
+   eşleşiyor (listelemeden okunur, indirme yok). İndirip tam okuma kontrolü Faz 4b restore drill'inde,
+   örneklemeyle
 3. Herhangi bir adımda hata → status='failed' → DB'ye dokunulmaz → bir sonraki run retry eder
 4. Pi kapalı kaldığında biriken saatler DB'de beklemeye devam eder, sistem açılınca en eskiden yeniye işlenir
 5. Her run'da en fazla ARCHIVE_MAX_CATCHUP_HOURS saat işlenir → ani yük yok

@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 def _rclone_base(settings: ArchiveSettings) -> list[str]:
     return rclone_base(
         settings,
-        "--no-check-certificate",
         # Pi + küçük dosyalar: paralel handshake açma, tek akışta yükle.
         "--transfers", "1",
         "--checkers", "1",
