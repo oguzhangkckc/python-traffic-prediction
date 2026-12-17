@@ -1888,6 +1888,469 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
   6. Materialize ve backfill'in Pi'deki süreleri ölçülmedi (dev'de < 0.1 sn). Sorgular 4 segment ve
      2 saat / eksik pencereyle sınırlı.
 
+### Faz 3b — Kalan 8 lokasyonun eşlemesi ve eşlemenin kendini koruması
+- **Branch / PR:** `faz-3b-esleme` (`main` @ `f95d224`'dan) · PR adım 2'de açılacak.
+- **Durum: adım 1 bitti, seçim bekleniyor.** Bu adımda migration yok; 0018 ve 3.3 seçimden sonra.
+  Seçim beklenirken Faz 4a ayrı branch'te (`faz-4a-arsiv-kurtarma`) ilerliyor.
+- **Yapılanlar (adım 1):**
+  - **3a borcu: migration'lar uygulama koduna bağlı değil** (commit `4867179`).
+    - `0017_add_location_segment_mapping`: `bearing_statement()` importu kaldırıldı. SQL, 0017
+      yazıldığı andaki metniyle `_BEARING_SQL` sabiti olarak migration'ın içinde.
+    - `0011_align_locations_to_segments`: `alignment_statements()` için aynısı yapıldı
+      (`_ALIGNMENT_SQL`, 4 UPDATE). Bkz. sapma 1.
+    - Sabit metinlerin fonksiyon çıktılarıyla birebir aynı olduğu doğrulandı. Prod'da davranış
+      değişmez.
+    - `location_alignment` yerinde duruyor; `sync_segment_geometry`, worker açılışı ve 3.3 job'u onu
+      kullanır.
+    - Yeni test `tests/unit/test_migrate.py::test_migrations_do_not_import_application_code`:
+      `migrations/versions/*.py`'nin AST'sinde `src` / `src.*` importu varsa düşer. `main`'deki
+      0011 ve 0017'yi yakaladığı `git show main:…` dosyalarıyla doğrulandı.
+    - Dev'de kendini toparlama yolu denendi: `alembic downgrade 0010`, ardından
+      `python -m src.scripts.migrate` 0010 → 0017'yi temiz koştu. Lokasyon koordinatları önce ve
+      sonra aynı.
+  - **Prod'da şema downgrade edilmez.** Faz 7.6'daki geri dönüş, eski kodun ileri şemayla
+    çalışmasına dayanır. Nedeni bu denemede görüldü: dev'de 0015'in downgrade'i
+    `segment_traffic_15m`'i düşürdü. Veri ham tablodan `aggregate_segment_bins_catchup` ile yeniden
+    özetlendi (78.551 satır).
+  - **Aday aracı** (commit `8b82c86`).
+    - `src/services/location_mapping.py` (yeni, saf fonksiyonlar): haversine, ilk → son koordinattan
+      pusula açısı (`location_alignment`'taki SQL ile aynı tanım), açı farkı, pusula etiketi,
+      polyline uzunluğu, noktanın polyline'a uzaklığı, `find_candidates`. 3.3 job'u da bunları
+      kullanacak.
+    - `src/scripts/find_nearest_segments.py` yeniden yazıldı. `--api <site>` ile yalnız herkese
+      açık salt okunur uçlardan, argümansız dev DB'den okur.
+    - `tests/unit/test_location_mapping.py` (6 test).
+  - **Bin deposu, B2 arşivinden Mac'te üretildi** (kullanıcı izniyle, `b2s3` remote'u, yalnız
+    okuma). `ingest-b2 --from 2026-11-14 --to 2026-12-16`:
+    - 33 UTC günü, 37,6 milyon 15 dk bin satırı, 164 MB.
+    - Eksik saat yalnız 2026-11-14 00–10 UTC; arşiv o gün 11:00'de başlıyor.
+    - 32 gün 172 sn sürdü, tepe RSS 1,17 GB (threads 2, DuckDB `memory_limit` 1.5GB).
+    - `segment_bins/` `.gitignore`'da. Pi'ye kopyalama adımı `docs/ops.md` → "Bin deposunu Pi dışında
+      üretip kopyalama".
+  - **Plan 5.1'e not:** retrain job'u yetersiz geçmiş gördüğünde arşivden (bin deposu → B2,
+    çalıştırma başına sınırlı gün) geriye doğru doldursun. Tasarım Faz 5'te.
+  - **3a raporu:** tek seferlik iş 1 "gerek kalmadı" olarak işaretlendi, çünkü prod'da
+    `traffic_measurements` boş.
+
+#### Faz 3b — Aday segment tablosu (seçim için)
+
+**Veri.** Bin deposu: 14.11.2026 03:00 – 17.12.2026 02:45 İstanbul, 34 yerel gün (24 hafta içi, 10 hafta sonu; ilk/son gün kısmi). Dışlanan: 16.12 19:00–21:30. Son hız: 17.12 14:07 anlık görüntüsü.
+- Hızlar B2 arşivinden üretilen bin deposundan geldi. Geometri, adayların listesi ve "son hız"
+  sitenin herkese açık uçlarından (`/segments/geometry`, `/segments/traffic`). Prod DB'ye
+  bağlanılmadı.
+- 2026-12-16 19:00–21:30 (yerel) TKM kısmi veri dönemi dışlandı.
+
+**Yöntem: seviye değil şekil, gün gün.** Her aday (ya da ardışık segment grubu) ve her yerel gün
+için iki ölçüt hesaplanır.
+- *Profil.* Lokasyonun gidiş ve dönüş modellerinin `seasonal_mean`'i: yerel saat × haftanın günü,
+  bin ortasına saat ortaları arasında doğrusal.
+- *Korelasyon.* Günün 15 dk serisi ile iki profil korelasyonu karşılaştırılır:
+  Δr = r gidiş − r dönüş. Günlük medyanı r < 0.50 olan aday "profile benzemiyor" sayılır.
+- *Zirve düşüş oranı.* Oran = akşam (16:30–19:30) ve sabah (06:30–10:30) en düşük hız (45 dk
+  medyan) / gece (01:00–04:30) medyanı. Gece medyanı serbest akış, yani gün içi maksimum.
+  - Oran payı = (adayın oranlarının dönüş profilininkine uzaklığı) − (gidiş profilininkine
+    uzaklığı). Pozitifse gidişe yakın.
+  - Seviyeden bağımsızdır; TKM–dedektör farkı (TKM gece 12–19 km/s düşük) etkilemez.
+- *Bir ölçütün yön vermesi için iki koşul var:*
+  - günlük skorların medyanı eşiği geçmeli: Δr için 0.15, oran payı için 0.10;
+  - günlerin ≥ 2/3'ü medyanla aynı işarette olmalı. Tablolarda `(tutarlılık %)` budur.
+  - Ayrıca en az 10 hafta içi / 4 hafta sonu günü gerekir; yoksa "veri yetersiz".
+- *Hafta içi ve hafta sonu ayrı hesaplanır.* İki ölçüt aynı yönde ise o yön; biri yön, öbürü
+  belirsizse "X? (tek ölçüt)"; çelişiyorsa ya da ikisi de zayıfsa **belirsiz**.
+  - Şekil kararı hafta içinden gelir.
+  - Hafta sonu ters yönü gösteriyorsa "belirsiz (hafta içi / sonu çelişiyor)".
+- *Çift ataması.* Karşı şeritler birlikte değerlendirilir: "A gidiş, B dönüş" ile takas
+  karşılaştırılır.
+  - Eşikler tekli eşiklerin iki katı: korelasyon payı 0.30, oran payı 0.20.
+  - Çift içi seviye farkı (yavaş şerit eğitimde de yavaş yön mü) yalnız ek bilgi olarak gösterilir.
+    Ortak ofset bu farkta sadeleşir, ama darboğazın konumuna duyarlıdır (bkz. 15 Temmuz).
+- *Eşikler aday verisine bakılmadan sabitlendi.* Önce mevcut 4 eşlemenin 24 saatlik `/comparison`
+  verisiyle belirlendi, validasyondan sonra da değiştirilmedi.
+- *Geometri ikinci kanıt.*
+  - Köprülerde gidiş = Avrupa → Anadolu.
+  - D100 Kozyatağı/Kartal'da gidiş = doğu. Dayanağı eğitim profilleri: gidiş akşam, dönüş sabah
+    yoğun, yani şehirden çıkış. Eksen, 0011'in hizaladığı 314 / 325'in açısı.
+  - Çağlayan ve Kumkapı için önsel yok.
+  - Açı beklenen yöne ≤ 60° ise "gidiş yönü", ≥ 120° ise "dönüş yönü". Şekil kararı ile çelişirse
+    **⚠ çelişki** yazar.
+- *Yan yol/rampa işareti* (`yol` sütunu): uzunluk < 150 m, gece serbest akışı noktadaki en hızlı
+  adayın %75'inin altında ya da yön eksene dik.
+
+**Referans noktası sorunu.** Gerçek dedektör konumları bilinmiyor.
+- 0011, lokasyonları 11746 / 2091 / 10314 / 325'in orta noktalarına taşıdı; prod'daki değerler
+  bunlar.
+- 0010 noktası bunlardan 765 / 242 / 661 / 625 m uzakta.
+- Aday listesi iki noktanın ±200 m'sini kapsar. `*` 200 m'nin dışını gösterir.
+
+**Beklenen yön** (eğitim verisi, tatil olmayan hafta içi, en düşük saatlik hız):
+
+| Lokasyon | Gidiş | Dönüş |
+|---|---|---|
+| FSM | akşam 17:00 = 34 | sabah 07:00 = 84, akşam 68 |
+| 15 Temmuz | akşam 40 (12–22 arası uzun) | sabah 56, akşam 49 |
+| Çağlayan | sabah 08:00 = 43; 18:00 = 62 | akşam 18:00 = 31 |
+| Kumkapı | hafif dipler (oran 0.85 / 0.89) | düz (oran 1.00 / 1.01) |
+| Kozyatağı | akşam 18:00 = 14 | sabah 10:00 = 50, akşam 43 |
+| Kartal | akşam 18:00 = 51 | sabah 07:00 = 54 |
+
+##### Yöntem doğrulaması: mevcut 4 eşleme
+
+- FSM_AVRUPA profili (hafta içi medyan): gidiş: gece 105, akşam/gece 0.32, sabah/gece 0.80; dönüş: gece 112, akşam/gece 0.61, sabah/gece 0.76
+- D100_15TEMMUZ_AVRUPA profili (hafta içi medyan): gidiş: gece 90, akşam/gece 0.44, sabah/gece 0.63; dönüş: gece 91, akşam/gece 0.57, sabah/gece 0.61
+
+| segment | uzaklık 0011 / 0010 (m) | açı (°) | uzunluk (m) | ilçe | serbest akış | yol | gün h.içi / h.sonu | h.içi r gidiş / dönüş | h.içi Δr medyan (tutarlılık) | h.içi oran payı medyan (tutarlılık) | hafta içi | hafta sonu | şekil kararı | geometri | uyum | son hız |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 472 | eşlemeli (gidiş) | 87 D | 1309 | SARIYER | 92 | ana yol | 23 / 9 | 0.91 / 0.75 | +0.14 (%96) | +0.29 (%96) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 63 |
+| 10472 | eşlemeli (dönüş) | 267 B | 1306 | SARIYER | 94 | ana yol | 23 / 9 | 0.34 / 0.82 | -0.45 (%100) | -0.25 (%91) | dönüş | belirsiz (ayrışma zayıf) | **dönüş** | dönüş yönü | ✓ | 66 |
+| 10444 | eşlemeli (gidiş) | 322 KB | 1029 | - | 79 | ana yol | 23 / 9 | 0.57 / 0.76 | -0.17 (%96) | +0.05 (%78) | dönüş? (tek ölçüt) | gidiş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | dönüş yönü |  | 35 |
+| 444 | eşlemeli (dönüş) | 142 GD | 1030 | - | 82 | ana yol | 23 / 9 | 0.82 / 0.75 | +0.12 (%96) | -0.09 (%100) | belirsiz (ayrışma zayıf) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | gidiş yönü | ⚠ çelişki | 63 |
+
+| lokasyon | A (gidiş) / B | gün h.içi / h.sonu | h.içi korelasyon payı A−B (tutarlılık) | h.içi oran payı (tutarlılık) | hafta içi | hafta sonu | çift içi seviye farkı TKM / profil (h.içi) | seviye sırasına göre |
+|---|---|---|---|---|---|---|---|---|
+| FSM_AVRUPA | 472 / 10472 | 23 / 9 | +0.52 (%100) | +0.51 (%100) | **472 gidiş** | belirsiz (ayrışma zayıf) | -0.78 / -17.99 | 472 gidiş |
+| D100_15TEMMUZ_AVRUPA | 10444 / 444 | 23 / 9 | -0.27 (%100) | +0.15 (%78) | **belirsiz (ayrışma zayıf)** | 10444 gidiş? (tek ölçüt) | -14.60 / -13.27 | 10444 gidiş |
+
+Validasyonun sonucu şöyle:
+- **FSM doğru çıktı.**
+  - 472 tek başına "gidiş? (tek ölçüt)": oran payı +0.29, günlerin %96'sı. Korelasyon medyanı
+    +0.14, eşik 0.15'in hemen altında, ama günlerin %96'sı aynı işarette.
+  - 10472 iki ölçütle de dönüş.
+  - Çift olarak "472 gidiş": iki ölçüt de günlerin %100'ünde.
+- Yöntem hiçbir eşlemeli segmente yanlış yön vermedi. Eşikler muhafazakâr kalıyor. FSM'nin hafta
+  sonu belirsiz; hafta sonu profilleri az ayrışıyor.
+
+Hafta içi ortalama gün, her seri kendi gece medyanına oranlı (FSM):
+
+| saat | 472 | 10472 | profil gidiş | profil dönüş |
+|---|---|---|---|---|
+| 05 | 1.03 | 0.98 | 0.98 | 0.96 |
+| 06 | 0.98 | 0.79 | 0.93 | 0.84 |
+| 07 | 0.88 | 0.59 | 0.88 | 0.78 |
+| 08 | 0.91 | 0.59 | 0.88 | 0.78 |
+| 09 | 0.88 | 0.62 | 0.85 | 0.77 |
+| 10 | 0.81 | 0.60 | 0.80 | 0.76 |
+| 11 | 0.77 | 0.62 | 0.76 | 0.75 |
+| 12 | 0.75 | 0.63 | 0.68 | 0.75 |
+| 13 | 0.73 | 0.64 | 0.61 | 0.75 |
+| 14 | 0.65 | 0.68 | 0.50 | 0.76 |
+| 15 | 0.57 | 0.74 | 0.38 | 0.77 |
+| 16 | 0.50 | 0.72 | 0.35 | 0.75 |
+| 17 | 0.39 | 0.65 | 0.33 | 0.67 |
+| 18 | 0.39 | 0.62 | 0.34 | 0.64 |
+| 19 | 0.48 | 0.72 | 0.37 | 0.75 |
+| 20 | 0.61 | 0.84 | 0.44 | 0.83 |
+| 21 | 0.73 | 0.91 | 0.56 | 0.85 |
+| 22 | 0.83 | 0.94 | 0.70 | 0.87 |
+
+##### 15 Temmuz etiket/geometri çelişkisi: veri hangi yönde çözüyor
+
+- **Geometri.** 444 köprünün üstünde Avrupa → Anadolu gidiyor (142°, ilçe boş = su üstü). 10444
+  Anadolu → Avrupa (322°). Etikette 10444 gidiş (`avrupa_to_anadolu`), yani geometriye göre ters.
+- **3a'nın seviye analizi (MAE) mevcut etiketi destekliyordu.** Çift içi seviye farkı da aynı
+  yönde: 10444, 444'ten 14.6 km/s yavaş; profilde gidiş dönüşten 13.3 km/s yavaş.
+- **Şekil ters yönü söylüyor.** Köprü yaklaşımındaki segmentler de eklenince tablo netleşiyor
+  (443 / 442: Beşiktaş tarafı, Avrupa → Anadolu; 10443 / 10442 karşı şerit).
+
+| saat | 443 | 444 | 10444 | 10443 | profil gidiş | profil dönüş |
+|---|---|---|---|---|---|---|
+| 05 | 1.02 | 1.01 | 0.98 | 0.99 | 1.00 | 0.97 |
+| 06 | 0.95 | 0.95 | 0.67 | 0.80 | 0.94 | 0.84 |
+| 07 | 0.80 | 0.78 | 0.48 | 0.61 | 0.77 | 0.76 |
+| 08 | 0.77 | 0.82 | 0.40 | 0.47 | 0.67 | 0.65 |
+| 09 | 0.73 | 0.81 | 0.44 | 0.55 | 0.69 | 0.70 |
+| 10 | 0.75 | 0.82 | 0.46 | 0.60 | 0.68 | 0.78 |
+| 11 | 0.75 | 0.82 | 0.48 | 0.66 | 0.64 | 0.81 |
+| 12 | 0.68 | 0.78 | 0.48 | 0.64 | 0.52 | 0.80 |
+| 13 | 0.65 | 0.78 | 0.48 | 0.64 | 0.47 | 0.79 |
+| 14 | 0.61 | 0.76 | 0.51 | 0.67 | 0.45 | 0.78 |
+| 15 | 0.64 | 0.76 | 0.63 | 0.71 | 0.45 | 0.77 |
+| 16 | 0.63 | 0.77 | 0.68 | 0.74 | 0.45 | 0.76 |
+| 17 | 0.61 | 0.76 | 0.54 | 0.62 | 0.44 | 0.68 |
+| 18 | 0.60 | 0.74 | 0.45 | 0.49 | 0.44 | 0.58 |
+| 19 | 0.60 | 0.73 | 0.59 | 0.62 | 0.44 | 0.68 |
+| 20 | 0.63 | 0.76 | 0.67 | 0.71 | 0.45 | 0.76 |
+| 21 | 0.63 | 0.76 | 0.74 | 0.81 | 0.47 | 0.77 |
+| 22 | 0.62 | 0.76 | 0.74 | 0.82 | 0.52 | 0.77 |
+| gece (km/s) | 82 | 82 | 79 | 81 | 90 | 91 |
+
+- Gidiş profilinin ayırt edici özelliği, 12:00–22:00 arası uzun yavaşlama. Bunu yalnız
+  **443 (Avrupa → Anadolu yaklaşımı)** gösteriyor: 0.60–0.68.
+- Köprünün üstü (444) darboğazdan sonra geldiği için gün boyu ~0.75–0.82'de düz kalıyor. 444'ün
+  "belirsiz" çıkmasının nedeni bu.
+- **10444 / 10443 (Anadolu → Avrupa)** sabah ve akşam iki dip gösteriyor. Bu, dönüş profilinin
+  şekli (daha derin).
+
+| lokasyon | A (gidiş) / B | gün h.içi / h.sonu | h.içi korelasyon payı A−B (tutarlılık) | h.içi oran payı (tutarlılık) | hafta içi | hafta sonu | çift içi seviye farkı TKM / profil (h.içi) | seviye sırasına göre |
+|---|---|---|---|---|---|---|---|---|
+| D100_15TEMMUZ_AVRUPA | 10444 / 444 | 23 / 9 | -0.27 (%100) | +0.15 (%78) | **belirsiz (ayrışma zayıf)** | 10444 gidiş? (tek ölçüt) | -14.60 / -13.27 | 10444 gidiş |
+| D100_15TEMMUZ_AVRUPA | 443 / 10443 | 23 / 9 | +0.39 (%100) | -0.04 (%78) | **443 gidiş? (tek ölçüt)** | belirsiz (ayrışma zayıf) | +0.61 / -13.27 | 10443 gidiş |
+| D100_15TEMMUZ_AVRUPA | 443 / 10444 | 23 / 9 | +0.35 (%100) | -0.07 (%83) | **443 gidiş? (tek ölçüt)** | 10444 gidiş? (tek ölçüt) | +8.88 / -13.27 | 10444 gidiş |
+| D100_15TEMMUZ_AVRUPA | 442+443 / 10443+10442 | 23 / 9 | +0.47 (%100) | +0.12 (%78) | **442+443 gidiş? (tek ölçüt)** | 442+443 gidiş? (tek ölçüt) | -7.87 / -13.27 | 442+443 gidiş |
+| D100_15TEMMUZ_AVRUPA | 442+443 / 10444 | 23 / 9 | +0.38 (%100) | +0.07 (%74) | **442+443 gidiş? (tek ölçüt)** | belirsiz (ayrışma zayıf) | +4.05 / -13.27 | 10444 gidiş |
+| D100_15TEMMUZ_AVRUPA | 443+444 / 10444+10443 | 23 / 9 | +0.35 (%100) | -0.13 (%74) | **443+444 gidiş? (tek ölçüt)** | 10444+10443 gidiş? (tek ölçüt) | +9.00 / -13.27 | 10444+10443 gidiş |
+
+| lokasyon | segmentler | toplam uzunluk (m) | gürültü (km/s) | h.içi Δr medyan (tutarlılık) | h.içi oran payı (tutarlılık) | hafta içi | hafta sonu | şekil kararı | serbest akış |
+|---|---|---|---|---|---|---|---|---|---|
+| D100_15TEMMUZ_AVRUPA | 443 | 1030 | 1.00 | +0.19 (%100) | -0.06 (%78) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 80 |
+| D100_15TEMMUZ_AVRUPA | 442 + 443 | 1954 | 2.00 | +0.22 (%100) | +0.13 (%100) | gidiş | gidiş? (tek ölçüt) | **gidiş** | 83 |
+| D100_15TEMMUZ_AVRUPA | 443 + 444 | 2060 | 2.00 | +0.15 (%96) | -0.09 (%96) | belirsiz (ayrışma zayıf) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | 81 |
+| D100_15TEMMUZ_AVRUPA | 442 + 443 + 444 | 2983 | 1.67 | +0.20 (%100) | -0.02 (%57) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 82 |
+| D100_15TEMMUZ_AVRUPA | 10443 | 1019 | 1.00 | -0.21 (%91) | +0.05 (%70) | dönüş? (tek ölçüt) | gidiş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 81 |
+| D100_15TEMMUZ_AVRUPA | 10444 + 10443 | 2048 | 1.50 | -0.18 (%91) | +0.05 (%70) | dönüş? (tek ölçüt) | gidiş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 79 |
+| D100_15TEMMUZ_AVRUPA | 10443 + 10442 | 1947 | 2.00 | -0.24 (%91) | +0.02 (%61) | dönüş? (tek ölçüt) | gidiş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 83 |
+| D100_15TEMMUZ_AVRUPA | 10444 + 10443 + 10442 | 2976 | 1.67 | -0.24 (%91) | +0.02 (%61) | dönüş? (tek ölçüt) | gidiş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 82 |
+
+- **Sonuç.**
+  - Şekil verisi çelişkiyi **geometri yönünde** çözüyor: Avrupa → Anadolu = gidiş, etiket tanımıyla
+    da tutarlı. Bu, mevcut eşlemenin (10444 = gidiş) ters olduğu anlamına geliyor.
+  - En tutarlı seçenek ayna çift **442+443 gidiş / 10443+10442 dönüş**. Korelasyon payı +0.47,
+    günlerin %100'ünde. Hafta sonu ve çift içi seviye sırası da aynı yönde. Oran payı +0.12, eşik
+    0.20'nin altında, bu yüzden etiket "tek ölçüt".
+  - 3a'daki seviye kanıtı ters yönü söylüyordu, çünkü köprü üstü segmentler darboğazın farklı
+    tarafında kalıyor. Gidiş kuyruğu köprüden önce oluşuyor; dönüşte sıkışma köprünün üstünde
+    görünüyor.
+  - **Karar sizin.** Değiştirilirse 0018, 15 Temmuz için eski değerlere guard'lı bir UPDATE yazar.
+    Saklı `segment_bearing` de yeniden hesaplanır.
+
+##### Seçim için özet
+
+| Lokasyon | Önerilen gidiş | Önerilen dönüş | Kanıt | Güven | Not |
+|---|---|---|---|---|---|
+| CAGLAYAN | `[1746]` | `[11746]` | Çift: iki ölçüt (%96 / %91). Tek: 11746 dönüş (iki ölçüt), 1746 gidiş? (tek ölçüt) | yüksek | 0011 noktasında (1 / 23 m), ana yol (serbest akış 80 / 88). Gidiş = doğu (86°). Ardışık segment iyileştirmiyor |
+| KUMKAPI | `[2095]` | `[12095]` | Yalnız çift: iki ölçüt %100 + seviye sırası. Tek segment belirsiz: dönüş profili düz, korelasyon anlamsız | orta–düşük | 0011 noktasına 25 / 7 m. 0011'in hizaladığı 2091 paralel bir yol; 2090/2091 çifti belirsiz. Haritada hangi yolun dedektör yolu olduğu doğrulanmalı |
+| D100_KOZYATAGI | `[314]` (alternatif `[313, 314]`) | `[10314]` | Çift: iki ölçüt %100 + seviye sırası. Tek: 314 gidiş (iki ölçüt), 10314 dönüş? (tek ölçüt). Geometri ✓ | yüksek | 0011 noktasında. 3165/3166 paralel yol (serbest akış 76 / 68) |
+| D100_KARTAL | `[325]` | `[10325]` | Çift: "325 gidiş? (tek ölçüt)", oran +0.25 (%78). Geometri ✓. Seviye sırası ters | düşük–orta | İki yönün profili çok benzer (akşam/gece 0.60 / 0.65). Ardışık segment ayrışmayı artırmıyor |
+| D100_15TEMMUZ (değişiklik önerisi) | mevcut `[10444]` → `[442, 443]` | mevcut `[444]` → `[10443, 10442]` | Ayna çift: korelasyon %100, hafta sonu ve seviye aynı yönde. Geometri ✓ | orta | Yukarıdaki alt başlık. Değişmezse mevcut eşleme kalır |
+| FSM | değişiklik yok | değişiklik yok | Validasyon | | |
+
+Seçim biçimi: lokasyon başına `KOD: [segment, …]`. Ardışık segmentler dizi olarak yazılabilir;
+materialize ortalamasını alır.
+
+##### Çift ataması
+
+| lokasyon | A (gidiş) / B | gün h.içi / h.sonu | h.içi korelasyon payı A−B (tutarlılık) | h.içi oran payı (tutarlılık) | hafta içi | hafta sonu | çift içi seviye farkı TKM / profil (h.içi) | seviye sırasına göre |
+|---|---|---|---|---|---|---|---|---|
+| CAGLAYAN | 1746 / 11746 | 23 / 9 | +0.61 (%96) | +0.49 (%91) | **1746 gidiş** | 1746 gidiş? (tek ölçüt) | -11.55 / +2.25 | 11746 gidiş |
+| KUMKAPI | 2095 / 12095 | 21 / 9 | +0.50 (%100) | +0.31 (%100) | **2095 gidiş** | 2095 gidiş? (tek ölçüt) | -20.80 / -1.24 | 2095 gidiş |
+| KUMKAPI | 2096 / 12096 | 21 / 9 | +0.04 (%62) | -0.16 (%100) | **belirsiz (ayrışma zayıf)** | belirsiz (ayrışma zayıf) | +2.18 / -1.25 | 12096 gidiş |
+| KUMKAPI | 2090 / 2091 | 23 / 9 | -0.05 (%74) | -0.08 (%64) | **belirsiz (ayrışma zayıf)** | belirsiz (ayrışma zayıf) | +4.72 / -1.43 | 2091 gidiş |
+| D100_KOZYATAGI | 314 / 10314 | 23 / 9 | +0.51 (%100) | +0.39 (%100) | **314 gidiş** | 314 gidiş? (tek ölçüt) | +9.40 / +2.16 | 314 gidiş |
+| D100_KOZYATAGI | 3165 / 3166 | 23 / 9 | +0.30 (%96) | +0.33 (%100) | **3165 gidiş** | belirsiz (ayrışma zayıf) | +8.28 / +2.16 | 3165 gidiş |
+| D100_KARTAL | 325 / 10325 | 23 / 9 | +0.08 (%83) | +0.25 (%78) | **325 gidiş? (tek ölçüt)** | 325 gidiş? (tek ölçüt) | -5.76 / +11.15 | 10325 gidiş |
+
+##### Ardışık segment seçenekleri
+
+"Gürültü" = ardışık 15 dk bin'leri arasındaki farkın medyan mutlak değeri (km/s). Hızlar tam sayı
+medyanı olduğu için kaba bir ölçü.
+
+| lokasyon | segmentler | toplam uzunluk (m) | gürültü (km/s) | h.içi Δr medyan (tutarlılık) | h.içi oran payı (tutarlılık) | hafta içi | hafta sonu | şekil kararı | serbest akış |
+|---|---|---|---|---|---|---|---|---|---|
+| CAGLAYAN | 1746 | 1013 | 2.00 | +0.18 (%65) | +0.20 (%74) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 80 |
+| CAGLAYAN | 1746 + 1745 | 1529 | 2.00 | +0.16 (%61) | +0.20 (%65) | belirsiz (ayrışma zayıf) | gidiş | **gidiş? (yalnız hafta sonu)** | 85 |
+| CAGLAYAN | 11746 | 1028 | 2.00 | -0.40 (%100) | -0.40 (%91) | dönüş | belirsiz (ayrışma zayıf) | **dönüş** | 88 |
+| CAGLAYAN | 11745 + 11746 | 1539 | 2.00 | -0.38 (%100) | -0.33 (%83) | dönüş | belirsiz (ayrışma zayıf) | **dönüş** | 86 |
+| KUMKAPI | 2091 | 510 | 3.00 | +0.28 (%100) | +0.26 (%100) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | 54 |
+| KUMKAPI | 10518 + 2091 | 1074 | 1.50 | +0.31 (%100) | +0.25 (%96) | gidiş | belirsiz (profile benzemiyor) | **gidiş** | 42 |
+| KUMKAPI | 2091 + 2089 | 1261 | 1.50 | +0.42 (%91) | +0.20 (%91) | belirsiz (profile benzemiyor) | belirsiz (ayrışma zayıf) | **belirsiz (profile benzemiyor)** | 69 |
+| KUMKAPI | 10518 + 2091 + 2089 | 1824 | 1.00 | +0.43 (%91) | +0.13 (%91) | belirsiz (profile benzemiyor) | belirsiz (ayrışma zayıf) | **belirsiz (profile benzemiyor)** | 56 |
+| KUMKAPI | 2090 | 519 | 3.00 | +0.23 (%96) | +0.18 (%95) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | 57 |
+| KUMKAPI | 2088 + 2090 | 1262 | 2.00 | +0.50 (%100) | +0.19 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 68 |
+| KUMKAPI | 2090 + 518 | 1076 | 1.50 | +0.21 (%91) | +0.14 (%86) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | 42 |
+| KUMKAPI | 2088 + 2090 + 518 | 1820 | 1.33 | +0.50 (%100) | +0.18 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 54 |
+| KUMKAPI | 2095 | 967 | 1.00 | +0.57 (%100) | +0.20 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 52 |
+| KUMKAPI | 2094 + 2095 | 1552 | 1.50 | +0.56 (%100) | +0.17 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 64 |
+| KUMKAPI | 2095 + 2096 | 1961 | 1.00 | +0.60 (%100) | +0.15 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 57 |
+| KUMKAPI | 2094 + 2095 + 2096 | 2547 | 1.00 | +0.57 (%100) | +0.16 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | 63 |
+| KUMKAPI | 12095 | 972 | 1.00 | -0.03 (%52) | -0.13 (%86) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | 67 |
+| KUMKAPI | 12096 + 12095 | 1961 | 1.00 | +0.22 (%95) | +0.00 (%52) | belirsiz (profile benzemiyor) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | 64 |
+| KUMKAPI | 12095 + 12094 | 1562 | 0.50 | -0.08 (%57) | -0.18 (%95) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | 68 |
+| KUMKAPI | 12096 + 12095 + 12094 | 2551 | 0.67 | +0.17 (%76) | -0.10 (%86) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | 65 |
+| D100_KOZYATAGI | 314 | 996 | 2.00 | +0.22 (%100) | +0.33 (%100) | gidiş | belirsiz (ayrışma zayıf) | **gidiş** | 92 |
+| D100_KOZYATAGI | 313 + 314 | 1986 | 2.00 | +0.22 (%100) | +0.35 (%100) | gidiş | gidiş? (tek ölçüt) | **gidiş** | 92 |
+| D100_KOZYATAGI | 314 + 315 | 1993 | 2.25 | +0.17 (%100) | +0.27 (%100) | gidiş | belirsiz (ayrışma zayıf) | **gidiş** | 94 |
+| D100_KOZYATAGI | 313 + 314 + 315 | 2982 | 2.00 | +0.19 (%100) | +0.28 (%100) | gidiş | belirsiz (ayrışma zayıf) | **gidiş** | 93 |
+| D100_KOZYATAGI | 10314 | 977 | 2.00 | -0.28 (%100) | -0.00 (%57) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | 86 |
+| D100_KOZYATAGI | 10315 + 10314 | 1972 | 1.50 | -0.30 (%100) | +0.14 (%91) | belirsiz (ölçütler çelişiyor) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | 87 |
+| D100_KOZYATAGI | 10314 + 10313 | 1991 | 2.00 | -0.25 (%100) | +0.08 (%70) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | 88 |
+| D100_KOZYATAGI | 10315 + 10314 + 10313 | 2985 | 1.67 | -0.28 (%100) | +0.14 (%91) | belirsiz (ölçütler çelişiyor) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | 88 |
+| D100_KARTAL | 325 | 998 | 1.00 | -0.00 (%52) | +0.11 (%87) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 87 |
+| D100_KARTAL | 324 + 325 | 1995 | 1.50 | +0.05 (%83) | +0.11 (%83) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 88 |
+| D100_KARTAL | 325 + 326 | 1993 | 1.00 | +0.01 (%52) | +0.10 (%87) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 86 |
+| D100_KARTAL | 324 + 325 + 326 | 2989 | 1.33 | +0.04 (%70) | +0.10 (%87) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | 88 |
+| D100_KARTAL | 10325 | 995 | 2.00 | -0.10 (%74) | -0.11 (%78) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | 98 |
+| D100_KARTAL | 10326 + 10325 | 1994 | 2.50 | -0.12 (%78) | -0.09 (%74) | belirsiz (ayrışma zayıf) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | 101 |
+| D100_KARTAL | 10325 + 10324 | 1993 | 2.00 | -0.04 (%74) | -0.11 (%74) | dönüş? (tek ölçüt) | dönüş | **dönüş? (tek ölçüt)** | 95 |
+| D100_KARTAL | 10326 + 10325 + 10324 | 2991 | 2.33 | -0.07 (%74) | -0.11 (%78) | dönüş? (tek ölçüt) | dönüş | **dönüş? (tek ölçüt)** | 98 |
+
+##### Tüm adaylar
+
+Sütunlar: uzaklık (0011 / 0010 noktasına); serbest akış = gece medyanlarının medyanı; günler =
+korelasyon için geçerli hafta içi / hafta sonu günü; son hız = 17.12 14:07 anlık görüntüsü.
+
+<details><summary>CAGLAYAN / CAGLAYAN_DONUS — 35 aday (iki noktanın ±200 m'si)</summary>
+
+- profil (hafta içi medyan): gidiş: gece 84, akşam/gece 0.55, sabah/gece 0.51; dönüş: gece 83, akşam/gece 0.39, sabah/gece 0.86
+
+| segment | uzaklık 0011 / 0010 (m) | açı (°) | uzunluk (m) | ilçe | serbest akış | yol | gün h.içi / h.sonu | h.içi r gidiş / dönüş | h.içi Δr medyan (tutarlılık) | h.içi oran payı medyan (tutarlılık) | hafta içi | hafta sonu | şekil kararı | geometri | uyum | son hız |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1746 | 1 / 500* | 86 D | 1013 | KAĞITHANE | 80 | ana yol | 23 / 9 | 0.77 / 0.63 | +0.18 (%65) | +0.20 (%74) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | önsel yok |  | 78 |
+| 2216 | 11 / 494* | 76 D | 592 | KAĞITHANE | 54 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.67 / 0.31 | +0.40 (%70) | +0.13 (%83) | gidiş | gidiş? (tek ölçüt) | **gidiş** | önsel yok |  | 52 |
+| 13916 | 659* / 19 | 177 G | 267 | KAĞITHANE | 22 | yan yol/rampa? (düşük serbest akış) | 5 / 0 | -0.02 / -0.20 | +0.13 (%80) | - (-) | veri yetersiz | veri yetersiz | **veri yetersiz** | önsel yok |  | - |
+| 11746 | 23 / 480* | 266 B | 1028 | KAĞITHANE | 88 | ana yol | 23 / 9 | 0.49 / 0.89 | -0.40 (%100) | -0.40 (%91) | dönüş | belirsiz (ayrışma zayıf) | **dönüş** | önsel yok |  | 83 |
+| 3916 | 648* / 28 | 357 K | 270 | KAĞITHANE | 17 | yan yol/rampa? (düşük serbest akış) | 1 / 0 | 0.08 / -0.05 | +0.13 (%100) | +0.05 (%100) | veri yetersiz | veri yetersiz | **veri yetersiz** | önsel yok |  | 15 |
+| 3858 | 32 / 584* | 264 B | 310 | KAĞITHANE | 49 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.37 / 0.76 | -0.36 (%100) | -0.28 (%91) | dönüş | belirsiz (profile benzemiyor) | **dönüş** | önsel yok |  | 49 |
+| 13917 | 272* / 36 | 122 GD | 835 | KAĞITHANE | 24 | yan yol/rampa? (düşük serbest akış) | 16 / 1 | 0.16 / 0.06 | +0.12 (%81) | +0.24 (%100) | belirsiz (profile benzemiyor) | veri yetersiz | **belirsiz (profile benzemiyor)** | önsel yok |  | 16 |
+| 3917 | 265* / 41 | 306 KB | 855 | KAĞITHANE | 22 | yan yol/rampa? (düşük serbest akış) | 21 / 4 | 0.36 / 0.26 | +0.00 (%52) | - (-) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 20 |
+| 7618 | 46 / 732* | 11 K | 326 | KAĞITHANE | 39 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.52 / 0.73 | -0.18 (%96) | -0.20 (%83) | dönüş | belirsiz (profile benzemiyor) | **dönüş** | önsel yok |  | 35 |
+| 3860 | 73 / 672* | 207 GB | 520 | KAĞITHANE | 40 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.53 / 0.55 | -0.03 (%57) | -0.06 (%70) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | önsel yok |  | 36 |
+| 7616 | 88 / 712* | 224 GB | 349 | KAĞITHANE | 46 | yan yol/rampa? (düşük serbest akış) | 18 / 8 | 0.26 / 0.31 | -0.04 (%61) | -0.11 (%88) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 35 |
+| 2185 | 104 / 866* | 92 D | 620 | ŞİŞLİ | 48 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.64 / 0.66 | -0.02 (%52) | +0.20 (%57) | belirsiz (ayrışma zayıf) | gidiş? (tek ölçüt) | **gidiş? (yalnız hafta sonu)** | önsel yok |  | 47 |
+| 3863 | 108 / 563* | 60 KD | 284 | KAĞITHANE | 26 | yan yol/rampa? (düşük serbest akış) | 22 / 9 | 0.61 / 0.55 | +0.09 (%73) | +0.15 (%71) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | önsel yok |  | 16 |
+| 201 | 111 / 865* | 205 GB | 444 | ŞİŞLİ | 64 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.71 / 0.52 | +0.18 (%96) | -0.13 (%57) | gidiş? (tek ölçüt) | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | önsel yok |  | 56 |
+| 13863 | 112 / 562* | 240 GB | 284 | KAĞITHANE | 27 | yan yol/rampa? (düşük serbest akış) | 22 / 7 | 0.38 / 0.51 | -0.16 (%82) | +0.19 (%83) | dönüş? (tek ölçüt) | belirsiz (profile benzemiyor) | **dönüş? (tek ölçüt)** | önsel yok |  | 16 |
+| 11083 | 115 / 840* | 277 B | 1051 | ŞİŞLİ | 44 | yan yol/rampa? (düşük serbest akış) | 20 / 8 | -0.06 / -0.03 | -0.04 (%70) | -0.19 (%61) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 45 |
+| 3856 | 116 / 859* | 274 B | 496 | ŞİŞLİ | 59 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.43 / 0.84 | -0.40 (%100) | -0.40 (%96) | dönüş | dönüş? (tek ölçüt) | **dönüş** | önsel yok |  | 58 |
+| 7617 | 121 / 829* | 181 G | 179 | KAĞITHANE | 52 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.27 / 0.29 | +0.03 (%61) | +0.03 (%61) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 53 |
+| 10201 | 124 / 877* | 25 KD | 462 | ŞİŞLİ | 68 | ana yol | 23 / 9 | 0.65 / 0.42 | +0.27 (%83) | -0.04 (%57) | gidiş? (tek ölçüt) | belirsiz (profile benzemiyor) | **gidiş? (tek ölçüt)** | önsel yok |  | 60 |
+| 7610 | 126 / 889* | 257 B | 267 | ŞİŞLİ | 36 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.36 / 0.40 | -0.03 (%61) | +0.03 (%57) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 37 |
+| 1083 | 129 / 854* | 99 D | 1012 | ŞİŞLİ | 37 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.47 / 0.53 | -0.06 (%52) | +0.09 (%70) | belirsiz (ayrışma zayıf) | gidiş | **gidiş? (yalnız hafta sonu)** | önsel yok |  | 26 |
+| 7609 | 135 / 894* | 111 D | 112 | ŞİŞLİ | 30 | yan yol/rampa? (kısa, düşük serbest akış) | 23 / 9 | 0.19 / 0.09 | +0.10 (%87) | -0.10 (%67) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 38 |
+| 13925 | 139 / 573* | 154 GD | 755 | KAĞITHANE | 23 | yan yol/rampa? (düşük serbest akış) | 3 / 0 | 0.11 / 0.13 | -0.02 (%67) | -0.11 (%100) | veri yetersiz | veri yetersiz | **veri yetersiz** | önsel yok |  | 19 |
+| 3925 | 139 / 578* | 336 KB | 744 | KAĞITHANE | - | ana yol | 3 / 0 | 0.08 / 0.03 | +0.05 (%67) | - (-) | veri yetersiz | veri yetersiz | **veri yetersiz** | önsel yok |  | 17 |
+| 3918 | 147 / 424* | 336 KB | 931 | KAĞITHANE | 26 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.56 / 0.51 | +0.07 (%70) | +0.14 (%81) | gidiş? (tek ölçüt) | belirsiz (profile benzemiyor) | **gidiş? (tek ölçüt)** | önsel yok |  | 18 |
+| 3921 | 160 / 749* | 4 K | 222 | KAĞITHANE | 24 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.59 / 0.27 | +0.37 (%100) | +0.33 (%91) | gidiş | belirsiz (profile benzemiyor) | **gidiş** | önsel yok |  | 12 |
+| 3924 | 160 / 699* | 4 K | 253 | KAĞITHANE | 23 | yan yol/rampa? (düşük serbest akış) | 21 / 5 | 0.57 / 0.38 | +0.20 (%90) | +0.28 (%100) | gidiş? (tek ölçüt) | belirsiz (profile benzemiyor) | **gidiş? (tek ölçüt)** | önsel yok |  | 14 |
+| 13924 | 160 / 692* | 164 G | 180 | KAĞITHANE | - | ana yol | 0 / 0 | - / - | - (-) | - (-) | veri yetersiz | veri yetersiz | **veri yetersiz** | önsel yok |  | - |
+| 12187 | 161 / 646* | 296 KB | 265 | ŞİŞLİ | 30 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.49 / 0.64 | -0.15 (%74) | -0.25 (%70) | dönüş? (tek ölçüt) | belirsiz (profile benzemiyor) | **dönüş? (tek ölçüt)** | önsel yok |  | 21 |
+| 2187 | 167 / 664* | 113 GD | 249 | ŞİŞLİ | 30 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.65 / 0.47 | +0.17 (%91) | +0.02 (%57) | gidiş? (tek ölçüt) | belirsiz (profile benzemiyor) | **gidiş? (tek ölçüt)** | önsel yok |  | 26 |
+| 3855 | 179 / 854* | 326 KB | 197 | ŞİŞLİ | 44 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.60 / 0.50 | +0.09 (%70) | +0.32 (%91) | gidiş? (tek ölçüt) | belirsiz (profile benzemiyor) | **gidiş? (tek ölçüt)** | önsel yok |  | 32 |
+| 2220 | 195 / 567* | 348 K | 79 | ŞİŞLİ | 22 | yan yol/rampa? (kısa, düşük serbest akış) | 22 / 9 | 0.64 / 0.65 | +0.02 (%59) | -0.03 (%75) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | önsel yok |  | 10 |
+| 2217 | 196 / 525* | 230 GB | 422 | ŞİŞLİ | 26 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.69 / 0.36 | +0.33 (%100) | +0.39 (%100) | gidiş | gidiş | **gidiş** | önsel yok |  | 13 |
+| 2219 | 196 / 619* | 10 K | 78 | ŞİŞLİ | 24 | yan yol/rampa? (kısa, düşük serbest akış) | 23 / 9 | 0.71 / 0.64 | +0.10 (%70) | +0.20 (%59) | belirsiz (ayrışma zayıf) | gidiş | **gidiş? (yalnız hafta sonu)** | önsel yok |  | 9 |
+| 12220 | 196 / 562* | 163 G | 80 | ŞİŞLİ | 15 | yan yol/rampa? (kısa, düşük serbest akış) | 21 / 6 | 0.38 / 0.22 | +0.14 (%71) | - (-) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 5 |
+
+</details>
+
+<details><summary>KUMKAPI / KUMKAPI_DONUS — 6 aday (iki noktanın ±200 m'si)</summary>
+
+- profil (hafta içi medyan): gidiş: gece 62, akşam/gece 0.85, sabah/gece 0.89; dönüş: gece 58, akşam/gece 1.00, sabah/gece 1.01
+
+| segment | uzaklık 0011 / 0010 (m) | açı (°) | uzunluk (m) | ilçe | serbest akış | yol | gün h.içi / h.sonu | h.içi r gidiş / dönüş | h.içi Δr medyan (tutarlılık) | h.içi oran payı medyan (tutarlılık) | hafta içi | hafta sonu | şekil kararı | geometri | uyum | son hız |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 12095 | 7 / 231* | 279 B | 972 | FATİH | 67 | ana yol | 21 / 9 | -0.09 / -0.10 | -0.03 (%52) | -0.13 (%86) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 65 |
+| 2091 | 12 / 248* | 281 B | 510 | FATİH | 54 | ana yol | 23 / 9 | 0.48 / 0.19 | +0.28 (%100) | +0.26 (%100) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 44 |
+| 2095 | 25 / 214* | 99 D | 967 | FATİH | 52 | ana yol | 22 / 9 | 0.55 / 0.02 | +0.57 (%100) | +0.20 (%100) | gidiş | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | önsel yok |  | 52 |
+| 2090 | 49 / 189 | 99 D | 519 | FATİH | 57 | ana yol | 23 / 9 | 0.29 / 0.07 | +0.23 (%96) | +0.18 (%95) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | önsel yok |  | 53 |
+| 12096 | 192 / 255* | 269 B | 988 | FATİH | 60 | ana yol | 21 / 9 | 0.42 / 0.08 | +0.29 (%100) | +0.12 (%100) | belirsiz (profile benzemiyor) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | önsel yok |  | 59 |
+| 2096 | 193 / 244* | 89 D | 995 | FATİH | 62 | ana yol | 21 / 9 | 0.51 / 0.15 | +0.38 (%100) | -0.04 (%76) | gidiş? (tek ölçüt) | dönüş? (tek ölçüt) | **belirsiz (hafta içi / sonu çelişiyor)** | önsel yok |  | 60 |
+
+</details>
+
+<details><summary>D100_KOZYATAGI / D100_KOZYATAGI_DONUS — 25 aday (iki noktanın ±200 m'si)</summary>
+
+- profil (hafta içi medyan): gidiş: gece 92, akşam/gece 0.17, sabah/gece 0.70; dönüş: gece 83, akşam/gece 0.54, sabah/gece 0.60
+
+| segment | uzaklık 0011 / 0010 (m) | açı (°) | uzunluk (m) | ilçe | serbest akış | yol | gün h.içi / h.sonu | h.içi r gidiş / dönüş | h.içi Δr medyan (tutarlılık) | h.içi oran payı medyan (tutarlılık) | hafta içi | hafta sonu | şekil kararı | geometri | uyum | son hız |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 6101 | 575* / 1 | 23 KD | 571 | ATAŞEHİR | 39 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.71 / 0.84 | -0.13 (%96) | -0.01 (%52) | belirsiz (ayrışma zayıf) | belirsiz (ayrışma zayıf) | **belirsiz (ayrışma zayıf)** | dönüş yönü |  | 25 |
+| 314 | 5 / 663* | 154 GD | 996 | ATAŞEHİR | 92 | ana yol | 23 / 9 | 0.94 / 0.72 | +0.22 (%100) | +0.33 (%100) | gidiş | belirsiz (ayrışma zayıf) | **gidiş** | gidiş yönü | ✓ | 67 |
+| 10314 | 10 / 647* | 334 KB | 977 | ATAŞEHİR | 86 | ana yol | 23 / 9 | 0.65 / 0.94 | -0.28 (%100) | -0.00 (%57) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | dönüş yönü | ✓ | 46 |
+| 16101 | 557* / 11 | 205 GB | 539 | ATAŞEHİR | 40 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.85 / 0.80 | +0.04 (%65) | +0.14 (%91) | gidiş? (tek ölçüt) | belirsiz (ayrışma zayıf) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 21 |
+| 3166 | 15 / 299* | 33 KD | 1070 | ATAŞEHİR | 68 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.65 / 0.61 | +0.03 (%52) | +0.13 (%78) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | dönüş yönü | ⚠ çelişki | 68 |
+| 3165 | 24 / 373* | 209 GB | 1502 | ATAŞEHİR | 76 | ana yol | 23 / 9 | 0.82 / 0.52 | +0.32 (%100) | +0.46 (%100) | gidiş | gidiş? (tek ölçüt) | **gidiş** | gidiş yönü | ✓ | 20 |
+| 11980 | 41 / 161 | 218 GB | 1061 | ATAŞEHİR | 36 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 23 / 8 | 0.55 / 0.51 | +0.04 (%61) | -0.04 (%61) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | yan/dik yol |  | 22 |
+| 1980 | 48 / 165 | 37 KD | 1078 | ATAŞEHİR | 39 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 23 / 9 | 0.71 / 0.73 | -0.02 (%61) | -0.29 (%96) | dönüş? (tek ölçüt) | belirsiz (ayrışma zayıf) | **dönüş? (tek ölçüt)** | yan/dik yol |  | 23 |
+| 13163 | 66 / 707* | 291 B | 954 | KADIKÖY | 37 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.62 / 0.79 | -0.17 (%100) | -0.38 (%100) | dönüş | belirsiz (ayrışma zayıf) | **dönüş** | dönüş yönü | ✓ | 22 |
+| 7683 | 68 / 698* | 164 G | 349 | KADIKÖY | 48 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.73 / 0.69 | +0.03 (%61) | -0.14 (%57) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | gidiş yönü |  | 29 |
+| 3163 | 72 / 713* | 108 D | 953 | KADIKÖY | 32 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.51 / 0.63 | -0.11 (%96) | -0.28 (%100) | dönüş? (tek ölçüt) | belirsiz (profile benzemiyor) | **dönüş? (tek ölçüt)** | gidiş yönü | ⚠ çelişki | 27 |
+| 6928 | 81 / 707* | 207 GB | 454 | KADIKÖY | 33 | yan yol/rampa? (düşük serbest akış) | 22 / 8 | 0.66 / 0.77 | -0.10 (%82) | -0.25 (%90) | dönüş? (tek ölçüt) | belirsiz (ayrışma zayıf) | **dönüş? (tek ölçüt)** | gidiş yönü | ⚠ çelişki | 19 |
+| 13131 | 81 / 707* | 336 KB | 847 | KADIKÖY | 41 | yan yol/rampa? (düşük serbest akış) | 22 / 9 | 0.66 / 0.77 | -0.11 (%86) | -0.16 (%71) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | dönüş yönü |  | 25 |
+| 16928 | 84 / 707* | 26 KD | 455 | KADIKÖY | 28 | yan yol/rampa? (düşük serbest akış) | 15 / 2 | 0.39 / 0.52 | -0.12 (%87) | -0.35 (%100) | belirsiz (ayrışma zayıf) | veri yetersiz | **belirsiz (ayrışma zayıf)** | dönüş yönü |  | 17 |
+| 3131 | 85 / 713* | 156 GD | 849 | KADIKÖY | 50 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.72 / 0.80 | -0.08 (%100) | +0.14 (%83) | gidiş? (tek ölçüt) | belirsiz (ayrışma zayıf) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 26 |
+| 3169 | 110 / 649* | 325 KB | 661 | ATAŞEHİR | 61 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.64 / 0.76 | -0.15 (%91) | -0.25 (%91) | dönüş? (tek ölçüt) | belirsiz (ölçütler çelişiyor) | **dönüş? (tek ölçüt)** | dönüş yönü | ✓ | 49 |
+| 6102 | 738* / 121 | 352 K | 313 | ATAŞEHİR | - | ana yol | 0 / 0 | - / - | - (-) | - (-) | veri yetersiz | veri yetersiz | **veri yetersiz** | dönüş yönü |  | - |
+| 11981 | 500* / 123 | 279 B | 987 | ATAŞEHİR | 46 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.63 / 0.86 | -0.22 (%100) | -0.24 (%87) | dönüş | dönüş? (tek ölçüt) | **dönüş** | dönüş yönü | ✓ | 25 |
+| 6103 | 769* / 124 | 91 D | 770 | ATAŞEHİR | 37 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 22 / 9 | 0.61 / 0.79 | -0.13 (%100) | -0.05 (%76) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | yan/dik yol |  | 21 |
+| 6172 | 133 / 681* | 308 KB | 291 | ATAŞEHİR | 36 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.68 / 0.91 | -0.19 (%100) | +0.25 (%100) | belirsiz (ölçütler çelişiyor) | dönüş? (tek ölçüt) | **dönüş? (yalnız hafta sonu)** | dönüş yönü | ✓ | 7 |
+| 16168 | 457* / 135 | 201 G | 510 | ATAŞEHİR | 26 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.60 / 0.20 | +0.38 (%100) | +0.18 (%83) | gidiş | belirsiz (ayrışma zayıf) | **gidiş** | gidiş yönü | ✓ | 21 |
+| 1981 | 497* / 136 | 98 D | 974 | ATAŞEHİR | 46 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.75 / 0.88 | -0.13 (%100) | -0.28 (%96) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | gidiş yönü | ⚠ çelişki | 26 |
+| 6168 | 477* / 161 | 24 KD | 509 | ATAŞEHİR | 26 | yan yol/rampa? (düşük serbest akış) | 23 / 4 | 0.01 / -0.18 | +0.20 (%100) | -0.26 (%100) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | dönüş yönü |  | 30 |
+| 16103 | 810* / 170 | 274 B | 747 | ATAŞEHİR | 36 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 22 / 9 | 0.50 / 0.77 | -0.23 (%100) | +0.15 (%86) | belirsiz (ölçütler çelişiyor) | belirsiz (ayrışma zayıf) | **belirsiz (ölçütler çelişiyor)** | yan/dik yol |  | 17 |
+| 3168 | 192 / 680* | 140 GD | 839 | KADIKÖY | 56 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.89 / 0.84 | +0.05 (%78) | +0.23 (%100) | gidiş? (tek ölçüt) | belirsiz (ayrışma zayıf) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 30 |
+
+</details>
+
+<details><summary>D100_KARTAL / D100_KARTAL_DONUS — 22 aday (iki noktanın ±200 m'si)</summary>
+
+- profil (hafta içi medyan): gidiş: gece 92, akşam/gece 0.60, sabah/gece 0.81; dönüş: gece 85, akşam/gece 0.65, sabah/gece 0.64
+
+| segment | uzaklık 0011 / 0010 (m) | açı (°) | uzunluk (m) | ilçe | serbest akış | yol | gün h.içi / h.sonu | h.içi r gidiş / dönüş | h.içi Δr medyan (tutarlılık) | h.içi oran payı medyan (tutarlılık) | hafta içi | hafta sonu | şekil kararı | geometri | uyum | son hız |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 325 | 0 / 499* | 112 D | 998 | KARTAL | 87 | ana yol | 23 / 9 | 0.73 / 0.76 | -0.00 (%52) | +0.11 (%87) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 76 |
+| 10325 | 14 / 513* | 292 B | 995 | KARTAL | 98 | ana yol | 23 / 9 | 0.54 / 0.62 | -0.10 (%74) | -0.11 (%78) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | dönüş yönü | ✓ | 95 |
+| 6076 | 16 / 554* | 112 D | 767 | KARTAL | 55 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.73 / 0.72 | -0.00 (%52) | +0.12 (%87) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 45 |
+| 7872 | 18 / 599* | 69 D | 166 | KARTAL | 33 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.42 / 0.49 | -0.10 (%83) | +0.09 (%83) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | gidiş yönü |  | 31 |
+| 6077 | 31 / 614* | 292 B | 749 | KARTAL | 57 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.63 / 0.74 | -0.13 (%96) | -0.10 (%100) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | dönüş yönü | ✓ | 46 |
+| 7874 | 38 / 634* | 353 K | 156 | KARTAL | 38 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 14 / 2 | 0.39 / 0.36 | +0.07 (%79) | +0.02 (%100) | belirsiz (profile benzemiyor) | veri yetersiz | **belirsiz (profile benzemiyor)** | yan/dik yol |  | 40 |
+| 16393 | 46 / 138 | 184 G | 655 | KARTAL | 28 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 23 / 9 | 0.68 / 0.66 | +0.02 (%65) | -0.03 (%59) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | yan/dik yol |  | 19 |
+| 6362 | 75 / 530* | 292 B | 845 | KARTAL | 57 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.35 / 0.53 | -0.18 (%91) | -0.15 (%96) | dönüş | dönüş? (tek ölçüt) | **dönüş** | dönüş yönü | ✓ | 56 |
+| 16403 | 646* / 89 | 290 B | 485 | KARTAL | 29 | yan yol/rampa? (düşük serbest akış) | 22 / 9 | 0.40 / 0.43 | -0.03 (%73) | -0.02 (%60) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | dönüş yönü |  | 25 |
+| 6393 | 89 / 131 | 7 K | 639 | KARTAL | 28 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 22 / 9 | 0.45 / 0.52 | -0.08 (%95) | -0.09 (%75) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | yan/dik yol |  | 22 |
+| 817 | 97 / 594* | 56 KD | 959 | KARTAL | 52 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.77 / 0.69 | +0.03 (%70) | +0.10 (%96) | gidiş? (tek ölçüt) | gidiş? (tek ölçüt) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 44 |
+| 6403 | 664* / 98 | 109 D | 487 | KARTAL | 27 | yan yol/rampa? (düşük serbest akış) | 22 / 9 | 0.23 / 0.30 | -0.10 (%86) | -0.04 (%100) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | gidiş yönü |  | 21 |
+| 7131 | 101 / 711* | 22 K | 553 | KARTAL | 40 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 23 / 9 | 0.83 / 0.82 | +0.02 (%70) | -0.11 (%83) | dönüş? (tek ölçüt) | dönüş? (tek ölçüt) | **dönüş? (tek ölçüt)** | yan/dik yol |  | 31 |
+| 6363 | 102 / 484* | 112 D | 883 | KARTAL | 58 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.72 / 0.59 | +0.13 (%87) | +0.15 (%100) | gidiş? (tek ölçüt) | belirsiz (profile benzemiyor) | **gidiş? (tek ölçüt)** | gidiş yönü | ✓ | 44 |
+| 10817 | 108 / 609* | 236 GB | 920 | KARTAL | 52 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.76 / 0.80 | -0.05 (%87) | -0.02 (%61) | belirsiz (ayrışma zayıf) | gidiş? (tek ölçüt) | **gidiş? (yalnız hafta sonu)** | dönüş yönü | ⚠ çelişki | 40 |
+| 17131 | 111 / 717* | 202 G | 556 | KARTAL | 40 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 23 / 9 | 0.66 / 0.80 | -0.13 (%100) | -0.16 (%100) | dönüş? (tek ölçüt) | belirsiz (ayrışma zayıf) | **dönüş? (tek ölçüt)** | yan/dik yol |  | 29 |
+| 7875 | 150 / 775* | 260 B | 230 | KARTAL | 43 | yan yol/rampa? (düşük serbest akış) | 21 / 8 | 0.25 / 0.28 | -0.05 (%76) | -0.01 (%50) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | dönüş yönü |  | 38 |
+| 6402 | 667* / 164 | 358 K | 667 | KARTAL | 26 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 22 / 9 | 0.52 / 0.58 | -0.02 (%73) | -0.07 (%69) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | yan/dik yol |  | 19 |
+| 7873 | 169 / 616* | 164 G | 174 | KARTAL | 42 | yan yol/rampa? (düşük serbest akış) | 23 / 9 | 0.34 / 0.39 | -0.08 (%91) | +0.09 (%68) | belirsiz (profile benzemiyor) | belirsiz (profile benzemiyor) | **belirsiz (profile benzemiyor)** | gidiş yönü |  | 40 |
+| 16392 | 651* / 174 | 269 B | 325 | KARTAL | 31 | yan yol/rampa? (düşük serbest akış) | 22 / 9 | 0.69 / 0.75 | -0.03 (%82) | -0.08 (%71) | belirsiz (ayrışma zayıf) | gidiş? (tek ölçüt) | **gidiş? (yalnız hafta sonu)** | dönüş yönü | ⚠ çelişki | 21 |
+| 6392 | 664* / 184 | 87 D | 318 | KARTAL | 32 | yan yol/rampa? (düşük serbest akış) | 22 / 9 | 0.56 / 0.70 | -0.12 (%95) | -0.16 (%100) | belirsiz (ayrışma zayıf) | belirsiz (profile benzemiyor) | **belirsiz (ayrışma zayıf)** | gidiş yönü |  | 19 |
+| 16402 | 664* / 184 | 177 G | 681 | KARTAL | 28 | yan yol/rampa? (dik/yan yön, düşük serbest akış) | 22 / 9 | 0.53 / 0.59 | -0.06 (%91) | -0.11 (%75) | dönüş? (tek ölçüt) | belirsiz (profile benzemiyor) | **dönüş? (tek ölçüt)** | yan/dik yol |  | 19 |
+
+</details>
+
+- **Plandan sapmalar ve nedenleri:**
+  1. **0011'in SQL'i de sabitlendi.** Reviewer notu yalnız 0017'yi söylüyordu, ama 0011 de
+     `location_alignment`'tan import ediyordu; aynı risk. SQL birebir aynı.
+  2. **Migration'larda `src` importu testle yasaklandı.** Kural ileride de korunsun diye.
+  3. **Plan 3.2'deki "son 24 saatlik ortalama hız" yerine 33 günlük, gün gün şekil karşılaştırması
+     yapıldı.** Reviewer notları ve B2 kararı bunu gerektirdi.
+     - Önce canlı uçtan 10 dk'lık anlık görüntü toplandı. Tek akşamlık veri yöntemi doğrulamadı
+       (472 ters çıktı).
+     - Toplama durduruldu; veri B2 arşivinden alındı.
+  4. **15 Temmuz için de aday değerlendirmesi yapıldı** (443 / 10443 / 442 / 10442). İstenen
+     çelişki yorumu, köprü üstü segmentlerle yapılamıyordu.
+  5. **Analiz betikleri repoya girmedi.** Tek seferlik oldukları için scratchpad'de kaldılar;
+     istenirse `src/scripts/` altına alınabilir. Tablolar bu rapordadır.
+  6. **`ingest-b2` CLI'ına `--memory-limit` bayrağı** kullanıcı notuyla Faz 4a'ya kondu
+     (`faz-4a-arsiv-kurtarma` branch'i). Bin deposu o koddan üretildi.
+- **Yeni env değişkenleri:** yok. **Migration'lar:** yok (0018 adım 2'de).
+- **Test çıktısı:**
+  ```
+  $ pytest tests/unit -q
+  204 passed, 1 warning in 9.28s
+  $ ruff check --select F,E9,B <değişen 7 dosya>
+  All checks passed!
+  ```
+  Entegrasyon testleri bu adımda koşulmadı: Mac'te swap 21,5 GB'ın 20,7 GB'ı dolu, dev
+  container'ları kapalıydı. Bu adımda değişen tek davranışsal kod, migration SQL'inin sabitlenmesi;
+  dev'de downgrade → migrate denemesiyle doğrulandı. Adım 2'de tam koşulacak.
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. **Bin deposunu Pi'ye kopyala:** `docs/ops.md` → "Bin deposunu Pi dışında üretip kopyalama"
+     (scp + `docker cp`). Bundan sonra `backfill_location_measurements` 2026-11-14 → 2026-12-16
+     günlerini depodan okur; bu günler için B2'den indirme denemez.
+  2. Eşleme seçimi (yukarıdaki özet tablo), adım 2'nin girdisi.
+- **Açık kalan riskler:**
+  1. **Kartal ve Kumkapı zayıf.** Kartal'da iki yönün profili neredeyse aynı şekilde; Kumkapı'da
+     dönüş profili düz. Bu iki lokasyonda seçim büyük ölçüde geometriye ve haritaya dayanacak.
+  2. **Dedektör konumu bilinmiyor.** 15 Temmuz örneği, aynı yönde bile darboğazın hangi tarafının
+     seçildiğinin şekli değiştirdiğini gösteriyor.
+  3. **Faz 5'ten sonra yön etiketinin etkisi azalır.** Modeller TKM verisiyle yeniden eğitilince
+     her lokasyon kendi segmentlerinin verisini öğrenir. Yanlış etiket o zaman yalnız gösterimi
+     etkiler. Faz 5'e kadar yanlış eşleme, modele yanlış yönün lag'ini verir.
+
 ### Faz 4a — Arşiv kurtarma, indirme yolu, koşullu silme, monitor
 - **Branch / PR:** `faz-4a-arsiv-kurtarma` (`main` @ `f95d224`'dan) ·
   https://github.com/oguzhangkckc/python-traffic-prediction/pull/9
