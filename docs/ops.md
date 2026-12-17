@@ -94,15 +94,24 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `tkm_frozen` | warning | TKM cevap veriyor ama `Date` alanı 20 dk'dır değişmiyor (kaynak donmuş) |
 | `tkm_schema` | critical | Kayıt sayısı son 24 saatin medyanının yarısının altında ya da parse edilemeyen kayıt > %5 (API formatı değişmiş olabilir) |
 | `job_stale:<job>` | warning / critical | Job `max_silence` süresince başarıyla bitmedi (2 katında critical). `job:last_err:<job>` son hatayı, `job:failing_since:<job>` ilk başarısızlığı tutar. Job başarısız oluyorsa sessizlik son başarıdan ölçülür, worker yeniden başlatmaları sıfırlamaz; başarısızlık kaydı yokken (ör. uzun kesinti sonrası açılış) worker açılışından ölçülür |
-| `archive_failed` | warning | `archive_state`'te `failed` saat var |
-| `archive_backlog` | warning (6 sa) / critical (72 sa) | En eski arşivlenmemiş saat çok geride. rclone/B2 erişimi |
-| `archive_retry` | critical | Arşivlenmemiş bir saat 3'ten fazla denendi |
+| `archive_failed` | warning | DB'de verisi duran saatlerden `failed` olan var. Arşivleyici 1, 2, 4 … 24 saat arayla yeniden dener, yeni saatleri bekletmez |
+| `archive_backlog` | warning (6 sa) / critical (72 sa) | DB'de verisi duran, arşivlenmemiş en eski saat çok geride. Verisi silinmiş ve `lost` saatler bu hesaba girmez. rclone/B2 erişimi, `b2_access` |
+| `archive_retry` | critical | DB'de verisi duran arşivlenmemiş bir saat 3'ten fazla denendi |
+| `archive_recovery_pending` | warning | DB'de verisi kalmamış ama B2'ye yüklenmemiş saat var. `recover_archive` (her saat :50) yerel kopyadan yükler; yerel kopyası sha256 ile tutmayanlar elle karar bekler. Aşağıdaki "Arşiv" bölümü |
+| `archive_backstop_blocked` | critical | `ARCHIVE_BACKSTOP_DAYS`'ten (10 gün) eski bir saat ne B2'de doğrulanmış ne de geçerli yerel kopyası var; DB'den silinmiyor, disk dolabilir. Arşivleyici ve kurtarma logları, `b2_access` |
+| `b2_access` | warning | 6 saatte bir: yükleme remote'unda listeleme ya da indirme remote'undan son saatlik `manifest.json` başarısız (30 sn). Mesaj hangi yolun düştüğünü yazar. Aşağıdaki "B2 indirme yolu" |
 | `disk` | warning (%80) / critical (%90) | Disk doluyor; mesajda veritabanı boyutu da yazar |
 | `predictions_stale` | warning | Lokasyon tahminleri 2 saattir üretilmiyor |
 | `predictions_degraded` | warning | Eşlemesi olan lokasyonlarda son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan (3 sa) eski; tahminler degraded üretiliyor. Mesaj etkilenen lokasyonları listeler (lokasyon başına ayrı alarm yok). Aşağıdaki "Canlı lokasyon verisi" bölümü |
 | `secret_expiry:<AD>` | warning (30 gün) / critical (7 gün) | Sırrın süresi doluyor |
 | `check_error:<kontrol>` | warning | İzleme kontrolünün kendisi hata verdi (worker logunda traceback) |
 | `calendar_package` | warning | `holidays` paketi gelecek yıl için Ramazan/Kurban Bayramı döndürmüyor ya da hiç yüklenemiyor. Aşağıdaki "Takvim" bölümü |
+
+Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
+- `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 indirme hatası.
+- `Arşivde kalıcı kayıp saatler` (warning): kurtarmanın `lost` işaretlediği aralıklar, tek mesajda.
+- `Disk acil durumu: …` (warning; veri kaybolduysa critical).
+- `Arşiv kurtarma — ilk tur (dry-run)` (bilgi).
 
 Açık alarmları görmek: `curl -s https://traffic.oguzhangokcekoca.com/api/v1/health` →
 `open_alerts`; ayrıntı için Redis'te `alert:state:*` anahtarları.
@@ -147,15 +156,23 @@ hızlarından doldurulur (`source='tkm_segment'`, `vehicle_count` boş). Lokasyo
 | `aggregate_segment_bins` | :01/:16/:31/:46 | `segment_traffic` → `segment_traffic_15m` (son 2 bin) |
 | `materialize_location_measurements` | her saat :05 | Son 2 tam saat: segment başına 15 dk bin → segmentlerin ortalaması → saatin bin ortalaması. 2'den az geçerli bin olan saat yazılmaz. `csv_seed` satırlarının üzerine yazmaz |
 | `generate_predictions` | her saat :07 | :05'te yazılan saati lag olarak kullanır |
-| `backfill_location_measurements` | her saat :25 | Son 8 günde eksik saatleri sırayla `segment_traffic_15m` → bin deposu (`SEGFC_BINS_DIR`) → B2 ham arşivinden doldurur. Çalıştırma başına en fazla 1 gün B2'den |
+| `backfill_location_measurements` | her saat :25 | Son 8 günde eksik saatleri sırayla `segment_traffic_15m` → bin deposu (`SEGFC_BINS_DIR`) → yerel arşiv kopyaları (`ARCHIVE_LOCAL_DIR`, çalıştırma başına en fazla 2 gün) → B2 indirme remote'undan (en fazla 1 gün; devre kesici açıkken hiç) doldurur |
 | `export_daily_segment_bins` | 00:40 | Depoda olmayan son günlerin 15 dk özetlerini bin deposuna yazar (backfill'in ve Faz 5 eğitiminin kaynağı) |
 | `location_startup_catchup` | worker açılışında (kuyruğa atılır) | 15 dk özet catch-up'ı (son bin'den, en fazla 24 sa) + son 48 saatin materialize'ı. Açılışı bloklamaz; logda `Açılış catch-up bitti: {...}` |
 
-**B2'den backfill:** yalnız `ARCHIVE_ENABLED=true` ve `ARCHIVE_B2_REMOTE` doluyken, günün bitişinden
-2 saat sonra denenir. Ham parquet'ler `SEGFC_TMP_DIR` altına iner (DuckDB `SEGFC_DUCKDB_MEMORY_LIMIT`,
-`SEGFC_DUCKDB_THREADS`), iş bitince klasör silinir. Redis'te `backfill:b2_tried:<YYYY-MM-DD>`:
-başarıda istatistik JSON'u (10 gün; o gün tekrar çekilmez), hatada `error:<Tür>` (6 saat sonra
-yeniden denenir).
+**Yerel arşivden ve B2'den backfill:** ikisi de günün bitişinden 2 saat sonra denenir.
+- Yerel kopyası olan gün (`ARCHIVE_LOCAL_DIR`, verified saatler 35 gün tutulur) indirme olmadan
+  özetlenir; Redis işareti `backfill:local_tried:<YYYY-MM-DD>`.
+- B2 yolu yalnız `ARCHIVE_ENABLED=true` ve indirme remote'u (`ARCHIVE_DOWNLOAD_REMOTE`, boşsa
+  `ARCHIVE_B2_REMOTE`) doluyken açıktır. Ham parquet'ler `SEGFC_TMP_DIR` altına iner (DuckDB
+  `SEGFC_DUCKDB_MEMORY_LIMIT`, `SEGFC_DUCKDB_THREADS`), iş bitince klasör silinir. rclone indirmesi
+  gün başına en fazla 120 sn sürer.
+- Redis'te `backfill:b2_tried:<YYYY-MM-DD>`: başarıda istatistik JSON'u (10 gün; o gün tekrar
+  çekilmez), hatada `error:<Tür>` (6 saat sonra yeniden denenir).
+- **Devre kesici:** arka arkaya 2 indirme hatası B2 yolunu 24 saat kapatır, tek warning gider
+  (Redis `b2dl:open_until`; `monitor:status` → `b2_access.download_closed_until`). Süre dolunca tek
+  deneme yapılır; yine başarısızsa 24 saat daha kapanır. Elle açmak için:
+  `docker exec traffic_redis redis-cli DEL b2dl:open_until b2dl:consecutive_failures`.
 
 **Degraded mod:** son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan eskiyse (ya da hiç yoksa)
 tahmin seasonal fallback ile üretilir, güven 0.3, API yanıtında `degraded: true`. Tahminler artık
@@ -170,3 +187,92 @@ python -m src.scripts.backfill_location_measurements --from 2026-12-08 [--to 202
 # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur; Faz 5 yeniden eğitim kararı için)
 python -m src.scripts.source_diff_report --days 7
 ```
+
+### Bin deposunu Pi dışında üretip kopyalama
+
+Bin deposu (`SEGFC_BINS_DIR`, gün başına bir `date=YYYY-MM-DD/bins.parquet`) B2 arşivinden Mac'te
+üretilip Pi'ye kopyalanabilir. Pi'nin B2 indirme yolunu ve belleğini kullanmaz. Backfill ve Faz 5
+eğitimi depodaki günler için B2'ye gitmez.
+
+1. Mac'te, repo kökünde, salt okunur `b2s3` remote'uyla (`.env`'deki değerleri ezmek için hepsi
+   komut satırında):
+   ```bash
+   ARCHIVE_DOWNLOAD_REMOTE=b2s3:traffic-archive ARCHIVE_RCLONE_BIN=$(which rclone) \
+   ARCHIVE_RCLONE_CONFIG=$HOME/.config/rclone/rclone.conf ARCHIVE_RCLONE_EXTRA_ARGS= \
+   caffeinate -i python -m src.segment_forecast.cli ingest-b2 --from 2026-11-14 --to 2026-12-16 \
+     --store ./segment_bins --threads 2 --memory-limit 1.5GB
+   ```
+   - Depoda olan günler atlanır (`--overwrite` yoksa).
+   - Gün başına rclone indirmesi en fazla 120 sn; B2 günlük indirme kotası dolarsa ("download
+     bandwidth or transaction (Class B) cap exceeded") 00:00 UTC'den sonra aynı komutla devam et.
+   - 33 gün ≈ 3 dk, ~165 MB depo, en yüksek bellek ~1.2 GB (Mac'te ölçüldü).
+   - `segment_bins/` repoya girmez (`.gitignore`).
+2. Pi'ye kopyala ve worker'ın volume'üne koy:
+   ```bash
+   scp -r segment_bins <pi>:/tmp/segment_bins                      # Mac'te
+   docker cp /tmp/segment_bins/. traffic_worker:/var/lib/traffic-archive/segment_bins/   # Pi'de
+   docker exec traffic_worker sh -c 'ls /var/lib/traffic-archive/segment_bins | wc -l; du -sh /var/lib/traffic-archive/segment_bins'
+   rm -rf /tmp/segment_bins
+   ```
+   - Pi'de aynı gün klasörü varsa üzerine yazılır. B2'den üretilen tam gün, Pi'deki kısmi günün
+     yerini alır.
+   - Worker'ı durdurmaya gerek yok. Yalnız `export_daily_segment_bins`'in koştuğu 00:40 UTC
+     civarında kopyalama.
+   - Worker root olarak çalıştığı için `docker cp`'nin dosyaları root'a ait yazması sorun değil.
+
+## Arşiv (B2) ve kurtarma
+
+| Job | Zaman (UTC) | Ne yapar |
+|---|---|---|
+| `archive_segment_traffic` | her saat :10 | Önce vadesi gelmiş en yeni saat, kalan bütçeyle (`ARCHIVE_MAX_CATCHUP_HOURS`) en eskiler: export → B2'ye yükleme → doğrulama (yükleme remote'unun listelemesinden boyut + SHA-1; indirme yok) → `verified`. Başarısız saat 1, 2, 4 … 24 saat arayla yeniden denenir. Yerel kopya silinmez |
+| `cleanup_archived_data` | her saat :30 | `verified` saatleri DB'den siler (`cleaned`). Yerel kopyalar: verified/cleaned saatlerin kopyası `ARCHIVE_LOCAL_KEEP_DAYS` (35) gün sonra; disk %80'i aşarsa en eskiden erken. Bitmemiş saatlerin kopyasına dokunmaz |
+| `enforce_retention_backstop` | her saat :40 | 0012'nin koşulsuz 10 günlük native retention'ı yerine: `ARCHIVE_BACKSTOP_DAYS`'ten eski saatleri yalnız verified ya da geçerli yerel kopyalıysa siler; silemediğini `archive_backstop_blocked` ile bildirir. Disk `ARCHIVE_EMERGENCY_DISK_PCT`'yi (%90) aşarsa acil durum: en eski saatler önce yerel parquet'e alınıp silinir |
+| `recover_archive` | her saat :50 | DB'de verisi kalmamış bitmemiş saatler: yerel kopya sha256 ile tutuyorsa B2'ye yükler (B2'de aynısı varsa yüklemeden `verified`); yerel kopya yoksa ve B2'de varsa `.sha256` eşiyle doğrular; hiçbiri yoksa `lost` yapar. Tur başına `ARCHIVE_RECOVERY_HOURS_PER_RUN` (12) saat |
+
+`archive_state.status`: `pending` → `exported` → `uploaded` → `verified` → `cleaned`; hata `failed`
+(`retry_count`, `last_attempt_at`). `lost` terminaldir: DB'de verisi, yerel kopyası ve B2 nesnesi
+olmayan saat; arşivleyici, kurtarma ve izleme onu bitmiş sayar.
+
+**Kurtarma, ilk tur:** bir ortamda `recover_archive`'ın ilk turu hiçbir şey değiştirmez, raporu
+Telegram'a gönderir: kaç saatin yerel dosyası var, kaçı tutuyor, kaçı yüklenecek, kaçı kayıp. Gerçek
+kurtarma bir sonraki turda başlar. Raporu elle görmek ya da tek seferde daha çok saat yüklemek:
+```bash
+docker exec traffic_worker python -m src.scripts.archive.recover --dry-run
+docker exec traffic_worker python -m src.scripts.archive.recover --limit 48
+```
+Durdurmak için `ARCHIVE_RECOVERY_ENABLED=false` + worker'ı yeniden başlat. Yerel kopyası sha256 ile
+tutmayan saatlere dokunulmaz (`archive_state.error` notu); dosyayı incele, ya sil (saat sonraki turda
+`lost` olur) ya da elle yükle.
+
+### B2 indirme yolu (BTK engeli)
+
+B2'nin native indirme host'ları (`f00X.backblazeb2.com`) Türkiye'de BTK tarafından engelli: TCP
+bağlantısı açılıyor, TLS kurulmuyor. API ve yükleme host'ları ile S3 uyumlu endpoint
+(`s3.eu-central-003.backblazeb2.com`) açık. Bu yüzden:
+- Yükleme, doğrulama ve listeleme `ARCHIVE_B2_REMOTE`'ta (native `b2:` remote'u) kalır.
+- İçerik indiren her yol (backfill, `ingest-b2`, B2 erişim kontrolü, restore drill)
+  `ARCHIVE_DOWNLOAD_REMOTE`'u kullanır: S3 endpoint'li, salt okunur anahtarlı `b2s3` remote'u.
+- `b2_access` warning'i gelirse hangi yolun düştüğüne bak. Başka bir alan adı engellenmiş olabilir
+  (`curl -v https://<host>` TLS el sıkışmasında takılıyorsa engel).
+
+**Remote'u container'a ekleme / anahtarı yenileme.** rclone ayarı `rclone_config` volume'ünde
+(`/root/.config/rclone/rclone.conf`), container yeniden oluşturulunca kaybolmaz.
+1. B2 panelinde yalnız `traffic-archive` bucket'ına **Read Only** bir application key oluştur.
+2. Pi'de aşağıdaki komutu çalıştır. Anahtar görünmez bir istemle sorulur: ne ekrana ne kabuk
+   geçmişine düşer. Komut satırında anahtar yok, yalnız istem var.
+   ```bash
+   docker exec -it traffic_worker bash -c '
+     read -rp "B2 keyID: " KID
+     read -rsp "B2 applicationKey (görünmez): " KEY; echo
+     rclone config create b2s3 s3 provider=Other region=eu-central-003 \
+       endpoint=https://s3.eu-central-003.backblazeb2.com no_check_bucket=true \
+       access_key_id="$KID" secret_access_key="$KEY" >/dev/null
+     unset KID KEY
+     rclone lsd b2s3:traffic-archive/segment_traffic/year=2026'
+   ```
+   - Remote zaten varsa `config create` üzerine yazar; yenilemede de aynı komut kullanılır.
+   - Mac'te aynı komut `docker exec -it traffic_worker` olmadan, `bash -c '…'` ile çalışır.
+3. `.env`'de `ARCHIVE_DOWNLOAD_REMOTE=b2s3:traffic-archive` olmalı. Değiştiyse worker'ı yeniden başlat.
+4. `SECRET_EXPIRY_B2_DOWNLOAD_KEY=YYYY-MM-DD` ile anahtarın süresini izlet (B2 key'e süre verildiyse).
+5. Doğrulama: `docker exec traffic_redis redis-cli DEL monitor:b2_access`. Bir
+   sonraki monitor turu (5 dk) erişim kontrolünü hemen yeniden koşar; `b2_access` alarmı varsa düzelir.
