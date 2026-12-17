@@ -1867,7 +1867,8 @@ Reviewer'ın iki engelleyici ve iki engelleyici olmayan bulgusu aynı branch'te 
      2 saat / eksik pencereyle sınırlı.
 
 ### Faz 4a — Arşiv kurtarma, indirme yolu, koşullu silme, monitor
-- **Branch / PR:** `faz-4a-arsiv-kurtarma` (`main` @ `f95d224`'dan) · PR linki aşağıda (push sonrası)
+- **Branch / PR:** `faz-4a-arsiv-kurtarma` (`main` @ `f95d224`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/9
 - **Kapsam:** kullanıcının 2026-12-17 talimatındaki 4a.1–4a.11 + plan 4.1, 4.2, 4.3'ün
   backlog/failed/retry kısmı. 4.4 (restore drill), 4.5 ve 4.3'ün auth/kota kalıbı Faz 4b'de.
 - **Yapılanlar:**
