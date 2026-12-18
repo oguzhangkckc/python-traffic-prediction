@@ -12,7 +12,15 @@ import subprocess
 from pathlib import Path
 
 from config.settings import ArchiveSettings
-from src.infrastructure.rclone import RemoteFile, list_files, rclone_base
+from src.infrastructure.rclone import (
+    AUTH,
+    KIND_LABELS,
+    QUOTA,
+    RemoteFile,
+    classify_exception,
+    list_files,
+    rclone_base,
+)
 from src.scripts.archive.checksum import sha1_file
 
 logger = logging.getLogger(__name__)
@@ -82,84 +90,55 @@ async def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(cmd, return_code, output, output)
 
 
-async def upload_file(
-    local_path: Path,
-    b2_dir: str,
-    settings: ArchiveSettings,
-) -> None:
-    """Tek dosyayı B2 klasörüne yükler. 3 denemede başarısız olursa exception fırlatır."""
-    cmd = _rclone_base(settings) + [
-        "copy",
-        str(local_path),
-        b2_dir,
-    ]
+class B2RejectedError(RuntimeError):
+    """B2 kotası ya da yetki hatası: yeniden denemek aynı sonucu verir (kind: quota | auth)."""
 
+    def __init__(self, message: str, kind: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+async def _copy_with_retry(source: Path, b2_dir: str, settings: ArchiveSettings, label: str) -> None:
+    cmd = _rclone_base(settings) + ["copy", str(source), b2_dir]
     last_error: Exception | None = None
     for attempt in range(1, 4):
         try:
             logger.info(
-                "upload_file: başlatılıyor — %s → %s (deneme %d, timeout=%ds)",
-                local_path.name,
-                b2_dir,
-                attempt,
-                settings.rclone_timeout_seconds,
+                "%s: başlatılıyor — %s → %s (deneme %d, timeout=%ds)",
+                label, source, b2_dir, attempt, settings.rclone_timeout_seconds,
             )
             await _run(cmd, settings.rclone_timeout_seconds)
-            logger.info("upload_file: %s → %s (deneme %d)", local_path.name, b2_dir, attempt)
+            logger.info("%s: %s → %s (deneme %d)", label, source, b2_dir, attempt)
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             last_error = e
-            wait = 2 ** attempt
-            stderr = getattr(e, "stderr", "")
-            logger.warning(
-                "upload_file: deneme %d başarısız — %s — %ds bekleniyor",
-                attempt, stderr[:200], wait,
-            )
-            await asyncio.sleep(wait)
-
-    raise RuntimeError(f"rclone upload başarısız (3 deneme): {local_path}") from last_error
-
-
-async def upload_dir(
-    local_dir: Path,
-    b2_dir: str,
-    settings: ArchiveSettings,
-) -> None:
-    """Bir saatlik export klasörünün tamamını (parquet + sha256 + manifest) B2'ye yükler."""
-    cmd = _rclone_base(settings) + [
-        "copy",
-        str(local_dir),
-        b2_dir,
-    ]
-
-    last_error: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            logger.info(
-                "upload_dir: başlatılıyor — %s → %s (deneme %d, timeout=%ds)",
-                local_dir,
-                b2_dir,
-                attempt,
-                settings.rclone_timeout_seconds,
-            )
-            await _run(cmd, settings.rclone_timeout_seconds)
-            logger.info("upload_dir: %s → %s (deneme %d)", local_dir, b2_dir, attempt)
-            return
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            last_error = e
-            wait = 2 ** attempt
             # TimeoutExpired'da stderr bytes olabilir; CalledProcessError'da str.
             stderr = getattr(e, "stderr", "") or ""
             if isinstance(stderr, bytes):
                 stderr = stderr.decode("utf-8", "replace")
-            kind = "timeout" if isinstance(e, subprocess.TimeoutExpired) else "hata"
+            kind = classify_exception(e)
+            if kind in (QUOTA, AUTH):
+                raise B2RejectedError(
+                    f"rclone {label} başarısız ({KIND_LABELS[kind]}, yeniden denenmedi): {stderr.strip()[-300:]}", kind
+                ) from e
+            wait = 2 ** attempt
             logger.warning(
-                "upload_dir: deneme %d başarısız (%s) — %s — %ds bekleniyor",
-                attempt, kind, stderr[:300], wait,
+                "%s: deneme %d başarısız (%s) — %s — %ds bekleniyor",
+                label, attempt, KIND_LABELS.get(kind, kind), stderr[:300], wait,
             )
             await asyncio.sleep(wait)
 
-    raise RuntimeError(f"rclone upload_dir başarısız (3 deneme): {local_dir}") from last_error
+    raise RuntimeError(f"rclone {label} başarısız (3 deneme): {source}") from last_error
+
+
+async def upload_file(local_path: Path, b2_dir: str, settings: ArchiveSettings) -> None:
+    """Tek dosyayı B2 klasörüne yükler. 3 denemede başarısız olursa exception fırlatır (kota/yetkide hemen)."""
+    await _copy_with_retry(local_path, b2_dir, settings, "upload_file")
+
+
+async def upload_dir(local_dir: Path, b2_dir: str, settings: ArchiveSettings) -> None:
+    """Bir klasörün tamamını (ör. saatlik parquet + sha256 + manifest) B2'ye yükler."""
+    await _copy_with_retry(local_dir, b2_dir, settings, "upload_dir")
 
 
 def remote_matches_local(remote: RemoteFile | None, local_path: Path) -> bool:

@@ -13,6 +13,8 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from src.infrastructure.notify.base import Level, istanbul_time
+from src.infrastructure.rclone import AUTH, NOT_FOUND, QUOTA, QUOTA_MESSAGE, quota_resets_since
+from src.services.b2_download_breaker import KEY_RENEWAL_DOC, QUOTA_CRITICAL_RESETS
 from src.services.tkm_metrics import TkmSnapshot
 
 DATA_STALE_AFTER = timedelta(minutes=10)
@@ -188,23 +190,67 @@ def check_archive(stats: ArchiveStats, now: datetime) -> list[CheckResult]:
     return results
 
 
-def check_b2_access(probe: Mapping[str, Any] | None) -> CheckResult:
+def check_b2_access(probe: Mapping[str, Any] | None, now: datetime | None = None) -> CheckResult:
     """B2 erişim kontrolünün (6 saatte bir) son sonucu: yükleme remote'unda listeleme ve indirme
-    remote'undan küçük bir dosya."""
+    remote'undan küçük bir dosya. Hata sınıfı (rclone.classify_*) mesajı ve seviyeyi belirler:
+    yetki → critical; kota → warning, iki 00:00 UTC sıfırlamasından sonra da sürüyorsa critical."""
     key, title = "b2_access", "B2 erişim sorunu"
     if not probe:
         return _ok(key, title)
     failed = [
-        f"{label} ({probe.get(remote_key)}): {probe[err_key]}"
-        for label, remote_key, err_key in (
-            ("yükleme/listeleme", "upload_remote", "upload_error"),
-            ("indirme", "download_remote", "download_error"),
+        (f"{label} ({probe.get(remote_key)}): {probe[err_key]}", probe.get(kind_key))
+        for label, remote_key, err_key, kind_key in (
+            ("yükleme/listeleme", "upload_remote", "upload_error", "upload_kind"),
+            ("indirme", "download_remote", "download_error", "download_kind"),
         )
         if probe.get(err_key)
     ]
     if not failed:
         return _ok(key, title)
-    return CheckResult(key, Level.WARNING, title, "B2'de yeni bir alan adı engellenmiş olabilir: " + "; ".join(failed))
+    parts = "; ".join(text for text, _ in failed)
+    kinds = {kind for _, kind in failed}
+    if AUTH in kinds:
+        return CheckResult(
+            key, Level.CRITICAL, title,
+            f"B2 anahtarı reddedildi (yetki hatası); anahtarı yenile: {KEY_RENEWAL_DOC}. {parts}",
+        )
+    if QUOTA in kinds:
+        since = _parse_iso(probe.get("quota_since"))
+        if since and now and quota_resets_since(since, now) >= QUOTA_CRITICAL_RESETS:
+            return CheckResult(
+                key, Level.CRITICAL, title,
+                f"{QUOTA_MESSAGE} — {since:%Y-%m-%d %H:%M} UTC'den beri, iki sıfırlamadan sonra da dolu; "
+                f"B2 panelinde Caps & Alerts sınırlarına bak. {parts}",
+            )
+        return CheckResult(key, Level.WARNING, title, f"{QUOTA_MESSAGE}: {parts}")
+    if kinds == {NOT_FOUND}:
+        return CheckResult(key, Level.WARNING, title, f"B2'de beklenen nesne bulunamadı: {parts}")
+    return CheckResult(key, Level.WARNING, title, "B2'de yeni bir alan adı engellenmiş olabilir: " + parts)
+
+
+def _parse_iso(raw: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+RESTORE_DRILL_STALE_AFTER = timedelta(days=8)
+
+
+def check_restore_drill(last_ok: datetime | None, watch_since: datetime | None, now: datetime) -> CheckResult:
+    """Son başarılı geri yükleme tatbikatı 8 günden eskiyse warning. Hiç başarılı tatbikat yoksa süre
+    izlemenin başladığı andan (ilk monitor turu) sayılır."""
+    key, title = "restore_drill_stale", "Geri yükleme tatbikatı yapılmıyor"
+    ref = last_ok or watch_since
+    if ref is None or now - ref <= RESTORE_DRILL_STALE_AFTER:
+        return _ok(key, title)
+    since = f"son başarılı tatbikat {istanbul_time(last_ok)}" if last_ok else "hiç başarılı tatbikat yok"
+    return CheckResult(
+        key, Level.WARNING, title,
+        f"{since} ({(now - ref).days} gün); restore_drill job'unun loglarına ve 'restore_drill_skipped' "
+        "alarmına bak. Elle: python -m src.scripts.archive.restore_drill",
+    )
 
 
 def check_disk(used_pct: float, path: str, db_size_bytes: int | None = None) -> CheckResult:

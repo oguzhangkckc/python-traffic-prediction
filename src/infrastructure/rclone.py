@@ -1,4 +1,4 @@
-"""rclone komut tabanı ve küçük yardımcılar.
+"""rclone komut tabanı, küçük yardımcılar ve hata sınıflandırması.
 
 Arşiv yükleme (src/scripts/archive), içerik indirme (segment_forecast.ingest) ve B2 erişim
 kontrolü aynı ağ bayraklarını buradan alır.
@@ -7,8 +7,11 @@ kontrolü aynı ağ bayraklarını buradan alır.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 # B2'nin native indirme host'ları (f00X.backblazeb2.com) Türkiye'de BTK tarafından engelli: TCP
@@ -23,8 +26,39 @@ NETWORK_FLAGS: tuple[str, ...] = (
     "--no-update-modtime",
 )
 DOWNLOAD_TIMEOUT_PER_DAY_SECONDS = 120
+FILE_DOWNLOAD_TIMEOUT_SECONDS = 120
+LISTING_CHECK_TIMEOUT_SECONDS = 30
 EXIT_DIR_NOT_FOUND = 3
 EXIT_FILE_NOT_FOUND = 4
+
+QUOTA = "quota"
+AUTH = "auth"
+NETWORK = "network"
+NOT_FOUND = "not_found"
+OTHER = "other"
+KIND_LABELS = {QUOTA: "kota", AUTH: "yetki", NETWORK: "ağ", NOT_FOUND: "nesne yok", OTHER: "diğer"}
+QUOTA_MESSAGE = "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)"
+
+# İstek kimlikleri (hex/base64) ve uploader'ın stats satırları ("401 B") durum kodu gibi görünebilir:
+# kimlikler silinir, kodlar yalnız "StatusCode: 403" / "(401 …" / "HTTP 404" bağlamında aranır.
+_IDS = re.compile(r"(?i)\b(?:request ?id|host ?id)\s*:\s*[^,\s]*")
+_QUOTA = re.compile(r"(?i)cap[ _]exceeded")
+_AUTH = re.compile(
+    r"(?i)\bbad_auth_token\b|\bexpired_auth_token\b|\bunauthorized\b|InvalidAccessKeyId|SignatureDoesNotMatch|"
+    r"(?:status ?code:?\s*|\(|HTTP\s)401\b"
+)
+# Gövdesiz 403 (S3 HeadObject: "api error Forbidden: Forbidden") kota da olabilir, yetki de: aynı turdaki
+# listeleme sonucu olmadan karar verilmez. Mesajlı AccessDenied (kota metni yoksa) kota sayılmaz.
+_FORBIDDEN = re.compile(r"(?i)(?:status ?code:?\s*|\(|HTTP\s)403\b|\bforbidden\b|AccessDenied")
+_BODILESS_403 = re.compile(r"(?i)forbidden:\s*forbidden")
+_NOT_FOUND = re.compile(
+    r"(?i)NoSuchKey|NoSuchBucket|object not found|file not found|directory not found|\bnot_found\b|"
+    r"(?:status ?code:?\s*|\(|HTTP\s)404\b"
+)
+_NETWORK = re.compile(
+    r"(?i)i/o timeout|timed out|timeout|deadline exceeded|connection refused|connection reset|no such host|"
+    r"network is unreachable|tls handshake|dial tcp|broken pipe|unexpected eof|zaman aşımı"
+)
 
 
 class RcloneError(RuntimeError):
@@ -120,3 +154,141 @@ def list_top_dirs(settings: Any, remote: str, *, timeout: float = 30) -> list[st
             f"rclone lsf başarısız (exit {proc.returncode}): {_tail(proc.stderr)}", proc.returncode, proc.stderr
         )
     return [ln.rstrip("/") for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def classify_rclone_error(
+    stderr: str | bytes | None, returncode: int | None, *, listing_ok: bool | None = None
+) -> str:
+    """rclone hatasının sınıfı: quota | auth | network | not_found | other.
+
+    listing_ok: aynı turda aynı remote'ta listeleme başarılı mı (None = bilinmiyor). Yalnız gövdesiz
+    403 / kodsuz AccessDenied için kullanılır: listeleme çalışıyorsa kota, o da reddediliyorsa yetki.
+    """
+    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else (stderr or "")
+    text = _IDS.sub("", text)
+    if _QUOTA.search(text):
+        return QUOTA
+    if _AUTH.search(text):
+        return AUTH
+    if _FORBIDDEN.search(text):
+        if listing_ok is False:
+            return AUTH
+        if listing_ok is True and _BODILESS_403.search(text):
+            return QUOTA
+        return OTHER
+    if returncode in (EXIT_DIR_NOT_FOUND, EXIT_FILE_NOT_FOUND) or _NOT_FOUND.search(text):
+        return NOT_FOUND
+    if _NETWORK.search(text):
+        return NETWORK
+    return OTHER
+
+
+def needs_listing_check(stderr: str | bytes | None, returncode: int | None) -> bool:
+    """Gövdesiz 403 ya da kota metni olmayan AccessDenied: kota mı yetki mi, listeleme sonucu söyler."""
+    return (
+        classify_rclone_error(stderr, returncode) == OTHER
+        and classify_rclone_error(stderr, returncode, listing_ok=False) == AUTH
+    )
+
+
+def exception_output(exc: BaseException) -> tuple[str, int | None] | None:
+    """Zincirdeki (ör. RuntimeError ← CalledProcessError) ilk rclone/subprocess hatasının çıktısı ve kodu."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, subprocess.TimeoutExpired):
+            return "zaman aşımı", None
+        if isinstance(current, RcloneError):
+            return current.output or str(current), current.returncode
+        if isinstance(current, subprocess.CalledProcessError):
+            out = current.stderr or current.output or ""
+            return (out.decode("utf-8", "replace") if isinstance(out, bytes) else out), current.returncode
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def classify_exception(exc: BaseException, *, listing_ok: bool | None = None) -> str:
+    if getattr(exc, "kind", None) in KIND_LABELS:
+        return exc.kind
+    found = exception_output(exc)
+    if found is None:
+        return classify_rclone_error(str(exc), None, listing_ok=listing_ok)
+    return classify_rclone_error(found[0], found[1], listing_ok=listing_ok)
+
+
+def listing_check(settings: Any, remote_path: str, *, timeout: float = LISTING_CHECK_TIMEOUT_SECONDS) -> str | None:
+    """remote_path'te hafif listeleme (Class C). Başarılıysa None, değilse hatanın sınıfı.
+
+    Klasörün olmaması listelemenin çalıştığını gösterir (başarılı sayılır).
+    """
+    cmd = rclone_base(settings) + ["lsf", "--max-depth", "1", remote_path]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return NETWORK
+    if proc.returncode in (0, EXIT_DIR_NOT_FOUND):
+        return None
+    kind = classify_rclone_error(proc.stderr, proc.returncode)
+    if kind == OTHER and needs_listing_check(proc.stderr, proc.returncode):
+        return AUTH
+    return kind
+
+
+def classify_failure(settings: Any, exc: BaseException, listing_path: str) -> str:
+    """İndirme hatasını sınıflar; gövdesiz 403'te aynı remote'ta listeleme yapıp kota/yetki ayırır."""
+    found = exception_output(exc)
+    if found is None or not needs_listing_check(*found):
+        return classify_exception(exc)
+    listing = listing_check(settings, listing_path)
+    if listing is None:
+        return classify_exception(exc, listing_ok=True)
+    if listing == QUOTA:
+        return QUOTA
+    if listing == AUTH:
+        return classify_exception(exc, listing_ok=False)
+    return OTHER
+
+
+def next_quota_reset(now: datetime) -> datetime:
+    """B2 günlük kotaları 00:00 UTC'de sıfırlanır."""
+    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def quota_resets_since(since: datetime, now: datetime) -> int:
+    """since'ten sonra, now'a kadar (dahil) geçen 00:00 UTC sayısı."""
+    return max(0, (now.date() - since.date()).days)
+
+
+def copy_file(
+    settings: Any, remote_path: str, dest: Path, *, timeout: float = FILE_DOWNLOAD_TIMEOUT_SECONDS
+) -> Path:
+    """Tek bir nesneyi dest'e indirir (copyto)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = rclone_base(settings) + ["copyto", remote_path, str(dest)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RcloneError(f"rclone copyto zaman aşımı ({timeout:.0f} sn): {remote_path}") from exc
+    if proc.returncode != 0:
+        raise RcloneError(
+            f"rclone copyto başarısız (exit {proc.returncode}): {_tail(proc.stderr)}", proc.returncode, proc.stderr
+        )
+    if not dest.exists():
+        raise RcloneError(f"rclone copyto dosya üretmedi (nesne yok): {remote_path}", EXIT_FILE_NOT_FOUND)
+    return dest
+
+
+def copy_dir(settings: Any, remote_dir: str, dest_dir: Path, *, timeout: float) -> Path:
+    """remote_dir'in içeriğini dest_dir'e indirir (copy)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    cmd = rclone_base(settings) + ["copy", remote_dir, str(dest_dir)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RcloneError(f"rclone copy zaman aşımı ({timeout:.0f} sn): {remote_dir}") from exc
+    if proc.returncode != 0:
+        raise RcloneError(
+            f"rclone copy başarısız (exit {proc.returncode}): {_tail(proc.stderr)}", proc.returncode, proc.stderr
+        )
+    return dest_dir

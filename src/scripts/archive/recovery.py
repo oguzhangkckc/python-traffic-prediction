@@ -33,7 +33,17 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from src.infrastructure.rclone import RcloneError, RemoteFile, cat_file, download_remote, list_files
+from src.infrastructure.rclone import (
+    AUTH,
+    KIND_LABELS,
+    QUOTA,
+    RcloneError,
+    RemoteFile,
+    cat_file,
+    classify_exception,
+    download_remote,
+    list_files,
+)
 from src.scripts.archive import config as arc_cfg
 from src.scripts.archive import state as arc_state
 from src.scripts.archive.checksum import read_checksum, write_checksum_file
@@ -172,6 +182,8 @@ class RecoveryReport:
     deferred: int = 0
     listing_errors: list[str] = field(default_factory=list)
     batch_limit: int = 0
+    # B2 kota/yetki hatası: tur durdu, kalanlar sonraki tura (quota | auth)
+    stopped: str | None = None
 
     def count(self, action: str) -> int:
         return len(self.actions.get(action, []))
@@ -208,6 +220,8 @@ class RecoveryReport:
                 f"karantinaya taşınan {len(self.quarantined)}, lost işaretlenen {len(self.marked_lost)}, "
                 f"başarısız {len(self.failed)}, sonraki tura kalan {self.deferred}"
             )
+        if self.stopped:
+            out.append(f"Tur B2 {KIND_LABELS.get(self.stopped, self.stopped)} hatasıyla durdu; kalanlar sonraki tura.")
         return out
 
     def as_dict(self) -> dict[str, Any]:
@@ -224,6 +238,7 @@ class RecoveryReport:
             "failed": len(self.failed),
             "deferred": self.deferred,
             "listing_errors": len(self.listing_errors),
+            "stopped": self.stopped,
         }
 
 
@@ -436,4 +451,10 @@ async def run_recovery(
                 await _record_failure(session_factory, h, f"kurtarma: {exc}")
             report.failed.append((h, str(exc)[:200]))
             logger.error("kurtarma: %s başarısız — %s", _fmt(h), exc)
+            kind = classify_exception(exc)
+            if kind in (QUOTA, AUTH):
+                # Kota/yetki saat başına değişmez: kalan saatleri denemek yalnız aynı hatayı tekrarlar.
+                report.stopped = kind
+                report.deferred += len(due[:limit]) - i - 1
+                break
     return report

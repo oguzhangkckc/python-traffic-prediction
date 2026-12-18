@@ -31,6 +31,7 @@ class World:
         self.archive: ArchiveStats | Exception = ArchiveStats(0, 0, NOW - timedelta(hours=1))
         self.probe_error: dict[str, str | None] = {"upload_error": None, "download_error": None}
         self.probes: list[datetime] = []
+        self.previous: list[dict | None] = []
         self.disk: float | None = 40.0
         self.secrets: dict[str, str] = {}
         self.pings: list[tuple[str, str | None]] = []
@@ -65,8 +66,9 @@ def world(monkeypatch) -> World:
     async def latest_archived():
         return NOW - timedelta(hours=2)
 
-    async def probe(archive_settings, latest_hour, now):
+    async def probe(archive_settings, latest_hour, now, previous=None):
         w.probes.append(now)
+        w.previous.append(previous)
         return {
             "checked_at": now.isoformat(), "upload_remote": "b2:traffic-archive",
             "download_remote": "b2s3:traffic-archive", **w.probe_error,
@@ -122,8 +124,10 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert status["archive_backlog_hours"] == 1.0
     assert status["archive_recovery_pending"] == 0 and status["archive_lost_hours"] == 0
     assert status["b2_access"] == {
-        "checked_at": NOW.isoformat(), "upload_ok": True, "download_ok": True, "download_closed_until": None,
+        "checked_at": NOW.isoformat(), "upload_ok": True, "download_ok": True, "upload_kind": None,
+        "download_kind": None, "download_closed_until": None, "download_closed_reason": None,
     }
+    assert status["restore_drill_last_ok"] is None
     assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
     assert status["disk_used_pct"] == 40.0
     assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
@@ -227,6 +231,54 @@ async def test_b2_access_probe_runs_every_6_hours_and_warns(world, fake_redis, n
     assert b2["upload_ok"] is True and b2["download_ok"] is False
 
 
+async def test_b2_access_quota_warns_with_quota_message_then_escalates(world, fake_redis, notifier):
+    """Kabul kriteri: kotadan gelen 403 "B2 günlük kotası doldu" mesajı üretir."""
+    await _healthy_redis(fake_redis)
+    world.probe_error = {
+        "upload_error": None, "download_error": "rclone cat başarısız (exit 1): api error Forbidden: Forbidden",
+        "download_kind": "quota", "quota_since": NOW.isoformat(),
+    }
+    await _run(fake_redis, notifier)
+    [warning] = [m for m in notifier.sent if "B2 erişim sorunu" in m]
+    assert "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)" in warning
+    assert world.previous == [None]
+
+    later = NOW + timedelta(hours=6)
+    await _keep_fresh(fake_redis, world, later)
+    await _run(fake_redis, notifier, now=later)
+    assert world.previous[-1]["quota_since"] == NOW.isoformat()
+    b2 = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["b2_access"]
+    assert b2["download_kind"] == "quota" and b2["download_ok"] is False
+
+    two_days = NOW + timedelta(days=2)
+    await _keep_fresh(fake_redis, world, two_days)
+    await _run(fake_redis, notifier, now=two_days)
+    escalated = [m for m in notifier.sent if "B2 erişim sorunu" in m]
+    assert "CRITICAL" in escalated[-1] and "iki sıfırlamadan sonra da dolu" in escalated[-1]
+    assert all("iki sıfırlamadan" not in m for m in escalated[:-1])
+
+
+async def test_restore_drill_staleness_is_watched_from_first_run(world, fake_redis, notifier):
+    from src.scripts.archive.restore_drill import LAST_OK_KEY, WATCH_SINCE_KEY
+
+    await _healthy_redis(fake_redis)
+    await _run(fake_redis, notifier)
+    assert fake_redis.data[WATCH_SINCE_KEY] == NOW.isoformat()
+
+    later = NOW + timedelta(days=8, hours=1)
+    await _keep_fresh(fake_redis, world, later)
+    await _run(fake_redis, notifier, now=later)
+    assert any("Geri yükleme tatbikatı yapılmıyor" in m for m in notifier.sent)
+
+    await fake_redis.set(LAST_OK_KEY, (later - timedelta(hours=1)).isoformat())
+    after = later + timedelta(minutes=5)
+    await _keep_fresh(fake_redis, world, after)
+    await _run(fake_redis, notifier, now=after)
+    assert notifier.sent[-1].startswith("✅ Düzeldi: Geri yükleme tatbikatı yapılmıyor")
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["restore_drill_last_ok"] == (later - timedelta(hours=1)).isoformat()
+
+
 async def test_b2_access_status_shows_open_download_breaker(world, fake_redis, notifier):
     from src.services.b2_download_breaker import DownloadBreaker
 
@@ -235,8 +287,9 @@ async def test_b2_access_status_shows_open_download_breaker(world, fake_redis, n
     await breaker.record_failure("e1")
     await breaker.record_failure("e2")
     await _run(fake_redis, notifier)
-    closed = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["b2_access"]["download_closed_until"]
-    assert closed == (NOW + timedelta(hours=23)).isoformat()
+    b2 = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["b2_access"]
+    assert b2["download_closed_until"] == (NOW + timedelta(hours=23)).isoformat()
+    assert b2["download_closed_reason"] == "other"
 
 
 async def test_b2_access_skipped_when_archive_disabled(world, fake_redis, notifier):

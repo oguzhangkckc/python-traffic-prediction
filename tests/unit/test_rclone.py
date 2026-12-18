@@ -55,9 +55,10 @@ def test_ingest_downloads_from_download_remote_with_per_day_timeout(tmp_path, mo
 
     seen = {}
 
-    def fake_run(cmd, check, timeout):
+    def fake_run(cmd, capture_output, text, timeout):
         seen["cmd"], seen["timeout"] = cmd, timeout
         seen["filters"] = Path(cmd[cmd.index("--filter-from") + 1]).read_text()
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(ingest.subprocess, "run", fake_run)
     settings = _settings(tmp_path, download_remote="b2s3:traffic-archive")

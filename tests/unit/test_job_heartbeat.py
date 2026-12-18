@@ -144,7 +144,7 @@ def test_registry_names_unchanged_and_wrapped():
         "monitor_system", "daily_summary", "refresh_calendar_overrides",
         "aggregate_segment_bins", "materialize_location_measurements",
         "backfill_location_measurements", "export_daily_segment_bins",
-        "enforce_retention_backstop", "recover_archive", "sync_location_segments",
+        "enforce_retention_backstop", "recover_archive", "sync_location_segments", "restore_drill",
     ]
     for name, job in JOB_REGISTRY.items():
         assert job.name == name
@@ -176,6 +176,7 @@ def test_max_silence_values():
     assert silence["enforce_retention_backstop"] == timedelta(hours=3)
     assert silence["recover_archive"] == timedelta(hours=3)
     assert silence["sync_location_segments"] == timedelta(hours=26)
+    assert silence["restore_drill"] == timedelta(hours=26)
 
 
 def test_location_jobs_schedule():

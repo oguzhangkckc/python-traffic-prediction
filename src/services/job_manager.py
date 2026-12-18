@@ -45,6 +45,7 @@ from src.services.archive_worker import (
     recover_archive,
     write_daily_manifest,
     backup_schema_metadata,
+    restore_drill,
 )
 from src.services.calendar_worker import calendar_startup, refresh_calendar_overrides
 from src.services.location_worker import (
@@ -166,7 +167,7 @@ _JOBS = [
         minute=20,
     ),
     _job(
-        "Haftalık DB şeması ve küçük tabloların Parquet snapshot'ını B2'ye yükler.",
+        "Haftalık tablo yedeği (şema + küçük tablolar + tkm_segment ölçümleri) → B2 backups/YYYY-MM-DD/.",
         "Haftalık Pazar 03:00",
         backup_schema_metadata,
         _WEEKLY,
@@ -253,6 +254,15 @@ _JOBS = [
         sync_location_segments,
         _DAILY,
         hour=5,
+        minute=0,
+    ),
+    _job(
+        "Geri yükleme tatbikatı: rastgele bir arşiv saatini indirme remote'undan indirip sha256, okuma, "
+        "satır sayısı ve kolonları doğrular (uyuşmazlık → critical).",
+        "Pazar 04:00 (atlanırsa ertesi gün yeniden)",
+        restore_drill,
+        _DAILY,
+        hour=4,
         minute=0,
     ),
 ]
