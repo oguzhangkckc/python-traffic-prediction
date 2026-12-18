@@ -207,19 +207,28 @@ NAN = S(float("nan"), float("nan"), 0, 0)
 
 
 @pytest.mark.parametrize("champion,challenger,profile,kwargs,winner,why", [
-    (_s(8.0), _s(7.0), _s(7.5), {}, bt.CHALLENGER, "en iyi"),
-    # challenger şampiyondan iyi ama profilden %2 iyi değil (madde 6): şampiyon kalır
-    (_s(8.0), _s(7.0), _s(7.1), {}, None, "profil'den yeterince iyi değil"),
-    (_s(8.0), _s(7.5), _s(7.0), {}, bt.PROFILE, "profil en iyi"),
-    (_s(7.1), _s(7.0), _s(9.0), {}, None, "şampiyon'den yeterince iyi değil"),
-    # tam %2: yeter
-    (S(6.0, 10.0, 300, 300), S(5.88, 9.8, 300, 300), _s(12.0), {}, bt.CHALLENGER, "en iyi"),
+    # Pi 2026-12-18, CAGLAYAN_DONUS: profil challenger'dan yalnız %1.4 iyi; yine de kötü şampiyonu geçer
+    (_s(11.33), _s(8.72), _s(8.60), {}, bt.PROFILE, "profil şampiyondan %24.1 iyi"),
+    (_s(7.77), _s(3.645), _s(3.765), {}, bt.CHALLENGER, "profilden %3.2 iyi"),
+    (_s(10.0), _s(9.9), _s(12.0), {}, None, "challenger (9.90 (9.90/9.90)) şampiyondan yeterince iyi değil"),
+    (_s(10.0), _s(12.0), _s(9.9), {}, None, "profil (9.90 (9.90/9.90)) şampiyondan yeterince iyi değil"),
+    (_s(9.0), _s(7.0), _s(7.07), {}, bt.PROFILE, "profilden yalnız %1.0 iyi < %2 → profil"),
+    (_s(8.0), _s(7.0), _s(7.1), {}, bt.PROFILE, "profilden yalnız %1.4 iyi"),
+    (_s(8.0), _s(7.0), _s(7.5), {}, bt.CHALLENGER, "challenger şampiyondan %12.5 iyi"),
+    (_s(8.0), _s(7.5), _s(7.0), {}, bt.PROFILE, "profil şampiyondan"),
+    # tam %2: yeter (challenger–profil ve yeni aday–şampiyon)
+    (S(6.0, 10.0, 300, 300), S(5.88, 9.8, 300, 300), _s(12.0), {}, bt.CHALLENGER, "şampiyondan %2.0 iyi"),
+    (_s(20.0), S(5.88, 9.8, 300, 300), S(6.0, 10.0, 300, 300), {}, bt.CHALLENGER, "profilden %2.0 iyi"),
     (_s(7.0), _s(7.0), _s(9.0), {}, None, "şampiyon en iyi"),                      # eşitlikte şampiyon
+    (_s(6.0), _s(7.0), _s(9.0), {}, None, "şampiyon en iyi"),
     (_s(9.0), _s(1.0), _s(2.0), {"swap_suspect": True}, None, "takas"),
     (_s(9.0), _s(1.0), _s(2.0), {"leak_free": False}, None, "sızıntısız"),
-    (None, _s(7.0), _s(7.1), {}, bt.CHALLENGER, "şampiyon ölçülemedi"),
+    (None, _s(7.0), _s(7.1), {}, bt.PROFILE, "şampiyon ölçülemedi; profil alınır"),
+    (NAN, _s(7.0), _s(9.0), {}, bt.CHALLENGER, "şampiyon ölçülemedi; challenger alınır"),
     (None, None, _s(7.0), {}, bt.PROFILE, "şampiyon ölçülemedi"),
-    (_s(8.0), None, _s(7.0), {}, bt.PROFILE, "profil en iyi"),
+    (_s(8.0), None, _s(7.0), {}, bt.PROFILE, "tek ölçülebilir yeni aday"),
+    (_s(8.0), _s(7.0), NAN, {}, bt.CHALLENGER, "tek ölçülebilir yeni aday"),
+    (_s(8.0), NAN, None, {}, None, "ölçülebilir yeni aday yok"),
     (NAN, NAN, NAN, {}, None, "ölçülebilir hedef yok"),
 ])
 def test_decide_best(champion, challenger, profile, kwargs, winner, why):

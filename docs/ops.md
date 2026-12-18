@@ -575,12 +575,20 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
    şampiyonu TKM görmediği için tüm pencere. Rapor ve özet tam pencere skorlarını da gösterir. Haftalık
    turda bir önceki turun terfisi tam 7 gün alır (son ölçülen saat bir saat erken kalırsa o lokasyonda
    bir hafta karar çıkmaz, ertesi hafta 14 gün olur).
-5. **Karar (en iyi tahminci):** en düşük skorlu (1 sa + 24 sa MAE ortalaması) aday canlıya alınır; şampiyon
-   dışındaki aday ancak skoru ölçülebilen **her** adaydan (şampiyon ve diğer aday, profil dahil) en az
-   `RETRAIN_MIN_IMPROVEMENT` (%2) iyiyse terfi eder; kimse bu farkı sağlamıyorsa şampiyon kalır (model ↔
-   profil her hafta gidip gelmesin). Yön kapısı şüphesinde terfi yok. Terfi eden challenger varyantı ya da
-   profil backtest penceresi dahil yeniden eğitilir (profil: (a) diliminin başından sona), `MODELS_DIR`'e
-   yazılır, registry'de aktif olur. `prediction_service` değişmeden ikisini de 1–24 sa'te sunar.
+5. **Karar (en iyi tahminci):** skor = 1 sa ve 24 sa MAE ortalaması.
+   - **Yeni aday:** challenger ile profilden skoru ölçülebilen düşük olanı. Challenger profilden en az
+     `RETRAIN_MIN_IMPROVEMENT` (%2) iyi değilse profil seçilir: aynı isabette daha basit, kendi tahminini
+     geri beslemeyen model.
+   - **Şampiyonla karşılaştırma:** yeni aday şampiyondan en az %2 iyiyse terfi eder, değilse şampiyon kalır
+     (model ↔ profil her hafta gidip gelmesin). Şampiyon ölçülemiyorsa yeni aday alınır.
+   - Örnek (Pi, 2026-12-18, CAGLAYAN_DONUS): profil 8.60, challenger 8.72, şampiyon 11.33. Yeni aday
+     profil olur ve şampiyondan %24 iyi olduğu için terfi eder. (İlk 5b kuralı kazananın profil dahil her
+     adaydan %2 iyi olmasını istiyordu; profil challenger'dan yalnız %1.4 iyi olduğu için 11.33'lük
+     şampiyon kalıyordu.)
+   - Yön kapısı şüphesinde ya da sızıntısız aralık 7 günden kısayken terfi yok.
+   - Terfi eden challenger varyantı ya da profil backtest penceresi dahil yeniden eğitilir (profil: (a)
+     diliminin başından sona), `MODELS_DIR`'e yazılır, registry'de aktif olur. `prediction_service`
+     değişmeden ikisini de 1–24 sa'te sunar.
 6. Sürüm sınırı: lokasyon başına en yeni `RETRAIN_KEEP_VERSIONS` (3) TKM sürümü + aktif sürüm kalır;
    eskilerin registry satırı ve volume'deki dosyaları silinir (B2 yedeği kalır). detector-2025 satırı
    sayılmaz, silinmez.

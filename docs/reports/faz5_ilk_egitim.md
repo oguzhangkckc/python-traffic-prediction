@@ -119,7 +119,9 @@ Plan "hem mevcut modelden hem mevsimsel profilden daha iyi olmadan devreye girme
 
 **Karar: seçenek 3.** Faz 5b'de uygulandı (plan "Faz 5b", rapor "Faz Raporları → Faz 5b"). Değişenler:
 - Profil, sunulabilir bir model türü (`metrics.kind = profile`) oldu.
-- Karar artık en düşük skorlu aday üzerinden veriliyor. Kazanan, diğer her adaydan en az %2 iyi olmalı.
+- Yeni aday challenger ile profilin iyisi; aralarındaki fark %2'den azsa profil. Yeni aday şampiyondan en az
+  %2 iyiyse canlıya geçer. İlk haliyle kural kazananın profil dahil her adaydan %2 iyi olmasını istiyordu,
+  bu PR #15 review'unda düzeltildi.
 - TKM ile eğitilmiş şampiyon yalnız eğitimde görmediği saatlerde değerlendiriliyor.
 - Günde 20'den az ölçülü saati olan günler eğitimden çıkarılıyor.
 

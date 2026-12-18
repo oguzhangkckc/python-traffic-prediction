@@ -55,7 +55,8 @@ src/
                            #   canlıyla aynı; örnek = hedef + 6 lag ölçülmüş, rolling ≥ %75 ölçülmüş (interpolasyon yok);
                            #   < 20 ölçülü saatli yerel gün eğitimden/fit_state'ten/profilden çıkar (full_days_only)
     backtest.py            # Vektörize recursive backtest (canlı make_prediction_row'la eşdeğer), Window.subset,
-                           #   decide_best (en iyi tahminci: kazanan diğer her adaydan ≥ RETRAIN_MIN_IMPROVEMENT iyi)
+                           #   decide_best (yeni aday = challenger/profilin iyisi, %2'den yakınsa profil; şampiyondan
+                           #   ≥ RETRAIN_MIN_IMPROVEMENT iyiyse terfi)
     retrain.py             # Haftalık tur: derin backfill (derin günde önce B2 listelemesi, < 20 saat → "B2'de eksik
                            #   gün") → dedektör şampiyonları → yön kapısı → lokasyon başına şampiyon/challenger(a: son
                            #   90 gün, b: 2026-04-26'dan beri)/profil; karar şampiyonun train_to'su sonrasında (< 7 gün →
@@ -369,7 +370,8 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
       yedeği, rollback CLI, location_forecast_metrics + forecast_mae alarmı (migration 0020); ilk koşu
       docs/reports/faz5_ilk_egitim.md
 - [x] Faz 5b — en iyi tahminci: mevsimsel profil sunulabilir model türü (ProfileTrafficModel, tatil/arife → Pazar),
-      şampiyon yalnız train_to sonrasında değerlendirilir, kazanan her adaydan ≥ %2 iyi olmalı, parça günler
+      şampiyon yalnız train_to sonrasında değerlendirilir, yeni aday (challenger/profil, yakınsa profil) şampiyondan
+      ≥ %2 iyi olmalı, parça günler
       eğitimden çıkar, derin B2 günü indirmeden önce listelenir, metriklerde model_name (migration 0021)
 - [ ] Faz 6–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 

@@ -512,9 +512,8 @@ UTC turundan önce canlıda olmalı. Numaralar kullanıcının talimatındaki gi
     değişmeden 1–24 sa tahmin üretir.
   - Resmi tatil ve arife günleri Pazar profili (takvim modülü); backtest'teki profil aynı kuralla: ölçülen =
     sunulan.
-  - Karar: en düşük skorlu aday canlıya alınır; şampiyondan farklıysa en az `RETRAIN_MIN_IMPROVEMENT` iyi
-    olmalı. Yön takası şüphesinde yeni aday (profil dahil) terfi etmez. Profil şampiyonu da 5b.1 kuralıyla
-    değerlendirilir.
+  - Karar 5b.6'daki kuralla. Yön takası şüphesinde yeni aday (profil dahil) terfi etmez. Profil şampiyonu da
+    5b.1 kuralıyla değerlendirilir.
   - B2 yedeği, rollback CLI, günlük metrik tablosu ve Telegram özeti profil türünü de gösterir.
 - [x] 5b.3 **Derin geçmiş:** B2'den gün indirmeden önce o günün saat klasörleri listelenir (Class C);
       20'den az saat dosyası olan gün indirilmez, `DEEP_B2_TRIED_TTL` ile işaretlenir, rapora "B2'de eksik
@@ -522,8 +521,15 @@ UTC turundan önce canlıda olmalı. Numaralar kullanıcının talimatındaki gi
 - [x] 5b.5 **Parça günler:** günde 20'den az ölçülü saati olan günler (kurtarılmış 3 saatlik günler dahil)
       eğitim örneklerinden, `fit_state`'ten ve profil hesabından tamamen çıkarılır; ölçümlerde kalabilir.
       Test: parça gün eklemek kararı ve skorları değiştirmez.
-- [x] 5b.6 Bir adayın canlıya geçmesi için şampiyonun yanında diğer adaylardan da (profil dahil) en az
-      `RETRAIN_MIN_IMPROVEMENT` iyi olması gerekir; kimse bu farkı sağlamıyorsa şampiyon kalır.
+- [x] 5b.6 Karar kuralı (PR #15 review'unda düzeltildi):
+  1. Yeni aday = {challenger, profil} içinde skoru ölçülebilen en düşük olan. İkisi birbirinden
+     `RETRAIN_MIN_IMPROVEMENT`'tan daha yakınsa profil seçilir.
+  2. Şampiyon ölçülebiliyorsa yeni aday skoru ≤ (1 − `RETRAIN_MIN_IMPROVEMENT`) × şampiyon skoru ise geçer,
+     değilse şampiyon kalır. Şampiyon ölçülemiyorsa yeni aday alınır.
+  3. Takas şüphesi ve sızıntısız değerlendirme kuralları aynen kalır.
+
+  İlk hali "kazanan profil dahil her adaydan %2 iyi olmalı" idi. Challenger ile profil yakınken kötü şampiyonu
+  canlıda bırakıyordu (Pi 2026-12-18, CAGLAYAN_DONUS: profil 8.60, challenger 8.72, şampiyon 11.33).
 - [x] 5b.7 `backup_verified_at` doğrulamanın gerçek anını yazar (turun başlangıcını değil).
 
 **Kabul kriterleri:** `tests/unit` + entegrasyon + ruff (F, E9, B) temiz; ops.md, plan ve rapor güncel.
@@ -3482,10 +3488,15 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
     - Eğitim aralığı ilk tam günün ilk saatinden başlar. Önceki parça günler ne (b) varyantını ne de ızgarayı
       kaydırır.
     - `train_model --source db` de aynı kuralı uygular.
-  - **5b.6** — `decide_best` kuralları:
-    - Kazanan, skoru ölçülebilen her adaydan en az `min_improvement` iyi olmalı.
-    - Eşitlikte şampiyon kalır.
+  - **5b.6** — `decide_best` kuralları (PR #15 review'undan sonraki hali):
+    - `_new_candidate`: challenger, profilden en az `min_improvement` iyiyse yeni aday, değilse profil.
+      Biri ölçülemiyorsa diğeri.
+    - Yeni aday şampiyondan en az `min_improvement` iyiyse terfi eder. Eşitlikte ya da yeni aday daha kötüyse
+      şampiyon kalır ("şampiyon en iyi"); aradaki fark %2'den azsa "şampiyondan yeterince iyi değil".
+    - Şampiyon ölçülemiyorsa yeni aday farksız alınır. Ölçülebilir yeni aday yoksa şampiyon kalır.
     - Takas şüphesi ve sızıntısız alt küme olmaması → karar yok.
+    - Gerekçe metni yeni adayın neden seçildiğini de yazar, ör. "challenger 7.00 (…) profilden yalnız
+      %1.0 iyi < %2 → profil".
   - **5b.7** — `backup_one(..., clock)` doğrulamadan hemen sonraki anı yazar; `_after_promotions` artık `now`
     almıyor.
   - Sağlamlık: `ModelRegistryRepository.register` NaN/Infinity skorları `null` yazar. Postgres jsonb `NaN`'ı
@@ -3515,8 +3526,10 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
   - **"7 günden kısa":** gün sayısı = `(son − max(backtest başı, train_to)) / 1 gün`. Haftalık turda bir önceki
     terfi tam 7.0 gün eder. Son ölçülen saat bir saat erken kalırsa o lokasyonda bir hafta karar çıkmaz,
     ertesi hafta pencere 14 gün olur. Kurala sadık kalındı.
-  - **Şampiyon yok ya da ölçülemiyor:** dosyası yoksa en düşük skorlu aday farksız alınır, çünkü kalacak bir
-    şampiyon yok. Şampiyon varsa fark her adaya karşı aranır.
+  - **Şampiyon yok ya da ölçülemiyor:** yeni aday farksız alınır, çünkü kalacak bir şampiyon yok.
+  - **Madde 6, review'da değişti:** ilk uygulama talimatı harfiyen izliyordu ("kazanan profil dahil her
+    adaydan %2 iyi"). Pi turunda bu kural kötü şampiyonu tuttu. Review'daki kural uygulandı: %2 farkı
+    challenger ile profil arasında yeni adayı seçmek için, ayrıca yeni adayla şampiyon arasında aranır.
   - **Varyant seçimi:** (a) ile (b) arasındaki seçim de karar alt kümesindeki skorla yapılır.
   - **B2 listelemesi:**
     - İndirme remote'unda yapılır (prod'da `b2s3`, S3 ListObjects).
@@ -3531,11 +3544,16 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
   - 0021: `location_forecast_metrics.model_name VARCHAR(50)`, guard'lı; downgrade yalnız kolonu düşürür.
   - Dev DB `0020 → 0021`, `src.scripts.migrate` "Şema güncel."
 - **Test çıktısı:**
-  - `pytest tests/unit -q` → `424 passed`. `main`'de 406; tek uyarı kütüphaneden: starlette testclient.
+  - `pytest tests/unit -q` → `433 passed` (review düzeltmesinden önce 424). `main`'de 406; tek uyarı
+    kütüphaneden: starlette testclient.
     Yeni ya da değişen testler:
     - `test_backtest`:
       - `test_full_days_only_drops_local_days_under_twenty_hours`;
-      - `test_decide_best` (12 durum: madde 6 farkı, eşitlik, tam %2, takas, sızıntı, şampiyonsuz, ölçülemeyen);
+      - `test_decide_best` (21 durum). Review'un dört durumu: (a) profil 8.60 / challenger 8.72 / şampiyon
+        11.33 → profil; (b) challenger 3.645 / profil 3.765 / şampiyon 7.77 → challenger (fark %3.2);
+        (c) yeni aday (challenger ya da profil) şampiyondan %1 iyi → şampiyon kalır; (d) challenger profilden
+        %1 iyi → profil. Ayrıca eşitlik, iki yerde tam %2, takas, sızıntı, şampiyonsuz, tek ölçülebilir
+        aday, ölçülebilir yeni aday yok, hiç ölçüm yok;
       - `test_profile_model_table_treats_holidays_as_sunday`;
       - `test_profile_model_live_path_equals_backtest_and_roundtrips` (canlı `make_prediction_row` ile
         backtest'in profil tahmini 1e-9 içinde eşit, 29 Ekim adımları Pazar hücresinden);
@@ -3544,7 +3562,8 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
       - `test_champion_scored_only_after_its_train_to` (train_to pencerenin ortasında: 9.0 gün, şampiyon
         yalnız sonrasında 6.0 MAE; tam pencere < 4; challenger ile profil aynı n);
       - `test_no_decision_when_leak_free_window_shorter_than_seven_days`;
-      - `test_challenger_must_also_beat_profile_by_margin`;
+      - `test_profile_chosen_over_close_challenger_and_replaces_bad_champion` (challenger profilden %1 iyi,
+        şampiyon 2× kötü → profil terfi eder, son model profil türünde; ilk haliyle şampiyon kalıyordu);
       - `test_profile_promoted_when_best_by_margin`;
       - `test_partial_days_change_neither_decision_nor_scores` (gap günlerine 3 saatlik kurtarılmış saatler ve
         ilk tam günden önce 99 km/s'lik parça günler: `asdict(Evaluation)` ve son modelin ağırlıkları bire bir
@@ -3576,9 +3595,12 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
       | FSM_AVRUPA | 0.9/3.0 | 7.4/7.9 | 7.9/7.9 |
       | KUMKAPI | 0.6/1.4 | 3.7/3.8 | 3.9/3.7 |
       | CAGLAYAN | 1.5/4.8 | 11.2/11.9 | 11.3/11.4 |
-    - Dedektör şampiyonlu 9 lokasyondan 7'sinde profil hepsinden ≥ %2 iyi çıktı, ör. KUMKAPI_DONUS:
-      profil 1.13/1.15, challenger 1.65/1.42, şampiyon 4.61/4.56. D100_15TEMMUZ_AVRUPA_DONUS ve
-      D100_KOZYATAGI_DONUS'ta şampiyon en iyiydi.
+    - Dedektör şampiyonlu 9 lokasyondan 7'sinde profil terfi ederdi, ör. KUMKAPI_DONUS: profil 1.13/1.15,
+      challenger 1.65/1.42, şampiyon 4.61/4.56. D100_15TEMMUZ_AVRUPA_DONUS ve D100_KOZYATAGI_DONUS'ta şampiyon
+      en iyiydi.
+    - Review düzeltmesinden sonra aynı rapordaki skorlar yeni `decide_best`'ten geçirildi (skorlar karar
+      kuralından bağımsız): 12 kararın 12'si aynı. Bu veride challenger ile profilin %2 içinde olduğu ve
+      ikisinin de şampiyonu geçtiği bir lokasyon yok.
     - Aynı veride Faz 5 koşusu (10:55 UTC) da profili 12 lokasyonun 9'unda challenger'dan iyi ölçmüştü.
       Profil öne çıkışı yeni kuralın yarattığı bir şey değil; eski kural profili sunamıyordu.
   - **Tam gün kuralının dev'deki etkisi:**

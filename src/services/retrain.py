@@ -10,9 +10,10 @@ elle: python -m src.scripts.retrain_models.
   4. Lokasyon başına: < RETRAIN_MIN_HISTORY_DAYS gün geçmiş → atla. Adaylar: şampiyon, challenger ((a) yakın
      dönem RETRAIN_RECENT_DAYS gün, (b) tüm geçmiş) ve mevsimsel profil (ProfileTrafficModel); son
      RETRAIN_BACKTEST_DAYS günde aynı canlı özyinelemeyle skorlanır. Karar, şampiyonun eğitimde görmediği
-     başlangıç saatlerinde (metrics.train_to sonrası; < 7 gün → karar yok). En düşük skorlu aday, şampiyon
-     dahil diğer her adaydan ≥ RETRAIN_MIN_IMPROVEMENT iyiyse canlıya alınır (backtest.decide_best): backtest
-     penceresi dahil yeniden eğitilir, MODELS_DIR'e yazılır, registry'de aktif olur (restart'sız)
+     başlangıç saatlerinde (metrics.train_to sonrası; < 7 gün → karar yok). Yeni aday challenger ile profilin
+     iyisi (aralarında RETRAIN_MIN_IMPROVEMENT'tan az fark varsa profil); şampiyondan ≥ RETRAIN_MIN_IMPROVEMENT
+     iyiyse canlıya alınır (backtest.decide_best): backtest penceresi dahil yeniden eğitilir, MODELS_DIR'e
+     yazılır, registry'de aktif olur (restart'sız)
   5. Günde < 20 ölçülü saati olan günler eğitimden, fit_state'ten ve profilden çıkarılır (full_days_only)
   6. Sürüm sınırı (detector-2025 satırı sayılmaz, dosyası imajda);
      B2 yedeği <ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/

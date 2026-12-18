@@ -130,16 +130,17 @@ def test_challenger_promoted_when_clearly_better_than_champion_and_profile():
 def test_champion_kept_when_challenger_not_two_percent_better():
     truth = _truth()
     ev, final, _ = _evaluate(truth, champion_bias=1.01, challenger=lambda t: Oracle(t, 1.0))
-    assert not ev.promote and "şampiyon'den yeterince iyi değil" in ev.reason, ev.reason
+    assert not ev.promote and "challenger" in ev.reason and "şampiyondan yeterince iyi değil" in ev.reason
     assert final is None
 
 
-def test_challenger_must_also_beat_profile_by_margin():
+def test_profile_chosen_over_close_challenger_and_replaces_bad_champion():
     truth = _truth()
     ev, final, _ = _evaluate(truth, champion_bias=2.0, challenger=lambda t: Oracle(t, 1.0),
                              profile=lambda: Oracle(truth, 1.01))
-    assert not ev.promote and "profil'den yeterince iyi değil" in ev.reason, ev.reason
-    assert ev.profile["mae1"] == pytest.approx(1.01) and final is None
+    assert ev.promote and ev.winner == bt.PROFILE, ev.reason
+    assert "profilden yalnız %1.0 iyi" in ev.reason and ev.profile["mae1"] == pytest.approx(1.01)
+    assert final is not None and final.kind == ms.KIND_PROFILE
 
 
 def test_profile_promoted_when_best_by_margin():
