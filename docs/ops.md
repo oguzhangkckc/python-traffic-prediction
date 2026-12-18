@@ -459,6 +459,7 @@ backups/YYYY-MM-DD/model_registry.parquet           metrics (JSONB) metin olarak
 backups/YYYY-MM-DD/calendar_overrides.parquet
 backups/YYYY-MM-DD/weather_data.parquet
 backups/YYYY-MM-DD/traffic_measurements.parquet     yalnız source='tkm_segment'
+backups/YYYY-MM-DD/archive_state.parquet            B2 arşivinin dizini (saat başına durum, sha256, satır sayısı)
 backups/YYYY-MM-DD/<dosya>.sha256, manifest.json    satır sayıları, sha256, boyut, alembic sürümü
 ```
 Yükleme tek `rclone copy`, doğrulama tek listeleme (her dosyada boyut + B2 SHA-1; arşivle aynı yol).
@@ -501,6 +502,8 @@ yedeğin `manifest.json`'unda ve job logunda (`backup_schema_metadata: {... "byt
 5. `docker compose up -d` (worker + api). Ham `segment_traffic` B2'de kalır; yedek tarihinden sonraki
    saatlik ölçümler için bin deposu `ingest-b2` ile (B2 indirme kotasına dikkat, "B2 hata sınıfları"),
    sonra `python -m src.scripts.backfill_location_measurements` (yukarıdaki "Canlı lokasyon verisi").
-6. Model dosyaları yedekte yok (`model_registry` yalnız kayıt ve `artifact_path`); dosyalar repo/imajla
-   gelir. `archive_state` yedekte yok: yeni DB'de arşivleyici yalnız yeni saatleri işler, B2'deki eski
-   saatler yerinde kalır.
+6. `archive_state` geri yüklenir (yalnız eksik saatler eklenir, var olan satıra dokunulmaz): geri yükleme
+   tatbikatı eski saatleri yeniden aday görür. Yedekte bitmemiş (`pending`/`failed`) görünen ve DB'de verisi
+   olmayan saatleri `recover_archive` ele alır: B2'de varsa `.sha256` ile doğrular, yoksa ve yerel kopya da
+   yoksa `lost` yapar (ilk turu yine yalnız rapor). Model dosyaları bu yedekte değil (`model_registry`
+   yalnız kayıt ve `artifact_path`); dosyalar repo/imajla gelir.

@@ -80,6 +80,10 @@ async def _seed(factory) -> int:
             "UPDATE traffic_locations SET segment_ids = ARRAY[111, 222], segment_bearing = 90.5, "
             "mapping_updated_at = :t WHERE id = :loc"
         ), {"t": datetime(2026, 12, 19, 5, tzinfo=UTC), "loc": loc_id})
+        await session.execute(text(
+            "INSERT INTO archive_state (table_name, hour_bucket, status, sha256, row_count, retry_count) "
+            "VALUES ('segment_traffic', :h0, 'cleaned', :sha, 1200, 0), ('segment_traffic', :h1, 'verified', :sha, 900, 2)"
+        ), {"h0": T0, "h1": T0 + timedelta(hours=1), "sha": "a" * 64})
         await session.commit()
     return loc_id
 
@@ -110,6 +114,10 @@ async def test_backup_then_restore_roundtrip(session_factory, tmp_path):
         await session.execute(text(
             "UPDATE traffic_locations SET segment_ids = NULL, segment_bearing = NULL, mapping_updated_at = NULL "
             "WHERE id = :loc"), {"loc": loc_id})
+        await session.execute(text("DELETE FROM archive_state WHERE hour_bucket = :h"), {"h": T0})
+        # Yedekten sonra değişen satır: geri yükleme ezmemeli.
+        await session.execute(text("UPDATE archive_state SET status = 'failed' WHERE hour_bucket = :h"),
+                              {"h": T0 + timedelta(hours=1)})
         await session.commit()
 
     _, dry, problems = await mb.run_restore(session_factory, staging, list(mb.TABLES), dry_run=True)
@@ -130,6 +138,11 @@ async def test_backup_then_restore_roundtrip(session_factory, tmp_path):
     assert await _scalar(
         session_factory, "SELECT count(*) FROM traffic_measurements WHERE time >= :t0 AND time < :t1 "
         "AND source = 'tkm_segment'", t0=T0, t1=T0 + timedelta(hours=6)) == 6
+    restored = await _scalar(session_factory, "SELECT status || ':' || row_count FROM archive_state "
+                             "WHERE table_name = 'segment_traffic' AND hour_bucket = :h", h=T0)
+    assert restored == "cleaned:1200"
+    assert await _scalar(session_factory, "SELECT status FROM archive_state WHERE hour_bucket = :h",
+                         h=T0 + timedelta(hours=1)) == "failed"
     max_id = await _scalar(session_factory, "SELECT max(id) FROM model_registry")
     assert await _scalar(session_factory, "SELECT last_value FROM model_registry_id_seq") >= max_id
 
