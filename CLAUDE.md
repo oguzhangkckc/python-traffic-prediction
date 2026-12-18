@@ -62,16 +62,21 @@ src/
     archive_worker.py      # Arşiv job'ları: archive_segment_traffic (:10, önce en yeni saat, başarısızlar
                            #   1→24 sa geri çekilir), cleanup_archived_data (:30, + yerel kopya tutma süresi),
                            #   enforce_retention_backstop (:40, native retention yerine koşullu silme + disk
-                           #   acil durumu), recover_archive (:50, ilk tur dry-run), daily manifest, şema yedeği
-    b2_download_breaker.py # B2 indirme devre kesici (2 ardışık hata → 24 sa kapalı + tek warning; Redis b2dl:*)
+                           #   acil durumu), recover_archive (:50, ilk tur dry-run), daily manifest,
+                           #   backup_schema_metadata (Pazar 03:00, tablo yedeği), restore_drill (her gün 04:00;
+                           #   Pazar ya da önceki tur atlandıysa). B2 kota/yetki hatası turu durdurur, kota retry saymaz
+    b2_download_breaker.py # B2 indirme devre kesici, hata sınıfına göre (Redis b2dl:*): kota → 00:00 UTC'ye kadar
+                           #   kapalı + warning (2 sıfırlamadan sonra critical); yetki → 24 sa + critical;
+                           #   ağ/diğer → 2 ardışık hata → 24 sa + warning; nesne yok sayılmaz
     job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada;
                            #   her job with_heartbeat ile sarılı, max_silence alanı var)
     job_heartbeat.py       # job:last_ok/last_err:{ad} Redis kaydı (functools.wraps — ARQ adları korunur)
     monitor_worker.py      # monitor_system (5 dk) + daily_summary (06:00 UTC) job'ları, health durumu
     monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*
                            #   (backlog yalnız DB'de verisi olan saatlerden; lost hiçbir kontrole girmez),
-                           #   archive_recovery_pending, b2_access (6 sa'de bir), disk, predictions_stale,
-                           #   predictions_degraded, secret_expiry, calendar_package
+                           #   archive_recovery_pending, b2_access (6 sa'de bir; yetki critical, kota warning →
+                           #   2 sıfırlamada critical, ağ warning), restore_drill_stale (8 gün), disk,
+                           #   predictions_stale, predictions_degraded, secret_expiry, calendar_package
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
@@ -88,7 +93,9 @@ src/
                            #   düzelme mesajı; Redis alert:state:{key}; notify_event = durumsuz tek mesaj),
                            #   kanal yoksa no-op
     rclone.py              # Tek rclone komut tabanı (ağ bayrakları + ARCHIVE_RCLONE_EXTRA_ARGS), download_remote
-                           #   (ARCHIVE_DOWNLOAD_REMOTE, boşsa ARCHIVE_B2_REMOTE), lsjson/cat/lsf yardımcıları
+                           #   (ARCHIVE_DOWNLOAD_REMOTE, boşsa ARCHIVE_B2_REMOTE), lsjson/cat/lsf/copyto yardımcıları,
+                           #   classify_rclone_error → quota | auth | network | not_found | other (gövdesiz 403:
+                           #   aynı remote'ta listeleme çalışıyorsa kota, o da reddediliyorsa yetki; classify_failure)
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder (CSV saatleri Europe/Istanbul olarak yorumlanır)
     backfill_location_measurements.py # Elle saatlik lokasyon ölçümü doldurma (job'la aynı mantık)
@@ -100,7 +107,9 @@ src/
     archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
                     #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
                     #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
-                    #   backstop (koşullu silme), local_copies (yerel kopya tutma süresi), state (archive_state)
+                    #   backstop (koşullu silme), local_copies (yerel kopya tutma süresi), state (archive_state),
+                    #   restore_drill (tatbikat + CLI), metadata_backup (tablo yedeği → backups/YYYY-MM-DD/ +
+                    #   restore CLI: sha256 doğrular, ON CONFLICT DO NOTHING, lokasyon id çelişkisinde yazmaz)
     source_diff_report.py # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur)
     train_model.py  # Model training pipeline
 
@@ -186,6 +195,9 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 
 # Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run; ARCHIVE_RECOVERY_ENABLED=false iken de çalışır)
 python -m src.scripts.archive.recover --dry-run
+# Geri yükleme tatbikatı (indirme remote'undan bir saat; --hour UTC) ve tablo yedeğinden geri yükleme
+python -m src.scripts.archive.restore_drill --dry-run
+python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-run
 ```
 
 ## Şema Yönetimi
@@ -237,6 +249,9 @@ python -m src.scripts.archive.recover --dry-run
   ARCHIVE_RECOVERY_ENABLED / _HOURS_PER_RUN → `.env.example`, işletim `docs/ops.md` "Arşiv"
 - segment_traffic'te native retention yok (0018 kaldırdı): DB'den silme yalnız verified ya da geçerli yerel
   kopyalı saatlerde (enforce_retention_backstop); archive_state.status'ta 'lost' terminaldir
+- B2 hata sınıfları tek yerde (rclone.classify_rclone_error); kota 403'ü genel indirme hatası değil "B2 günlük
+  kotası doldu" der, yol 00:00 UTC'ye kadar kapanır. Yeni rclone çağrısı hatayı RcloneError(output=stderr) ile
+  fırlatmalı ki sınıflanabilsin. İşletim: docs/ops.md "B2 hata sınıfları", "Geri yükleme tatbikatı", "Tablo yedeği"
 - Takvim için env yok: tatiller `holidays` paketinden (sürüm constraints.txt'te sabit), istisnalar
   admin panelinden. `datasets_for_preprocessing/tr_holidays_official_and_religious.csv` yalnız
   notebook'lar ve eski-anlam testi için (imaja girmez)
@@ -312,8 +327,9 @@ python -m src.scripts.archive.recover --dry-run
 - [x] Faz 4a — arşiv kurtarma ('lost' + tek mesaj), head-of-line blocking yok (en yeni saat önce + geri
       çekilme), native retention → koşullu silme (migration 0018), tek rclone komut tabanı, ayrı indirme
       remote'u (BTK), indirme devre kesici, B2 erişim kontrolü, yerel kopya tutma süresi
-- [ ] Faz 4b — restore drill (Pi'de, indirme remote'uyla), şema yedeğinin genişletilmesi (4.5),
-      rclone auth/kota hata kalıbı alarmı (4.3 kalanı)
+- [x] Faz 4b — restore drill (her Pazar, indirme remote'uyla; uyuşmazlık critical, 3 atlama warning, 8 gün
+      bayatlık), tablo yedeği backups/YYYY-MM-DD/ + restore CLI (4.5), rclone hata sınıflandırması (kota /
+      yetki / ağ / nesne yok) devre kesici + b2_access + arşiv turlarında (4.3 kalanı + 4.6)
 - [ ] Faz 5–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future

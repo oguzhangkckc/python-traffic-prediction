@@ -99,7 +99,9 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `archive_retry` | critical | DB'de verisi duran arşivlenmemiş bir saat 3'ten fazla denendi |
 | `archive_recovery_pending` | warning | DB'de verisi kalmamış ama B2'ye yüklenmemiş saat var. `recover_archive` (her saat :50) yerel kopyadan yükler; sha256'sı tutmayan yerel kopya okunup satır sayısı tutuyorsa yenilenip yüklenir, tutmuyorsa `_quarantine/`'e taşınır. Aşağıdaki "Arşiv" bölümü |
 | `archive_backstop_blocked` | critical | `ARCHIVE_BACKSTOP_DAYS`'ten (10 gün) eski bir saat ne B2'de doğrulanmış ne de geçerli yerel kopyası var; DB'den silinmiyor, disk dolabilir. Arşivleyici ve kurtarma logları, `b2_access` |
-| `b2_access` | warning | 6 saatte bir: yükleme remote'unda listeleme ya da indirme remote'undan son saatlik `manifest.json` başarısız (30 sn). Mesaj hangi yolun düştüğünü yazar. Aşağıdaki "B2 indirme yolu" |
+| `b2_access` | warning / critical | 6 saatte bir: yükleme remote'unda listeleme ya da indirme remote'undan son saatlik `manifest.json` başarısız (30 sn). Mesaj hangi yolun düştüğünü ve hatanın sınıfını yazar: **yetki** (401, `bad_auth_token`, `InvalidAccessKeyId`, listeleme de reddediyorsa gövdesiz 403) → critical "B2 anahtarı reddedildi", anahtarı yenile (aşağıda "Remote'u container'a ekleme / anahtarı yenileme"); **kota** ("cap exceeded", listeleme çalışırken gövdesiz 403) → warning "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)", iki 00:00 UTC sıfırlamasından sonra da sürüyorsa critical; **ağ** → "B2'de yeni bir alan adı engellenmiş olabilir". Arşiv turu kota/yetki hatasında durunca kontrol bir sonraki monitor turuna öne çekilir. Aşağıdaki "B2 hata sınıfları" |
+| `restore_drill_stale` | warning | Son başarılı geri yükleme tatbikatı 8 günden eski (hiç yoksa izlemenin başladığı andan). Aşağıdaki "Geri yükleme tatbikatı" |
+| `restore_drill_skipped` | warning | Tatbikat 3 gün üst üste atlandı (indirme yolu kapalı: kota / yetki / ağ). Mesaj son nedeni yazar |
 | `disk` | warning (%80) / critical (%90) | Disk doluyor; mesajda veritabanı boyutu da yazar |
 | `predictions_stale` | warning | Lokasyon tahminleri 2 saattir üretilmiyor |
 | `predictions_degraded` | warning | Eşlemesi olan lokasyonlarda son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan (3 sa) eski; tahminler degraded üretiliyor. Mesaj etkilenen lokasyonları listeler (lokasyon başına ayrı alarm yok). Aşağıdaki "Canlı lokasyon verisi" bölümü |
@@ -111,7 +113,12 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `location_swap:<GİDİŞ_KODU>` | warning | Kartal / Kumkapı: son 7 günde iki yönün de 24 sa tahmin MAE'si, ölçümler takaslanınca daha düşük. Gidiş/dönüş eşlemesi ters olabilir. Aşağıdaki "Eşleme koruması" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
-- `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 indirme hatası.
+- `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 indirme hatası (ağ ya da sınıflanamayan).
+- `B2 günlük kotası doldu` (warning): indirme yolu bir sonraki 00:00 UTC'ye kadar kapalı;
+  `B2 kotası iki sıfırlamadan sonra da dolu` (critical): kota 2 sıfırlamadan sonra da sürüyor.
+- `B2 indirme anahtarı reddedildi` (critical): indirme yolu 24 saat kapalı; anahtarı yenile.
+- `Geri yükleme tatbikatı başarısız` (critical): B2'den indirilen saat doğrulanamadı (sha256, okuma,
+  satır sayısı, kolonlar ya da nesne yok); mesaj sorunları ve elle yeniden deneme komutunu yazar.
 - `Arşivde kalıcı kayıp saatler` (warning): kurtarmanın `lost` işaretlediği aralıklar, tek mesajda.
 - `Disk acil durumu: …` (warning; veri kaybolduysa critical).
 - `Arşiv kurtarma — ilk tur (dry-run)` (bilgi).
@@ -310,6 +317,8 @@ eğitimi depodaki günler için B2'ye gitmez.
 | `cleanup_archived_data` | her saat :30 | `verified` saatleri DB'den siler (`cleaned`). Yerel kopyalar: verified/cleaned saatlerin kopyası `ARCHIVE_LOCAL_KEEP_DAYS` (35) gün sonra; disk %80'i aşarsa en eskiden erken. Bitmemiş saatlerin kopyasına dokunmaz |
 | `enforce_retention_backstop` | her saat :40 | 0012'nin koşulsuz 10 günlük native retention'ı yerine: `ARCHIVE_BACKSTOP_DAYS`'ten eski saatleri yalnız verified ya da geçerli yerel kopyalıysa siler; silemediğini `archive_backstop_blocked` ile bildirir. Disk `ARCHIVE_EMERGENCY_DISK_PCT`'yi (%90) aşarsa acil durum: en eski saatler önce yerel parquet'e alınıp silinir |
 | `recover_archive` | her saat :50 | DB'de verisi kalmamış bitmemiş saatler: yerel kopya sha256 ile tutuyorsa B2'ye yükler (B2'de aynısı varsa yüklemeden `verified`); yerel kopya yoksa ve B2'de varsa `.sha256` eşiyle doğrular; hiçbiri yoksa `lost` yapar. sha256'sı tutmayan yerel kopya: pyarrow ile okunuyor ve satır sayısı `archive_state` ile aynıysa sha256'sı yenilenip yüklenir; değilse saat klasörü `<ARCHIVE_LOCAL_DIR>/_quarantine/`'e taşınır ve saat yerel kopyası yokmuş gibi ele alınır. Tur başına `ARCHIVE_RECOVERY_HOURS_PER_RUN` (12) saat |
+| `backup_schema_metadata` | Pazar 03:00 | Tablo yedeği → `backups/YYYY-MM-DD/`. Aşağıdaki "Tablo yedeği" |
+| `restore_drill` | her gün 04:00 | Pazar (ya da önceki tur atlandıysa) bir arşiv saatini indirme remote'undan indirip doğrular. Aşağıdaki "Geri yükleme tatbikatı" |
 
 `archive_state.status`: `pending` → `exported` → `uploaded` → `verified` → `cleaned`; hata `failed`
 (`retry_count`, `last_attempt_at`). `lost` terminaldir: DB'de verisi, yerel kopyası ve B2 nesnesi
@@ -368,3 +377,116 @@ bağlantısı açılıyor, TLS kurulmuyor. API ve yükleme host'ları ile S3 uyu
 4. `SECRET_EXPIRY_B2_DOWNLOAD_KEY=YYYY-MM-DD` ile anahtarın süresini izlet (B2 key'e süre verildiyse).
 5. Doğrulama: `docker exec traffic_redis redis-cli DEL monitor:b2_access`. Bir
    sonraki monitor turu (5 dk) erişim kontrolünü hemen yeniden koşar; `b2_access` alarmı varsa düzelir.
+
+**Yükleme anahtarını yenileme** (`ARCHIVE_B2_REMOTE`, native `b2:` remote'u; `b2_access` "yükleme/listeleme"
+yolunda yetki hatası verirse). B2 panelinde `traffic-archive` bucket'ına **Read and Write** yeni bir
+application key oluştur, sonra yalnız kimlik bilgilerini güncelle (remote'un diğer ayarları kalır):
+```bash
+docker exec -it traffic_worker bash -c '
+  read -rp "B2 keyID: " KID
+  read -rsp "B2 applicationKey (görünmez): " KEY; echo
+  rclone config update b2 account="$KID" key="$KEY" >/dev/null
+  unset KID KEY
+  rclone lsd b2:traffic-archive'
+docker exec traffic_redis redis-cli DEL monitor:b2_access
+```
+Eski anahtarı B2 panelinde ancak yeni anahtar çalıştıktan sonra sil. Süre verildiyse
+`SECRET_EXPIRY_B2_UPLOAD_KEY=YYYY-MM-DD`.
+
+### B2 hata sınıfları (kota / yetki / ağ)
+
+Tüm rclone hataları tek yerde sınıflanır (`src/infrastructure/rclone.py` `classify_rclone_error`):
+
+| Sınıf | Kalıp | Ne olur |
+|---|---|---|
+| kota | "cap exceeded", `download_cap_exceeded`, `transaction_cap_exceeded`; S3 yolunda **gövdesiz 403** (`api error Forbidden: Forbidden`) + aynı remote'ta listeleme çalışıyor | İndirme yolu bir sonraki 00:00 UTC'ye kadar kapanır + "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)" (warning). Arşiv/kurtarma turu durur, kalan saatler sonraki tura; kota hatası `retry_count`'u artırmaz (`archive_state.error` bu metinle başlar). İki sıfırlamadan sonra da sürüyorsa critical. Silme yine yalnız verified ya da yerel kopyalı saatlerde (backstop), veri kaybolmaz |
+| yetki | 401, `bad_auth_token`, `expired_auth_token`, `unauthorized`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`; gövdesiz 403 + listeleme de reddediliyor | critical "B2 anahtarı reddedildi"; indirme yolu 24 sa kapalı, arşiv turu durur. Anahtarı yenile (yukarıda) |
+| ağ | i/o timeout, deadline exceeded, connection reset, TLS … | Eskisi gibi: arka arkaya 2 indirme hatası → yol 24 sa kapalı; "B2'de yeni bir alan adı engellenmiş olabilir" |
+| nesne yok | rclone exit 3/4, `NoSuchKey` | İndirme yolunun hatası sayılmaz. Tatbikatta: arşivde `verified` görünen saatin nesnesi yok → critical |
+
+Çıplak 403 ya da metinli `AccessDenied` tek başına yetki sayılmaz; karar aynı turdaki listelemeyle
+verilir. Kotanın kendisi: B2 panelinde **Caps & Alerts** (günlük indirme bant genişliği, Class B/C
+işlem sınırı). Elle kontrol: `docker exec traffic_redis redis-cli GET monitor:status` →
+`b2_access.upload_kind` / `download_kind` / `download_closed_reason`.
+
+### Geri yükleme tatbikatı (`restore_drill`)
+
+Her gün 04:00 UTC çalışır ama yalnız **Pazar** (ya da önceki tur atlandıysa ertesi gün) bir saat dener:
+- Aday: `archive_state`'te `verified` ya da `cleaned` (kurtarmayla yüklenenler dahil) ve sha256'sı olan
+  saatlerden rastgele biri; 10 günden eski `cleaned` saatler 4 kat ağırlıklı (DB'de kopyası kalmamış
+  saat asıl risk).
+- `ARCHIVE_DOWNLOAD_REMOTE`'tan (boşsa `ARCHIVE_B2_REMOTE`) tek dosya, en fazla 120 sn, `SEGFC_TMP_DIR`
+  altında geçici dizine indirilir; iş bitince silinir. Bir saat birkaç MB: kotayı zorlamaz.
+- Kontrol: sha256 = `archive_state.sha256`; pyarrow baştan sona okuyor; satır sayısı
+  `archive_state.row_count` (boşsa B2'deki `manifest.json`) ile aynı; exporter'ın 7 kolonu var.
+- Uyuşmazlık → tek critical "Geri yükleme tatbikatı başarısız" (sorunlar + yeniden deneme komutu).
+- İndirme yolu kapalıysa (devre kesici: kota / yetki / ağ) ya da indirme ağ/kota hatası verirse
+  "atlandı" (info log), ertesi gün yeniden; 3 gün üst üste → `restore_drill_skipped` warning.
+- Son başarılı tatbikat Redis'te `archive:restore_drill:last_ok`; son sonuç `…:last_result`.
+  `monitor_system` 8 günden eskiyse `restore_drill_stale` warning verir; `redis-cli GET monitor:status`
+  → `restore_drill_last_ok`.
+
+Elle (devre kesiciye bakmaz; sonucu Redis'e yazar ama alarm üretmez):
+```bash
+docker exec traffic_worker python -m src.scripts.archive.restore_drill --dry-run   # seçimi göster
+docker exec traffic_worker python -m src.scripts.archive.restore_drill             # rastgele bir saat
+docker exec traffic_worker python -m src.scripts.archive.restore_drill --hour 2026-12-10T11:00  # UTC
+```
+Çıkış kodu: 0 başarılı (dry-run dahil), 1 uyuşmazlık, 2 atlandı / saat verified-cleaned değil.
+
+### Tablo yedeği (`backup_schema_metadata`)
+
+Her Pazar 03:00 UTC, yükleme remote'una (`ARCHIVE_B2_REMOTE`):
+```
+backups/YYYY-MM-DD/schema.sql (+ .sha256)          pg_dump --schema-only (başvuru; şema migration'lardan kurulur)
+backups/YYYY-MM-DD/traffic_locations.parquet        eşlemeler (segment_ids, segment_bearing, mapping_updated_at)
+backups/YYYY-MM-DD/tunnel_segments.parquet
+backups/YYYY-MM-DD/model_registry.parquet           metrics (JSONB) metin olarak
+backups/YYYY-MM-DD/calendar_overrides.parquet
+backups/YYYY-MM-DD/weather_data.parquet
+backups/YYYY-MM-DD/traffic_measurements.parquet     yalnız source='tkm_segment'
+backups/YYYY-MM-DD/<dosya>.sha256, manifest.json    satır sayıları, sha256, boyut, alembic sürümü
+```
+Yükleme tek `rclone copy`, doğrulama tek listeleme (her dosyada boyut + B2 SHA-1; arşivle aynı yol).
+Herhangi bir adım başarısızsa job False döner (`job_stale:backup_schema_metadata`), diğer adımlar yine
+denenir. Eski yedekler (`metadata/…`, `schema/…` ve eski `backups/` günleri) koddan silinmez; bucket
+yaşam döngüsü ayarına kod dokunmaz.
+
+**Tahmini boyut** (zstd parquet; dev DB'de ölçülen bayt/satır):
+
+| Dosya | Ölçüm (dev) | Prod tahmini |
+|---|---|---|
+| traffic_measurements (tkm_segment) | 9.345 satır → 35 KB (~3,8 B/satır) | 12 lokasyon × 24 sa ≈ 105 bin satır/yıl → ~0,4 MB/yıl |
+| weather_data | 576 satır → 7,4 KB | lokasyon × saat × (tahmin/gerçek) ≈ en çok 210 bin satır/yıl → ~2 MB/yıl |
+| traffic_locations, tunnel_segments, calendar_overrides | 4 KB, 1 KB, 1 KB | aynı mertebe |
+| model_registry | 1 satır → 3 KB | onlarca satır → < 50 KB |
+| schema.sql | – | ~50–100 KB |
+
+Haftalık yedek ilk yıl birkaç MB'ı geçmez; 52 yedek/yıl ≈ en çok ~150 MB B2. Gerçek boyutlar her
+yedeğin `manifest.json`'unda ve job logunda (`backup_schema_metadata: {... "bytes": …}`).
+
+**Geri yükleme (yeni disk / yeni Pi; sıra önemli):**
+1. Boş DB: `docker compose up -d timescaledb redis`, sonra şema migration'lardan:
+   `docker compose run --rm migrate` (ya da `python -m src.scripts.migrate`). init.sql ve migration'lar
+   12 lokasyonu ve eşlemelerini yazar. **worker'ı ve api'yi henüz başlatma** (job'lar boş tablolara yazmasın).
+2. Hangi yedek: `docker compose run --rm worker rclone lsf b2s3:traffic-archive/backups/`
+   (indirme remote'u; Class C listeleme).
+3. Kontrol (indirir, sha256 eşlerini ve satır sayılarını doğrular, DB'ye yazmaz):
+   ```bash
+   docker compose run --rm worker python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-run
+   ```
+   Çıktıda "yedek … (alembic X), DB alembic Y": yedeğin alembic'i DB'den yeniyse önce yeni kodu deploy
+   edip migrate et (yedekte DB'de olmayan kolon varsa restore reddeder). Lokasyon id'leri yedektekiyle
+   çelişirse (`traffic_locations KOD: yedekte id …`) hiçbir tablo yazılmaz.
+4. Geri yükle (var olan satırlara dokunmaz, `ON CONFLICT DO NOTHING`; `traffic_locations`'ta yalnız
+   yedekteki eşleme daha yeniyse eşleme kolonları güncellenir; seri id'ler `setval` ile ileri alınır):
+   ```bash
+   docker compose run --rm worker python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD
+   # tek tablo: --tables calendar_overrides,model_registry   önceden indirilmiş klasör: --src /yol
+   ```
+5. `docker compose up -d` (worker + api). Ham `segment_traffic` B2'de kalır; yedek tarihinden sonraki
+   saatlik ölçümler için bin deposu `ingest-b2` ile (B2 indirme kotasına dikkat, "B2 hata sınıfları"),
+   sonra `python -m src.scripts.backfill_location_measurements` (yukarıdaki "Canlı lokasyon verisi").
+6. Model dosyaları yedekte yok (`model_registry` yalnız kayıt ve `artifact_path`); dosyalar repo/imajla
+   gelir. `archive_state` yedekte yok: yeni DB'de arşivleyici yalnız yeni saatleri işler, B2'deki eski
+   saatler yerinde kalır.

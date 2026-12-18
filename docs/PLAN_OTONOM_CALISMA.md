@@ -370,20 +370,21 @@ bağımsız siliyor. B2 10 gün çalışmazsa (anahtar süresi, kota, MTU sorunu
 - [x] 4.2 (Faz 4a) Upload/verify başarısız olduğunda yerel parquet'in silinmediğini doğrulayan test yaz;
       retry yolunun DB'den yeniden export etmek yerine **önce mevcut yerel dosyayı** kullanmasını sağla
       (DB'deki satırlar o sırada silinmiş olabilir).
-- [ ] 4.3 Faz 1 arşiv kontrollerini bu yeni durumlara göre bağla (backlog yaşı, `failed`,
+- [x] 4.3 Faz 1 arşiv kontrollerini bu yeni durumlara göre bağla (backlog yaşı, `failed`,
       `retry_count > 3`, rclone çıktısında auth/kota hatası kalıbı → `critical`).
       Faz 4a backlog/failed/retry kısmını yaptı. **Faz 4b:** auth/kota kalıbı (ör. "Class B cap
-      exceeded", 401) → `critical`.
-- [ ] 4.4 **Haftalık geri yükleme tatbikatı** (`restore_drill`, Pazar 04:00): rastgele bir `verified`
+      exceeded", 401) → `critical`. *(Faz 4b talimatı: yetki → critical; kota → warning, iki 00:00 UTC
+      sıfırlamasından sonra da sürüyorsa critical. `rclone.classify_rclone_error`.)*
+- [x] 4.4 **Haftalık geri yükleme tatbikatı** (`restore_drill`, Pazar 04:00): rastgele bir `verified`
       saati B2'den indir, sha256 + satır sayısını `archive_state` ile karşılaştır, `pyarrow` ile oku;
       uyuşmazlıkta `critical`. (TODO.md'deki "DR drill" maddesini karşılar.)
       **Faz 4b:** Pi'de, worker'da çalışır ve indirmeyi `ARCHIVE_DOWNLOAD_REMOTE` ile yapar
       (BTK engeli; GitHub Actions gerekmez). Bir dosya en fazla birkaç MB; B2 günlük indirme kotasını
       zorlamaz.
-- [ ] 4.5 (**Faz 4b**) `backup_schema_metadata`'yı genişlet: `traffic_locations`, `model_registry`,
+- [x] 4.5 (**Faz 4b**) `backup_schema_metadata`'yı genişlet: `traffic_locations`, `model_registry`,
       `weather_data`, `calendar_overrides`, `traffic_measurements` (yalnızca `source='tkm_segment'`)
       tabloları da haftalık parquet olarak B2'ye.
-- [ ] 4.6 (**Faz 4b**) B2'nin 403 "cap exceeded" yanıtlarını (günlük indirme / Class B kotası) ayrı
+- [x] 4.6 (**Faz 4b**) B2'nin 403 "cap exceeded" yanıtlarını (günlük indirme / Class B kotası) ayrı
       sınıflandır: indirme devre kesicisi (`b2_download_breaker`) ve `b2_access` kontrolü bu durumda genel
       indirme hatası yerine **"B2 günlük kotası doldu"** desin (kota günlük sıfırlanır; anahtar/ağ sorunu
       değildir). 2026-12-17'de Mac'teki Nisan–Temmuz `ingest-b2` indirmesi bu yüzden 403 aldı: rclone'un
@@ -3095,4 +3096,138 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
   `lost` satırlarının `error` alanı nedeni ve karantina yolunu taşıyor. Yeniden hash'lenenlerde
   "sha256 güncellendi (eski: <64 hane>)" yazıyor. Simülasyon satırları sonra dev DB'den silindi
   (`DELETE 285`; `archive_state` 0 satır, `segment_traffic` 220.201 satır, dokunulmadı).
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 4b — Geri yükleme tatbikatı, tablo yedeği, B2 hata sınıfları
+- **Branch / PR:** `faz-4b-arsiv-guvenligi` (`main` @ `0a0495a`'dan; ilk commit `7e5c4d9` yalnız plan Faz 5 notu)
+- **Kapsam:** plan 4.3'ün auth/kota kalıbı, 4.4, 4.5, 4.6. Kullanıcının 2026-12-18 talimatı plandaki kısa
+  tarifin önüne geçer (özellikle kota → critical değil warning).
+- **Yapılanlar:**
+  - **Hata sınıflandırma (4.3 kalanı + 4.6)** — `src/infrastructure/rclone.py`:
+    - `classify_rclone_error(stderr, returncode, *, listing_ok=None)` → `quota | auth | network |
+      not_found | other`. Kota: "cap exceeded", `download_cap_exceeded`, `transaction_cap_exceeded`;
+      gövdesiz 403 (`api error Forbidden: Forbidden`) + aynı remote'ta listeleme çalışıyor. Yetki: 401,
+      `bad_auth_token`, `expired_auth_token`, `unauthorized`, `InvalidAccessKeyId`,
+      `SignatureDoesNotMatch`; gövdesiz 403 + listeleme de reddediliyor. Çıplak 403 / metinli
+      `AccessDenied` tek başına yetki sayılmaz.
+    - İstek kimlikleri (RequestID/HostID) silinir, durum kodları yalnız "StatusCode: 403" / "(401 …" /
+      "HTTP 404" bağlamında aranır: uploader'ın stats satırındaki "401 B" yetki sayılmaz.
+    - `classify_failure(settings, exc, listing_path)`: yalnız gövdesiz 403'te aynı remote'ta hafif
+      listeleme (`lsf --max-depth 1`, 30 sn) yapar. `classify_exception` istisna zincirini (RcloneError,
+      CalledProcessError, TimeoutExpired) izler.
+    - `copy_file` (copyto, 120 sn), `copy_dir`, `next_quota_reset`, `quota_resets_since`, `QUOTA_MESSAGE`.
+    - `segment_forecast/ingest.rclone_copy_days` stderr'i yakalayıp `RcloneError` fırlatıyor (sınıflanabilsin).
+  - **Devre kesici** — `b2_download_breaker.record_failure(error, kind)`: kota → yol bir sonraki 00:00 UTC'ye
+    kadar kapanır + warning "B2 günlük kotası doldu" (QUOTA_MESSAGE); kota iki sıfırlamadan sonra da
+    sürüyorsa critical (`b2dl:quota_since`). Yetki → 24 sa + critical (ops.md anahtar yenileme adımı).
+    Ağ/diğer → eskisi gibi 2 ardışık hata → 24 sa + warning (ağda BTK ipucu). Nesne yok → sayılmaz.
+    `open_reason()`. `ArchiveB2Fetcher` (backfill) hatayı sınıflayıp kaydediyor.
+  - **b2_access** — `monitor_worker.probe_b2_access` hata sınıfını yazar (`upload_kind`, `download_kind`;
+    yükleme listelemesinde gövdesiz 403 → yetki), kota başlangıcını (`quota_since`) önceki sonuçtan taşır.
+    `monitor_checks.check_b2_access(probe, now)`: yetki → critical "B2 anahtarı reddedildi; anahtarı
+    yenile: docs/ops.md …"; kota → warning "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps &
+    Alerts): …", 2 sıfırlamadan sonra critical; nesne yok → "B2'de beklenen nesne bulunamadı"; ağ/diğer →
+    eski mesaj. `monitor:status.b2_access` artık `upload_kind`, `download_kind`, `download_closed_reason`.
+  - **Arşiv turları** — `uploader._copy_with_retry`: kota/yetki hatası yeniden denenmez (`B2RejectedError`).
+    `pipeline.archive_one_hour`: kota hatası `retry_count`'u artırmaz (`state.mark_failed(count_retry=False)`;
+    `error` QUOTA_MESSAGE ile başlar). `archive_segment_traffic` ve `recover_archive` (`report.stopped`)
+    kota/yetki hatasında turu durdurur, `monitor:b2_access`'i silip erişim kontrolünü bir sonraki monitor
+    turuna öne çeker; kota → "skipped" sözlüğü (heartbeat ok), yetki → False.
+  - **4.4 Geri yükleme tatbikatı** — `src/scripts/archive/restore_drill.py`, job `restore_drill` (her gün
+    04:00 UTC, `_DAILY`; yalnız Pazar ya da önceki tur atlandıysa çalışır):
+    - Aday: `archive_state` verified/cleaned + sha256'lı saatler (kurtarmayla yüklenenler dahil);
+      10 günden eski cleaned saatler 4 kat ağırlıklı.
+    - İndirme `ARCHIVE_DOWNLOAD_REMOTE`'tan `copy_file` (≤ 120 sn), `SEGFC_TMP_DIR` altında geçici dizin.
+    - Kontrol: sha256 = archive_state; pyarrow baştan sona okuyor (iter_batches); satır sayısı
+      archive_state (boşsa B2 `manifest.json`); exporter'ın 7 kolonu. Uyuşmazlık / nesne yok → tek critical.
+    - Devre kesici açık ya da indirme kota/ağ hatası → "atlandı" (info), ertesi gün yeniden; 3 gün üst üste
+      → `restore_drill_skipped` warning. Başarı devre kesiciyi sıfırlar.
+    - `archive:restore_drill:last_ok`; monitor `restore_drill_stale` (8 gün; hiç başarı yoksa izlemenin
+      başladığı `…:watch_since`'ten).
+    - CLI `python -m src.scripts.archive.restore_drill [--hour …] [--dry-run]` (çıkış 0/1/2).
+  - **4.5 Tablo yedeği** — `src/scripts/archive/metadata_backup.py`, `backup_schema_metadata` artık bunu çağırır:
+    - `backups/YYYY-MM-DD/`: schema.sql (pg_dump), traffic_locations, tunnel_segments, model_registry,
+      calendar_overrides, weather_data, traffic_measurements (yalnız tkm_segment) parquet (zstd, 50 bin
+      satırlık parçalarla okunur), her dosyaya `.sha256` eşi (`checksum.write_sha256_sidecar`),
+      `manifest.json` (satır, sha256, boyut, alembic sürümü). JSONB metin olarak saklanır.
+    - Yükleme tek `upload_dir`, doğrulama tek listeleme (boyut + B2 SHA-1, `remote_matches_local`).
+    - Geri yükleme CLI'ı (kullanıcı kararı): `metadata_backup restore --date … [--tables …] [--src …]
+      [--dry-run]`: indirme remote'undan indirir, manifest + sha256 eşleri + satır sayılarını doğrular,
+      `ON CONFLICT DO NOTHING` ile ekler (traffic_locations'ta yalnız yedekteki eşleme daha yeniyse eşleme
+      kolonları güncellenir), DB'de olmayan kolon varsa reddeder, seri id'leri `setval` ile ileri alır.
+      Yedekteki lokasyon id'leri DB'dekiyle çelişirse hiçbir tablo yazılmaz.
+  - **Dokümanlar:** `docs/ops.md` (alarm tablosu: `b2_access` sınıfları, `restore_drill_stale`,
+    `restore_drill_skipped`; tek seferlik olaylar; "B2 hata sınıfları", "Geri yükleme tatbikatı",
+    "Tablo yedeği" + tahmini boyutlar + geri yükleme sırası; yükleme anahtarını yenileme), `.env.example`
+    (Faz 4b notu, yeni değişken yok), `CLAUDE.md`, bu plan (4.3–4.6 işaretli).
+- **Plandan sapmalar ve nedenleri:**
+  - Yedek yeni önekte (`backups/YYYY-MM-DD/`), eski `metadata/year=…` ve `schema/` düzeni yerine
+    (talimattaki tarihli ad). Eski nesnelere ve lifecycle'a dokunulmadı. Eski küçük tablo setindeki
+    `tunnel_segments` yedekte tutuldu; `schema.sql` ve `manifest.json` aynı klasörde.
+  - Kota hatası `retry_count`'u artırmaz ve arşiv turları kota/yetki hatasında durur: aksi halde 3 saatlik
+    kota `archive_retry` critical'ı tetiklerdi (talimat: kota warning). Kota turunda job "skipped" döner
+    (heartbeat ok); yetki turunda False.
+  - `restore_drill` Pazar cron'u yerine her gün 04:00 çalışan ama yalnız Pazar ya da atlama sonrası iş yapan
+    job: "ertesi gün tekrar dene" için gerekli.
+  - Tatbikat uyuşmazlığı durumlu alarm değil, tek critical olay (`notify_event`); atlama ve bayatlık
+    durumlu alarm (düzelince "Düzeldi").
+  - Tatbikatta nesnenin B2'de olmaması "atlandı" değil uyuşmazlık (critical): verified görünen saatin
+    nesnesi yoksa geri yükleme yapılamaz.
+  - CLI tatbikatı devre kesiciye bakmaz ve alarm üretmez (elle niyet); sonucu Redis'e yazar.
+  - Geri yükleme CLI'ı kullanıcı kararıyla eklendi; lokasyon id çelişkisi koruması benim eklemem
+    (location_id kolonları id'ye bağlı, çelişkide sessizce yanlış lokasyona yazardı).
+  - `/health` genişletilmedi; tatbikat zamanı `monitor:status.restore_drill_last_ok`'ta.
+- **Yeni env değişkenleri:** yok (`.env.example`'a yalnız açıklama ve `SECRET_EXPIRY_B2_DOWNLOAD_KEY` örneği).
+- **Migration'lar:** yok.
+- **Test çıktısı:**
+  - `pytest tests/unit -q` → `361 passed` (PR #11'de 295; yeni: test_b2_error_classes 40,
+    test_restore_drill 14, test_metadata_backup 8, monitor testleri +4).
+  - `pytest tests/integration -m integration` → `23 passed` (yeni 3: yedek → silme → geri yükleme turu
+    JSONB/eşleme/setval/ikinci tur no-op, lokasyon id çelişkisi, tatbikat aday sorgusu).
+    Entegrasyon sırasında bulunan hata düzeltildi: SQLAlchemy'nin asyncpg jsonb codec'i yazmada metin
+    ister, dict değil (`metadata_backup._json_text`).
+  - `ruff check --select F,E9,B` (değişen/yeni 24 .py dosyası) → `All checks passed!`
+  - `python -m src.services.job_manager` → 20 job; eski 19 ad ve sıra aynı, sona `restore_drill` eklendi.
+- **Kabul kriterleri kanıtı:**
+  - *Kota 403'ü "B2 günlük kotası doldu" üretiyor:* `test_bodiless_403_with_working_listing_is_quota`
+    (gerçek rclone + yerel remote listelemesi), `test_bodiless_403_with_failing_listing_is_auth`,
+    `test_quota_closes_until_next_midnight_with_quota_message`,
+    `test_probe_classifies_download_403_with_working_listing_as_quota`,
+    `test_b2_access_quota_warns_with_quota_message_then_escalates` (monitor_system → Telegram metni
+    "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)"), `test_b2_access_check_by_error_class`
+    → `6 passed`. Örnekler 2026-12-17'deki gerçek rclone v1.73.5 çıktıları.
+  - *restore_drill Pi'de bir kez başarıyla çalışmış:* **Pi'de kullanıcı koşturacak** (komutlar aşağıda).
+    Yerelde CLI, dev DB + yerel remote ile (B2'ye dokunmadan) denendi:
+    ```
+    dry-run: 2026-12-10 11:00 UTC (cleaned) indirilecekti ← …/segment_traffic_2026-12-10_11.parquet (sha256 fbaa349adde0…, satır 1500)   exit 0
+    tatbikat başarılı: 2026-12-10 11:00 UTC (cleaned), 1500 satır (archive_state), 0.0 MB, 0.2 sn        exit 0
+    tatbikat UYUŞMAZLIK: … sha256 tutmuyor: indirilen 4afeeddf3462…, archive_state fbaa349adde0…            exit 1
+    tatbikat UYUŞMAZLIK: … B2'de nesne yok: …/segment_traffic_2026-12-10_11.parquet                        exit 1
+    hata: 2026-12-10T12:00:00+00:00 archive_state'te verified/cleaned değil                                exit 2
+    ```
+    Geçici dizin her koşudan sonra boştu. Geri yükleme CLI'ı dev DB'den üretilen yerel yedekle:
+    `restore --src … --dry-run` → 6 tablo "yedekte N satır, DB'de şu an N", `restore --tables
+    calendar_overrides,traffic_measurements` → "9345 → 9345" (var olan satırlara dokunmadı).
+- **Canlıya alırken yapılacak tek seferlik işler:** (migration yok; normal deploy)
+  1. pg_dump sürümü sunucuyla uyumlu mu (sunucu pg16): `docker exec traffic_worker pg_dump --version` ≥ 16.
+     Değilse yalnız `schema.sql` adımı hata verir (tablolar yine yedeklenir, job False döner).
+  2. Tatbikat (kabul kriteri; tek dosya, birkaç MB B2 indirmesi):
+     `docker exec traffic_worker python -m src.scripts.archive.restore_drill --dry-run`, sonra `--dry-run`'sız.
+  3. Tablo yedeğini elle bir kez al ve geri okunduğunu doğrula:
+     `docker exec traffic_worker python -c "import asyncio; from src.services.archive_worker import
+     backup_schema_metadata as j; print(asyncio.run(j({})))"`, sonra
+     `docker exec traffic_worker python -m src.scripts.archive.metadata_backup restore --date <bugün> --dry-run`.
+  4. B2 erişim kontrolünü yenile: `docker exec traffic_redis redis-cli DEL monitor:b2_access`, 5 dk sonra
+     `docker exec traffic_redis redis-cli GET monitor:status` → `b2_access` (`upload_kind`/`download_kind`
+     null olmalı) ve `restore_drill_last_ok`.
+  5. (İsteğe bağlı) B2 panelinde Caps & Alerts sınırlarına bak; yükleme anahtarına süre verildiyse
+     `SECRET_EXPIRY_B2_UPLOAD_KEY`.
+- **Açık kalan riskler:**
+  - Gövdesiz 403'te kota/yetki ayrımı aynı turdaki listelemeye dayanır. S3, listeleme izni olmayan anahtarda
+    eksik nesne için de 403 döner; bugünkü salt okunur anahtarda listeleme izni var (404 döner), izin
+    politikası değişirse eksik nesne kota gibi görünebilir.
+  - weather_data'nın prod boyutu tahmin; gerçek değer ilk yedeğin `manifest.json`'unda ve job logunda.
+  - `archive_state` yedekte yok (geri yüklemede arşivleyici yalnız yeni saatleri işler; B2'deki eski saatler
+    yerinde kalır). Model dosyaları yedekte yok (repo/imajla gelir).
+  - Tatbikat haftada tek saat örnekler; tam doğrulama değildir. Yedekler B2'de birikir (koddan silinmez).
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
