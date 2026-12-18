@@ -107,6 +107,7 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `check_error:<kontrol>` | warning | İzleme kontrolünün kendisi hata verdi (worker logunda traceback) |
 | `calendar_package` | warning | `holidays` paketi gelecek yıl için Ramazan/Kurban Bayramı döndürmüyor ya da hiç yüklenemiyor. Aşağıdaki "Takvim" bölümü |
 | `location_mapping:<KOD>` | critical | Lokasyonun bir segmenti `segment_geometry`'de yok ya da 24 saattir verisiz ve saklı yönle ±45°, ≤ 200 m içinde veri gelen aday yok. Eşleme silinmez; tahmin degraded'a düşer. Aşağıdaki "Eşleme koruması" |
+| `location_mapping:_bulk` | critical | Aynı turda `LOCATION_GUARD_MAX_REMAPS`'ten (3) fazla lokasyon kırık: muhtemelen TKM ya da geometri sorunu; hiçbir eşleme değiştirilmedi. Mesaj kodları ve kayıp segmentleri listeler. Aşağıdaki "Eşleme koruması" |
 | `location_swap:<GİDİŞ_KODU>` | warning | Kartal / Kumkapı: son 7 günde iki yönün de 24 sa tahmin MAE'si, ölçümler takaslanınca daha düşük. Gidiş/dönüş eşlemesi ters olabilir. Aşağıdaki "Eşleme koruması" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
@@ -162,13 +163,18 @@ olursa `/health`'te `unmapped_locations` altında görünür).
 | `materialize_location_measurements` | her saat :05 | Son 2 tam saat: segment başına 15 dk bin → segmentlerin ortalaması → saatin bin ortalaması. 2'den az geçerli bin olan saat yazılmaz. `csv_seed` satırlarının üzerine yazmaz |
 | `generate_predictions` | her saat :07 | :05'te yazılan saati lag olarak kullanır |
 | `backfill_location_measurements` | her saat :25 | Son 8 günde eksik saatleri sırayla `segment_traffic_15m` → bin deposu (`SEGFC_BINS_DIR`) → yerel arşiv kopyaları (`ARCHIVE_LOCAL_DIR`, çalıştırma başına en fazla 2 gün) → B2 indirme remote'undan (en fazla 1 gün; devre kesici açıkken hiç) doldurur |
-| `export_daily_segment_bins` | 00:40 | Depoda olmayan son günlerin 15 dk özetlerini bin deposuna yazar (backfill'in ve Faz 5 eğitiminin kaynağı) |
+| `export_daily_segment_bins` | 00:40 | Son 20 günde (bugün hariç) depoda olmayan günleri ve `segment_traffic_15m`'de olup depoda hiç bin'i olmayan saatleri bin deposuna ekler (birleştirerek; mevcut satırlar kalır). Kısalmış bir gün 15m retention'ı (21 gün) içinde kendiliğinden onarılır. Backfill'in ve Faz 5 eğitiminin kaynağı |
 | `location_startup_catchup` | worker açılışında (kuyruğa atılır) | 15 dk özet catch-up'ı (son bin'den, en fazla 24 sa) + son 48 saatin materialize'ı. Açılışı bloklamaz; logda `Açılış catch-up bitti: {...}` |
 | `sync_location_segments` | her gün 05:00 | Eşleme koruması + Kartal/Kumkapı yön takası kontrolü (aşağıda). Pazartesi 04:00 geometri senkronundan sonra koşar |
 
-**Yerel arşivden ve B2'den backfill:** ikisi de günün bitişinden 2 saat sonra denenir.
+**Yerel arşivden ve B2'den backfill:** ikisi de günün bitişinden 2 saat sonra denenir (bugün ya da
+oturmamış gün depoya hiç yazılmaz; elle koşulan `backfill_location_measurements` CLI'ı da aynı kurala uyar).
+- **Bin deposu asla kısalmaz.** Fetcher'lar günü üzerine yazmaz, mevcut günle birleştirir
+  (`BinStore.merge_day`): aynı (segment, bin) zaten varsa depodaki satır kalır. Yalnız
+  `segment_forecast.cli ingest` / `ingest-b2`'nin açık `--overwrite`'ı günü değiştirir.
 - Yerel kopyası olan gün (`ARCHIVE_LOCAL_DIR`, verified saatler 35 gün tutulur) indirme olmadan
-  özetlenir; Redis işareti `backfill:local_tried:<YYYY-MM-DD>`.
+  özetlenir; yalnız hâlâ eksik saatlerden biri yerel kopyada olup depoda yoksa denenir (yerel
+  kopyalar Faz 4a'dan beri var ve çoğu gün kısmi). Redis işareti `backfill:local_tried:<YYYY-MM-DD>`.
 - B2 yolu yalnız `ARCHIVE_ENABLED=true` ve indirme remote'u (`ARCHIVE_DOWNLOAD_REMOTE`, boşsa
   `ARCHIVE_B2_REMOTE`) doluyken açıktır. Ham parquet'ler `SEGFC_TMP_DIR` altına iner (DuckDB
   `SEGFC_DUCKDB_MEMORY_LIMIT`, `SEGFC_DUCKDB_THREADS`), iş bitince klasör silinir. rclone indirmesi
@@ -197,10 +203,20 @@ python -m src.scripts.source_diff_report --days 7
 ### Eşleme koruması (`sync_location_segments`)
 
 - Her lokasyonun segmentleri `segment_geometry`'de olmalı ve son 24 saatte `segment_traffic_15m`'de
-  verisi olmalı. Son 24 saatte hiç bin yoksa kontrol atlanır (o durumu `data_stale` kapsar).
+  verisi olmalı.
+- **Kapsama kapısı:** son 24 saatte hızı dolu en az bir bin'i olan segment sayısı / `segment_geometry`
+  satır sayısı `LOCATION_GUARD_MIN_COVERAGE`'ın (0.80; normalde ~0.95) altındaysa TKM kısmi sayılır.
+  Hiçbir şey yazılmaz, açık alarmlar resolve edilmez, logda `kapsama %NN … kontrol atlandı` warning'i
+  çıkar. Sebep: 16 Aralık'ta 2 saat boyunca ~12.9K yerine 24–635 segment geldi; böyle bir kesinti 24
+  saati aşarsa eşlemeli segmentlerin çoğu "kayıp" görünür ve o an veri gelen komşulara kalıcı taşınırdı.
+- **Toplu sınır:** aynı turda `LOCATION_GUARD_MAX_REMAPS`'ten (3) fazla lokasyon kırıksa hiçbiri yeniden
+  eşlenmez; tek `location_mapping:_bulk` critical gider. Sınırın altındaki turlarda bu anahtar resolve
+  edilir. Alarm gelirse önce TKM'yi (`tkm_schema`, `data_stale`) ve `segment_geometry` satır sayısını
+  kontrol et.
 - Kayıp segment için aday: lokasyon noktasına ≤ 200 m, saklı `segment_bearing` ile ±45°, son 24
   saatte verisi olan en yakın segment. Lokasyonun tüm kayıp segmentlerine aday bulunursa eşleme
-  güncellenir (`mapping_updated_at`), `segment_bearing` korunur ve tek seferlik warning gider.
+  güncellenir (`mapping_updated_at`), `segment_bearing` korunur ve tek seferlik warning gider. Geçmiş
+  saatler eski segmentle kalır; warning mesajı yeniden hesaplama komutunu (`--dry-run`) yazar.
 - Aday yoksa eşleme olduğu gibi kalır, `location_mapping:<KOD>` critical açılır; segment geri
   gelince ya da elle düzeltilince düzelme mesajı gelir. Elle düzeltme:
   `python -m src.scripts.find_nearest_segments` ile adayları listele, sonra
@@ -234,6 +250,25 @@ docker exec traffic_worker python -m src.scripts.recompute_location_history \
 - `--from` verilmezse kaynakların en eski günü, `--to` verilmezse son tam saat kullanılır.
 - Gün gün okur. Mac'te 33 günlük depo (2 lokasyon, 1.562 saat) için dry-run 1,7 sn ve en yüksek ~390 MB bellek kullandı.
 
+### Bin deposunun durumu (`store-status`)
+
+Gün başına kaç saatin ve kaç satırın depoda olduğunu gösterir; eksik saatli günler `EKSİK 00–12`
+gibi, hiç olmayan günler `YOK` olarak işaretlenir (bugün `(bugün)` ekiyle).
+```bash
+docker exec traffic_worker python -m src.segment_forecast.cli store-status --incomplete   # yalnız sorunlu günler
+docker exec traffic_worker python -m src.segment_forecast.cli store-status --from 2026-12-10 --to 2026-12-18
+```
+Örnek çıktı (sayılar temsili):
+```
+gün            saat       satır  durum
+2026-12-17    11/24     512.345  EKSİK 00–12
+özet: 34 gün (2026-11-14 → 2026-12-17): 33 tam, 1 eksik saatli, 0 yok
+```
+- Son 20 günden eksik saatli bir gün, 15m'de verisi olduğu sürece bir sonraki 00:40'ta
+  (`export_daily_segment_bins`) tamamlanır. Daha eski bir gün için kaynak B2: `segment_forecast.cli
+  ingest-b2 --from <gün> --to <gün> --overwrite` (B2'deki tam gün depodakinin yerini alır).
+- İlk ve son gün (deponun başladığı gün, bugün) doğal olarak eksik görünür.
+
 ### Bin deposunu Pi dışında üretip kopyalama
 
 Bin deposu (`SEGFC_BINS_DIR`, gün başına bir `date=YYYY-MM-DD/bins.parquet`) B2 arşivinden Mac'te
@@ -261,7 +296,8 @@ eğitimi depodaki günler için B2'ye gitmez.
    rm -rf /tmp/segment_bins
    ```
    - Pi'de aynı gün klasörü varsa üzerine yazılır. B2'den üretilen tam gün, Pi'deki kısmi günün
-     yerini alır.
+     yerini alır. Kopyalamadan önce Mac'te `store-status --store ./segment_bins --incomplete` ile kısmi
+     gün olmadığını kontrol et; kısmi gün Pi'deki tam günü kısaltır.
    - Worker'ı durdurmaya gerek yok. Yalnız `export_daily_segment_bins`'in koştuğu 00:40 UTC
      civarında kopyalama.
    - Worker root olarak çalıştığı için `docker cp`'nin dosyaları root'a ait yazması sorun değil.

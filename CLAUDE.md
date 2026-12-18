@@ -45,13 +45,18 @@ src/
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
     segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
     segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins + export_daily_segment_bins
-                           #   bağlı (Faz 3a); tahmin/profil/doğrulama job'ları henüz bağlı değil (Faz 6)
+                           #   bağlı (Faz 3a; export son 20 günde depoda eksik saatleri 15m'den merge_day ile
+                           #   onarır); tahmin/profil/doğrulama job'ları henüz bağlı değil (Faz 6)
     location_measurements.py # TKM 15 dk bin → lokasyon saatlik ölçümü (source='tkm_segment'), eksik saat
-                           #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL),
+                           #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL;
+                           #   fetcher'lar depoyu yalnız birleştirir, oturmamış günü yazmaz, yerel kopya yalnız
+                           #   eksik saat ekleyebiliyorsa denenir),
                            #   recompute_history (eşleme değişince var olan saatleri yeniden yazar)
     location_worker.py     # materialize_location_measurements (:05), backfill_location_measurements (:25),
                            #   location_startup_catchup (açılışta kuyruğa atılır; on_startup'ı bloklamaz),
-                           #   sync_location_segments (05:00; eşleme koruması + Kartal/Kumkapı yön takası)
+                           #   sync_location_segments (05:00; eşleme koruması + Kartal/Kumkapı yön takası;
+                           #   kapsama < LOCATION_GUARD_MIN_COVERAGE → atla, kırık > MAX_REMAPS → hiçbirini
+                           #   değiştirme + location_mapping:_bulk critical)
     location_guard.py      # 3.3 saf kararları: kayıp segment, aday (±45°, ≤ 200 m, 24 sa canlı), takas MAE'si
     location_mapping.py    # Geometri yardımcıları (haversine, açı, polyline uzaklığı, find_candidates)
     archive_worker.py      # Arşiv job'ları: archive_segment_traffic (:10, önce en yeni saat, başarısızlar
@@ -90,6 +95,8 @@ src/
     recompute_location_history.py     # Eşleme değişince tkm_segment geçmişini yeniden hesaplama (--dry-run,
                                       #   --show-day); işletim docs/ops.md
     find_nearest_segments.py          # Lokasyon başına aday segment tablosu (dev DB ya da --api)
+    check_mapping_direction.py        # Salt okunur yön doğrulama: 2025 dedektör profili vs güncel eşleme
+                                      #   (düz/takaslı r+MAE) → docs/reports/yon_dogrulama.md
     archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
                     #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
                     #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
@@ -175,6 +182,7 @@ python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 5
 python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-09-20 --to 2026-11-22 --store /tmp/synth_bins
 python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp/synth/segment_geometry.json --models-dir /tmp/synth_models
 # Gerçek veri: ingest-b2 (indirme remote'undan gün gün; --threads/--memory-limit), export-geometry, predict
+# Bin deposunun gün/saat/satır durumu (eksik saatli günler işaretli): store-status --store <dir> [--incomplete]
 
 # Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run; ARCHIVE_RECOVERY_ENABLED=false iken de çalışır)
 python -m src.scripts.archive.recover --dry-run
@@ -219,6 +227,9 @@ python -m src.scripts.archive.recover --dry-run
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
 - SEGFC_* (segment tahmini; BIN_MINUTES/BINS_DIR/TMP_DIR/DUCKDB_* Faz 3a job'larınca kullanılıyor) → `.env.example`
 - PREDICTION_MAX_DATA_AGE_HOURS=3 (bundan eski gerçek ölçümle tahmin degraded)
+- LOCATION_GUARD_MIN_COVERAGE=0.80, LOCATION_GUARD_MAX_REMAPS=3 (sync_location_segments; .env.example)
+- Bin deposu (`BinStore`) gün başına bir parquet; `merge_day` mevcut satırı korur, depoyu yalnız açık
+  `--overwrite` (ingest / ingest-b2 CLI) kısaltabilir
 - ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)
   bunu kullanır, boşsa ARCHIVE_B2_REMOTE. B2'nin native indirme host'ları (f00X) BTK engelli → prod'da
   S3 endpoint'li salt okunur `b2s3:traffic-archive`. Yükleme/doğrulama/listeleme ARCHIVE_B2_REMOTE'ta
@@ -295,7 +306,9 @@ python -m src.scripts.archive.recover --dry-run
       ölçümü + kendini tamamlayan backfill job'ları, tahmin-lag dalı kaldırıldı (degraded mod),
       özellikler yerel saatle, predictions_degraded alarmı
 - [x] Faz 3b — kalan 8 lokasyonun eşlemesi + 15 Temmuz düzeltmesi (migration 0019), 15 Temmuz geçmişinin
-      yeniden hesaplanması (CLI), sync_location_segments (3.3) + Kartal/Kumkapı yön takası alarmı
+      yeniden hesaplanması (CLI), sync_location_segments (3.3) + Kartal/Kumkapı yön takası alarmı;
+      review: bin deposu kısalmaz (merge_day, store-status), guard kapsama kapısı + toplu sınır,
+      yön doğrulama raporu (docs/reports/yon_dogrulama.md)
 - [x] Faz 4a — arşiv kurtarma ('lost' + tek mesaj), head-of-line blocking yok (en yeni saat önce + geri
       çekilme), native retention → koşullu silme (migration 0018), tek rclone komut tabanı, ayrı indirme
       remote'u (BTK), indirme devre kesici, B2 erişim kontrolü, yerel kopya tutma süresi
