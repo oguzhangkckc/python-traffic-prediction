@@ -3429,7 +3429,8 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 5b — En iyi tahminci ve sızıntısız değerlendirme
-- **Branch / PR:** `faz-5b-en-iyi-tahminci` (`main` @ `1c34789`'dan) · PR bağlantısı açıldıktan sonra eklenir.
+- **Branch / PR:** `faz-5b-en-iyi-tahminci` (`main` @ `1c34789`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/15
 - **Kapsam:** kullanıcının 2026-12-18 talimatının 1, 2, 3 maddeleri ve Pi'deki ilk tur ekinin 5, 6, 7 maddeleri.
   Ayrıca 2026-04-27 arşiv yapısının tek saatlik, salt okunur kontrolü (`docs/reports/faz5_ilk_egitim.md`).
 - **Yapılanlar:**
