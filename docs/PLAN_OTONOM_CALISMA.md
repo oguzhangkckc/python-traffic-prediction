@@ -2617,7 +2617,8 @@ korelasyon için geçerli hafta içi / hafta sonu günü; son hız = 17.12 14:07
      yeniden hesaplanmış 15 Temmuz değerleri. Zararsız; testler 2020 tarihli ve rollback'li.
 
 #### Faz 3b — Review düzeltmeleri (2026-12-18)
-- **Branch / PR:** `faz-3b-duzeltme` (`main` @ `ce5a8ec`'den, PR #10 merge'ü sonrası).
+- **Branch / PR:** `faz-3b-duzeltme` (`main` @ `ce5a8ec`'den, PR #10 merge'ü sonrası) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/11
   `faz-3b-esleme`'de merge edilmemiş commit yoktu; taşınacak bir şey çıkmadı.
 - **Yapılanlar — Engelleyici 1 (bin deposunda tam gün kısmi günle eziliyordu):**
   1. `BinStore.day_hours(day)` yalnız `bin_start`'ı okur. `BinStore.merge_day(day, table)`:
