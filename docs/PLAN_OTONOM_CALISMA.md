@@ -405,6 +405,29 @@ alarmı kalmamalı.
 Modeller 2025 dedektör verisiyle bir kez eğitilip imaja gömülmüş; hiçbir zaman güncellenmiyor ve
 canlı doğrulukları ölçülmüyor.
 
+> **Eğitim verisi notu (Faz 3b sonrası, 2026-12-18).**
+>
+> **Durum:** bugünkü 12 model 2025 İBB dedektör verisiyle eğitildi, ama canlı girdi artık TKM
+> segmentlerinden geliyor ve iki kaynak arasında seviye farkı var
+> (`docs/reports/yon_dogrulama.md`):
+> - Kumkapı gidiş akşam TKM'de 27 km/s, dedektörün 2025'teki en düşüğü 52. Model akşamları
+>   ~25 km/s yüksek tahmin eder.
+> - Kartal dönüş gece TKM'de ~100 km/s, dedektörde 75–86.
+>
+> **Faz 5 yeniden eğitimi:**
+> - **Kaynak:** hedef ve girdiler yalnız `source='tkm_segment'` geçmişinden gelir (2026-11-14'ten
+>   beri var; bin deposu + `traffic_measurements`). Hava ve takvim 5.1'deki gibi.
+> - **2025 dedektör verisi** eğitim setine doğrudan karıştırılmaz. Kullanılacaksa kaynak
+>   göstergesiyle ya da seviye kalibrasyonuyla kullanılır, o da yalnız backtest'te fayda
+>   gösterirse.
+> - **Devreye alma şartı:** yeni model, son 2 haftalık TKM hedefli backtest'te hem mevcut
+>   modelden hem mevsimsel profilden daha iyi olmadan devreye girmez. Sonuç lokasyon başına
+>   rapora yazılır.
+>   - Bu, 5.3'teki "son 7 gün" penceresinin ve "seasonal baseline'dan kötü değilse" şartının
+>     yerine geçer.
+>   - 5.3'ün "champion'dan en az %2 iyi" eşiği ayrıca geçerli.
+> - **Öncelik:** Kumkapı ve Kartal (seviye farkı en büyük).
+
 - [ ] 5.1 **DB'den eğitim:** `train_model.py`'ye `--source db` (varsayılan) ekle: veri
       `traffic_measurements` (`source='tkm_segment'`), hava Open-Meteo Archive (mevcut
       `preprocess_locations.py` fonksiyonları, `weather_cache` ile), takvim Faz 2 modülünden.
