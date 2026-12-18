@@ -3235,7 +3235,8 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 5 — Lokasyon modellerinin otomatik yeniden eğitimi
-- **Branch / PR:** `faz-5-yeniden-egitim` (PR #13 merge'ünden sonra `main` @ `47515b1`'e rebase) · PR_LINK
+- **Branch / PR:** `faz-5-yeniden-egitim` (PR #13 merge'ünden sonra `main` @ `47515b1`'e rebase) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/14
 - **Kapsam:** plan 5.1–5.5 + Faz 5 başındaki eğitim verisi notu + kullanıcının 2026-12-18 ek şartları (model
   yedeği B2'de, eğitim verisinin kapsamı ve mevsim karşılaştırması, ilk eğitim raporu, takas kapısı dedektör
   profiline karşı) + model_registry eki (prod'da registry boş: aktif satır yoksa imajdaki model; ilk tur 12
@@ -3367,7 +3368,7 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
   1. Doğrula: `docker exec traffic_worker sh -c 'echo $MODELS_DIR'` ve aynısı `traffic_api` →
      `/var/lib/traffic-archive/models`; `docker exec traffic_timescaledb psql -U <kullanıcı> -d <db> -c
      "SELECT version_num FROM alembic_version"` → `0020`.
-  2. Dry-run (DB'ye/diske yazmaz): `docker exec traffic_worker python -m src.scripts.retrain_models --dry-run
+  2. Dry-run (DB'ye, model dizinine ve B2'ye yazmaz; yalnız hava önbelleği): `docker exec traffic_worker python -m src.scripts.retrain_models --dry-run
      --no-backfill`. Beklenen: lokasyon başına geçmiş gün sayısı; < 28 gün olan "atlandı".
   3. İlk gerçek tur: `docker exec traffic_worker python -m src.scripts.retrain_models --notify` (ya da Pazar
      02:00 UTC). Sonra `docker exec traffic_worker python -m src.scripts.rollback_model --location KUMKAPI --list`

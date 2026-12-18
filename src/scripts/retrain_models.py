@@ -3,7 +3,7 @@
   python -m src.scripts.retrain_models --dry-run [--codes KUMKAPI,D100_KARTAL] [--report rapor.json]
   python -m src.scripts.retrain_models            # terfi eden sürümleri MODELS_DIR'e yazar, aktif eder, yedekler
 
---dry-run: DB'ye ve diske yazmaz (backfill, şampiyon kaydı, terfi yok); karşılaştırmayı ve kararı raporlar.
+--dry-run: DB'ye, model dizinine ve B2'ye yazmaz (backfill, şampiyon kaydı, terfi yok; yalnız hava önbelleği); karşılaştırmayı ve kararı raporlar.
 --notify: özeti bildirim kanalına da gönderir (job her zaman gönderir).
 """
 

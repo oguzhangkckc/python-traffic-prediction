@@ -569,7 +569,7 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
 rapor Redis `retrain:last_report` (60 gün). Tur başarısızsa (genel hata ya da tüm lokasyonlar hata)
 warning, 2 tur üst üste `retrain_failed` critical (`retrain:fail_streak`).
 
-**Elle koşma** (worker container'ında; önce dry-run: DB'ye ve diske yazmaz, karar ve MAE'leri raporlar):
+**Elle koşma** (worker container'ında; önce dry-run: DB'ye, model dizinine ve B2'ye yazmaz (yalnız hava önbelleği, SEGFC_TMP_DIR), karar ve MAE'leri raporlar):
 ```bash
 docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.retrain_models --dry-run --no-backfill --report /var/lib/traffic-archive/tmp/retrain_dry.json
 docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.retrain_models --notify   # gerçek tur

@@ -187,7 +187,7 @@ python -m src.scripts.seed_data
 
 # Model training (tek lokasyon, DB'den; dev'de MODELS_DIR imajdaki models_saved/ olmamalı)
 MODELS_DIR=./models_retrained python -m src.scripts.train_model --location FSM_AVRUPA
-# Haftalık yeniden eğitimin elle hali (önce dry-run: DB'ye/diske yazmaz) ve rollback; işletim docs/ops.md
+# Haftalık yeniden eğitimin elle hali (önce dry-run: DB'ye ve model dizinine yazmaz) ve rollback; işletim docs/ops.md
 python -m src.scripts.retrain_models --dry-run --no-backfill
 python -m src.scripts.rollback_model --location KUMKAPI --list
 
