@@ -180,6 +180,7 @@ def rclone_copy_days(archive_settings, dest_root: Path, days: list[date], transf
         RcloneError,
         download_remote,
         rclone_base,
+        with_hint,
     )
 
     dest_root = Path(dest_root)
@@ -210,7 +211,8 @@ def rclone_copy_days(archive_settings, dest_root: Path, days: list[date], transf
             raise RcloneError(f"rclone copy zaman aşımı ({timeout} sn): {remote}/{TABLE}") from exc
         if proc.returncode != 0:
             tail = " | ".join(ln for ln in proc.stderr.strip().splitlines()[-3:] if ln.strip())[-600:]
-            raise RcloneError(f"rclone copy başarısız (exit {proc.returncode}): {tail}", proc.returncode, proc.stderr)
+            raise RcloneError(with_hint(f"rclone copy başarısız (exit {proc.returncode}): {tail}", proc.stderr),
+                              proc.returncode, proc.stderr)
     finally:
         Path(filter_file).unlink(missing_ok=True)
 

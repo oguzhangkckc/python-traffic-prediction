@@ -296,9 +296,48 @@ async def test_upload_retries_network_errors_three_times(tmp_path, monkeypatch, 
         raise subprocess.CalledProcessError(1, cmd, output=IO_TIMEOUT, stderr=IO_TIMEOUT)
 
     monkeypatch.setattr(uploader, "_run", failing_run)
-    with pytest.raises(RuntimeError, match="3 deneme"):
-        await uploader.upload_file(tmp_path / "a.parquet", "b2:traffic-archive/x", _settings(tmp_path))
+    local = tmp_path / "a.parquet"
+    local.write_bytes(b"x")
+    with pytest.raises(RuntimeError, match="3 deneme") as err:
+        await uploader.upload_file(local, "b2:traffic-archive/x", _settings(tmp_path))
     assert len(calls) == 3
+    assert rclone.NATIVE_HOST_HINT in str(err.value)
+
+
+# 2026-12-18 Pi: write_daily_manifest'in tek dosya yüklemesi (rclone copy <dosya> b2:…/daily_manifests)
+HEAD_NATIVE_RESET = (
+    "2026/12/18 00:20:41 ERROR : 2026-12-17.json: Failed to copy: failed to HEAD for download: Head "
+    '"https://f003.backblazeb2.com/file/traffic-archive/daily_manifests/2026-12-17.json": read tcp '
+    "172.29.0.13:51234->45.11.36.16:443: read: connection reset by peer"
+)
+S3_RESET = (
+    'ERROR : x: Failed to copy: Get "https://s3.eu-central-003.backblazeb2.com/traffic-archive/x": '
+    "read: connection reset by peer"
+)
+
+
+@pytest.mark.parametrize("stderr", [HEAD_NATIVE_RESET, IO_TIMEOUT])
+def test_native_download_host_network_error_gets_btk_hint_and_stays_network(stderr):
+    assert classify_rclone_error(stderr, 1) == NETWORK
+    assert rclone.error_hint(stderr, 1) == rclone.NATIVE_HOST_HINT
+    assert rclone.with_hint("mesaj", stderr, 1) == f"mesaj — {rclone.NATIVE_HOST_HINT}"
+
+
+@pytest.mark.parametrize("stderr", [S3_RESET, CAP_EXCEEDED_NATIVE, BAD_AUTH_401])
+def test_hint_only_for_native_host_network_errors(stderr):
+    assert rclone.error_hint(stderr, 1) is None
+    assert rclone.with_hint("mesaj", stderr, 1) == "mesaj"
+
+
+def test_rclone_error_messages_carry_the_hint(tmp_path, monkeypatch):
+    def failed(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", HEAD_NATIVE_RESET)
+
+    monkeypatch.setattr(rclone.subprocess, "run", failed)
+    with pytest.raises(RcloneError) as err:
+        rclone.copy_file(_settings(tmp_path), "b2:traffic-archive/daily_manifests/x.json", tmp_path / "x.json")
+    assert rclone.NATIVE_HOST_HINT in str(err.value)
+    assert classify_exception(err.value) == NETWORK
 
 
 HOUR = datetime(2026, 11, 13, 11, 0, tzinfo=UTC)

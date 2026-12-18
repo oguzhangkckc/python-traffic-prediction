@@ -244,7 +244,9 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   `--overwrite` (ingest / ingest-b2 CLI) kısaltabilir
 - ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)
   bunu kullanır, boşsa ARCHIVE_B2_REMOTE. B2'nin native indirme host'ları (f00X) BTK engelli → prod'da
-  S3 endpoint'li salt okunur `b2s3:traffic-archive`. Yükleme/doğrulama/listeleme ARCHIVE_B2_REMOTE'ta
+  S3 endpoint'li salt okunur `b2s3:traffic-archive`. Yükleme/doğrulama/listeleme ARCHIVE_B2_REMOTE'ta;
+  orada tek nesneye dokunan işlem (tek dosya kaynaklı copy, copyto, cat) yok: b2 backend'i f00X'e HEAD atar.
+  Tek dosya da geçici klasörden klasör kopyasıyla yüklenir (uploader.upload_file)
 - ARCHIVE_LOCAL_KEEP_DAYS=35, ARCHIVE_BACKSTOP_DAYS=10, ARCHIVE_EMERGENCY_DISK_PCT=90,
   ARCHIVE_RECOVERY_ENABLED / _HOURS_PER_RUN → `.env.example`, işletim `docs/ops.md` "Arşiv"
 - segment_traffic'te native retention yok (0018 kaldırdı): DB'den silme yalnız verified ya da geçerli yerel
