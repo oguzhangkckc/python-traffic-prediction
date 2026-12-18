@@ -2,7 +2,7 @@
 
 B2 düzeni (yükleme remote'u):
     backups/YYYY-MM-DD/schema.sql (+ .sha256)        pg_dump --schema-only (başvuru; şema migration'lardan kurulur)
-    backups/YYYY-MM-DD/<tablo>.parquet (+ .sha256)   tablo başına
+    backups/YYYY-MM-DD/<tablo>.parquet (+ .sha256)   tablo başına (archive_state dahil: B2 arşivinin dizini)
     backups/YYYY-MM-DD/manifest.json                 satır sayıları, sha256'lar, alembic sürümü
 Yükleme tek `rclone copy`, doğrulama tek listeleme (boyut + B2 SHA-1). Eski yedekler (metadata/…, schema/…)
 ve bucket'ın yaşam döngüsü ayarı koddan değişmez.
@@ -46,6 +46,9 @@ TABLES: dict[str, str] = {
     "traffic_measurements": (
         "SELECT * FROM traffic_measurements WHERE source = 'tkm_segment' ORDER BY time, location_id"
     ),
+    # B2 arşivinin dizini (saat başına bir satır: durum, sha256, satır sayısı). Geri yüklemede yalnız eksik
+    # saatler eklenir; yeni DB'de kurtarma ve geri yükleme tatbikatı eski saatleri yeniden tanır.
+    "archive_state": "SELECT * FROM archive_state ORDER BY table_name, hour_bucket",
 }
 MAPPING_COLUMNS = ("segment_ids", "segment_bearing", "mapping_updated_at")
 

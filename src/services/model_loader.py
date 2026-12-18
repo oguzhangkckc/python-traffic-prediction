@@ -1,90 +1,68 @@
 """
 Per-location model + feature engineer yükleyici.
 
-Her lokasyonun kendi joblib dosyası vardır:
-    models_saved/<model_name>/<model_name>_<LOCATION_CODE>_<version>.<ext>
-    models_saved/<model_name>/<model_name>_<LOCATION_CODE>_<version>_features.joblib
+Dosya düzeni ve kök sırası (MODELS_DIR → imajdaki models_saved/) src/services/model_store.py'de.
+Hangi sürüm: çağıran registry'deki aktif sürümü (ActiveModel) verirse o; vermezse ya da aktif satır yoksa
+ilk kökteki en yeni dosya (prod'da registry boşken imajdaki 1.0.0).
 
-Lazy load + process-level dict cache; aynı lokasyon ikinci çağrıda diskten okumaz.
+Process cache'i lokasyon başına çözülen dosya yolunu tutar; her çağrıda yol yeniden çözülür ve değiştiyse
+(terfi, rollback) model yeniden yüklenir — restart gerekmez.
 """
 
 from __future__ import annotations
 
-import glob
 import logging
-import re
 from pathlib import Path
 
 from config.settings import get_settings
 from src.core.interfaces import ITrafficModel
 from src.data.preprocessors.feature_engineer import TrafficFeatureEngineer
 from src.models.model_factory import ModelFactory
+from src.services.model_store import (
+    ActiveModel,
+    features_path_for,
+    model_roots,
+    resolve_artifact,
+    version_of,
+)
 
 logger = logging.getLogger(__name__)
 
-_model_cache: dict[str, ITrafficModel] = {}
-_fe_cache: dict[str, TrafficFeatureEngineer] = {}
-
-
-def _matches_location(file_name: str, model_name: str, location_code: str) -> bool:
-    """`<model_name>_<location_code>_<version>(.<ext>|_features.joblib)` mı?
-
-    Sadece glob kullansak KUMKAPI prefix'i KUMKAPI_DONUS ile çakışır;
-    regex ile version'ın rakamla başladığını şart koşarız.
-    """
-    pattern = rf"^{re.escape(model_name)}_{re.escape(location_code)}_\d[\w.]*$"
-    base = Path(file_name).name
-    stem = base.replace("_features.joblib", "").rsplit(".", 1)[0]
-    return re.match(pattern, stem) is not None
+_cache: dict[str, tuple[Path, ITrafficModel, TrafficFeatureEngineer]] = {}
 
 
 def load_model_for_location(
-    location_code: str,
+    location_code: str, active: ActiveModel | None = None,
 ) -> tuple[ITrafficModel, TrafficFeatureEngineer]:
-    """`location_code` için (model, feature_engineer) döner. Yoksa FileNotFoundError."""
-    cached_model = _model_cache.get(location_code)
-    cached_fe = _fe_cache.get(location_code)
-    if cached_model is not None and cached_fe is not None:
-        return cached_model, cached_fe
-
+    """`location_code` için (model, feature_engineer). Dosya yoksa FileNotFoundError."""
     settings = get_settings()
     model_name = settings.prediction.default_model
-    models_dir = Path(settings.app.models_dir)
-    model_dir = models_dir / model_name
-
-    all_files = sorted(glob.glob(str(model_dir / f"{model_name}_*")), reverse=True)
-    artifact_candidates = [
-        f for f in all_files
-        if "_features.joblib" not in f and _matches_location(f, model_name, location_code)
-    ]
-    if not artifact_candidates:
+    roots = model_roots(settings.app.models_dir)
+    path = resolve_artifact(roots, model_name, location_code, active)
+    if path is None:
         raise FileNotFoundError(
-            f"{model_name} artifact bulunamadı: {location_code} (dir={model_dir})"
+            f"{model_name} artifact bulunamadı: {location_code} ({', '.join(str(r) for r in roots)})"
         )
+    cached = _cache.get(location_code)
+    if cached is not None and cached[0] == path:
+        return cached[1], cached[2]
 
-    model = ModelFactory.create(model_name)
-    model.load(artifact_candidates[0])
-    logger.info(f"[{location_code}] model yüklendi: {artifact_candidates[0]}")
-
+    model = ModelFactory.create(model_name, version=version_of(path.name, model_name, location_code) or "1.0.0")
+    model.load(str(path))
     fe = TrafficFeatureEngineer()
-    fe_candidates = [
-        f for f in all_files
-        if f.endswith("_features.joblib") and _matches_location(f, model_name, location_code)
-    ]
-    if fe_candidates:
-        fe.load_state(fe_candidates[0])
-        logger.info(f"[{location_code}] feature engineer state yüklendi: {fe_candidates[0]}")
+    fe_path = features_path_for(path, model_name)
+    if fe_path.is_file():
+        fe.load_state(str(fe_path))
     else:
-        logger.warning(
-            f"[{location_code}] feature engineer state yok, varsayılan state kullanılacak"
-        )
-
-    _model_cache[location_code] = model
-    _fe_cache[location_code] = fe
+        logger.warning("[%s] feature engineer state yok (%s), varsayılan state kullanılacak", location_code, fe_path)
+    if cached is not None:
+        logger.info("[%s] model sürümü değişti: %s → %s", location_code, cached[0].name, path.name)
+    else:
+        logger.info("[%s] model yüklendi: %s", location_code, path)
+    _cache[location_code] = (path, model, fe)
     return model, fe
 
 
 def clear_cache() -> None:
     """Test / hot-reload için cache'i temizle."""
-    _model_cache.clear()
-    _fe_cache.clear()
+    _cache.clear()

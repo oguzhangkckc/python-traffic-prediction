@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 import pandas as pd
 
@@ -30,8 +30,13 @@ HISTORY_HOURS = 168
 NORMAL_CONFIDENCE = 0.85
 DEGRADED_CONFIDENCE = 0.3
 
-# Her location_code için (model, feature_engineer) döndüren callable.
-ModelLoader = Callable[[str], tuple[ITrafficModel, TrafficFeatureEngineer]]
+if TYPE_CHECKING:
+    from src.services.model_store import ActiveModel
+
+# (location_code, registry'deki aktif sürüm ya da None) → (model, feature_engineer)
+ModelLoader = Callable[[str, "ActiveModel | None"], tuple[ITrafficModel, TrafficFeatureEngineer]]
+# location_id → registry'deki aktif sürüm (yoksa None: imajdaki / en yeni dosya)
+ActiveModelLookup = Callable[[int], Awaitable["ActiveModel | None"]]
 
 
 class PredictionService:
@@ -49,6 +54,7 @@ class PredictionService:
         cache: CacheManager,
         model_loader: ModelLoader | None = None,
         max_data_age_hours: int | None = None,
+        active_model: ActiveModelLookup | None = None,
     ) -> None:
         self._traffic_repo = traffic_repo
         self._weather_repo = weather_repo
@@ -59,6 +65,7 @@ class PredictionService:
             from src.services.model_loader import load_model_for_location
             model_loader = load_model_for_location
         self._load_model = model_loader
+        self._active_model = active_model
         if max_data_age_hours is None:
             from config.settings import get_settings
             max_data_age_hours = get_settings().prediction.max_data_age_hours
@@ -80,8 +87,9 @@ class PredictionService:
         if not location or not location.id:
             raise ValueError(f"Location {location_code} not found.")
 
+        active = await self._active_model(location.id) if self._active_model is not None else None
         try:
-            model, feature_engineer = self._load_model(location_code)
+            model, feature_engineer = self._load_model(location_code, active)
         except FileNotFoundError as e:
             raise ModelNotTrainedError(location_code) from e
 

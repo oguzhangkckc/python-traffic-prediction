@@ -9,85 +9,47 @@ canlıdaki hesapla (hourly_from_bins) saatlik lokasyon hızı.
 çıkarılır. Her gidiş/dönüş çifti için düz (gidiş↔gidiş, dönüş↔dönüş) ve takaslı (gidiş↔dönüş) Pearson r
 ve MAE hesaplanır. 2025 verisinin saat dilimi şüphesi için referans 0 ve ±3 saat kaydırılarak denenir;
 kayma, takastan bağımsız bir ölçütle seçilir (her çiftte iki atamadan iyi olanın r'si, çiftler üzerinden
-ortalaması). Hiçbir şey yazmaz; DB'den yalnız eşlemeyi okur.
+ortalaması). DB'ye yazmaz; DB'den yalnız eşlemeyi okur.
+
+--export-reference, 2025 profilini (kayma 0) retrain kapısının ve günlük takas kontrolünün okuduğu
+src/services/reference/detector_profiles_2025.json'a yazar (CSV'ler imaja girmez; JSON commit'lenir).
 
 Kullanım:
   python -m src.scripts.check_mapping_direction --store ./segment_bins --from 2026-11-14 --to 2026-12-16 \\
       [--codes D100_15TEMMUZ_AVRUPA,D100_KARTAL,KUMKAPI] [--out docs/reports/yon_dogrulama.md]
+  python -m src.scripts.check_mapping_direction --export-reference [PATH]
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from src.data.preprocessors.holiday_calendar import is_holiday
+from src.services.direction_profile import (  # noqa: F401 — betiğin ve testlerinin kullandığı adlar
+    FLAT_KMH,
+    LOCAL_TZ,
+    MIN_R_MARGIN,
+    PRIORITY,
+    REFERENCE_PATH,
+    PairResult,
+    Profile,
+    amplitude,
+    compare,
+    pairs_of,
+    profile_of,
+    save_reference,
+)
 from src.services.location_measurements import MappedLocation, hourly_from_bins
 
-LOCAL_TZ = "Europe/Istanbul"
 DEFAULT_CSV_DIR = "datasets_for_preprocessing/locations"
-PRIORITY = ("D100_15TEMMUZ_AVRUPA", "D100_KARTAL", "KUMKAPI")
 SHIFTS = (0, -3, 3)
-# Veriye bakmadan sabitlendi: Δr = ort. r(düz) − ort. r(takaslı), ΔMAE = ort. MAE(takaslı) − ort. MAE(düz)
-MIN_R_MARGIN = 0.10
-# Gün içi değişimi bundan küçük (düz) bir profilde korelasyon şekil değil gürültü ölçer
-FLAT_KMH = 10.0
 # Ek sağlamlık kontrolü: güncel veriyle aynı mevsim (okul dönemi)
 SEASON = (date(2025, 9, 15), date(2025, 11, 30))
-
-
-@dataclass(frozen=True)
-class Profile:
-    speed: np.ndarray       # (24,) yerel saat başına ortalama km/s; verisiz saat NaN
-    days: int
-
-
-@dataclass(frozen=True)
-class PairResult:
-    forward: str
-    backward: str
-    ref_days: tuple[int, int]
-    cur_days: tuple[int, int]
-    r_straight: tuple[float, float]
-    mae_straight: tuple[float, float]
-    r_swapped: tuple[float, float]
-    mae_swapped: tuple[float, float]
-
-    @property
-    def dr(self) -> float:
-        return float(np.mean(self.r_straight) - np.mean(self.r_swapped))
-
-    @property
-    def dmae(self) -> float:
-        return float(np.mean(self.mae_swapped) - np.mean(self.mae_straight))
-
-    @property
-    def best_r(self) -> float:
-        return float(max(np.mean(self.r_straight), np.mean(self.r_swapped)))
-
-    @property
-    def decision(self) -> str:
-        if self.dr >= MIN_R_MARGIN and self.dmae >= 0:
-            return "uyumlu"
-        if self.dr <= -MIN_R_MARGIN and self.dmae <= 0:
-            return "takas şüphesi"
-        return "belirsiz"
-
-
-def _profile(local_times: pd.Series, speeds: pd.Series) -> Profile:
-    frame = pd.DataFrame({"t": local_times.to_numpy(), "v": speeds.to_numpy(dtype=float)})
-    frame = frame[frame["v"] > 0]
-    day = frame["t"].dt.date
-    keep = (frame["t"].dt.weekday < 5) & ~day.map(is_holiday).astype(bool)
-    frame = frame[keep]
-    by_hour = frame.groupby(frame["t"].dt.hour)["v"].mean().reindex(range(24))
-    return Profile(by_hour.to_numpy(dtype=float), int(frame["t"].dt.date.nunique()))
 
 
 def reference_profile(csv_path: Path, shift_hours: int, period: tuple[date, date] | None = None) -> Profile:
@@ -98,7 +60,7 @@ def reference_profile(csv_path: Path, shift_hours: int, period: tuple[date, date
     if period is not None:
         mask = (t.dt.date >= period[0]) & (t.dt.date <= period[1])
         t, speed = t[mask], speed[mask]
-    return _profile(t, speed)
+    return profile_of(t, speed)
 
 
 def current_profiles(store, locations: list[MappedLocation], lo: datetime, hi: datetime) -> dict[str, Profile]:
@@ -110,37 +72,18 @@ def current_profiles(store, locations: list[MappedLocation], lo: datetime, hi: d
     for loc in locations:
         rows = hourly[hourly["location_id"] == loc.id]
         local = pd.to_datetime(rows["hour"], utc=True).dt.tz_convert(LOCAL_TZ).dt.tz_localize(None)
-        out[loc.code] = _profile(local, rows["speed"])
+        out[loc.code] = profile_of(local, rows["speed"])
     return out
 
 
-def amplitude(p: Profile) -> float:
-    return float(np.nanmax(p.speed) - np.nanmin(p.speed))
-
-
-def _r(a: np.ndarray, b: np.ndarray) -> float:
-    ok = np.isfinite(a) & np.isfinite(b)
-    return float(np.corrcoef(a[ok], b[ok])[0, 1]) if ok.sum() >= 3 else float("nan")
-
-
-def _mae(a: np.ndarray, b: np.ndarray) -> float:
-    ok = np.isfinite(a) & np.isfinite(b)
-    return float(np.abs(a[ok] - b[ok]).mean()) if ok.any() else float("nan")
-
-
-def compare(forward: str, backward: str, ref: dict[str, Profile], cur: dict[str, Profile]) -> PairResult:
-    rf, rb, cf, cb = ref[forward].speed, ref[backward].speed, cur[forward].speed, cur[backward].speed
-    return PairResult(
-        forward, backward,
-        (ref[forward].days, ref[backward].days), (cur[forward].days, cur[backward].days),
-        (_r(rf, cf), _r(rb, cb)), (_mae(rf, cf), _mae(rb, cb)),
-        (_r(rf, cb), _r(rb, cf)), (_mae(rf, cb), _mae(rb, cf)),
-    )
-
-
-def pairs_of(codes: list[str]) -> list[tuple[str, str]]:
-    pairs = [(c, f"{c}_DONUS") for c in codes if not c.endswith("_DONUS") and f"{c}_DONUS" in codes]
-    return sorted(pairs, key=lambda p: (p[0] not in PRIORITY, PRIORITY.index(p[0]) if p[0] in PRIORITY else 0, p[0]))
+def export_reference(csv_dir: Path, out: Path, shift: int = 0) -> dict[str, Profile]:
+    """Canlıdaki takas kontrolü ve retrain kapısı için 2025 profilleri (CSV'ler imaja girmez)."""
+    profiles = {p.stem.upper(): reference_profile(p, shift) for p in sorted(csv_dir.glob("*.csv"))}
+    save_reference(out, profiles, {
+        "source": f"{csv_dir}/<kod>.csv (2025 İBB dedektörü, preprocess_locations)",
+        "shift_hours": shift, "profile": "hafta içi, tatil olmayan günler, Europe/Istanbul saati, hız > 0",
+    })
+    return profiles
 
 
 def choose_shift(results_by_shift: dict[int, list[PairResult]]) -> int:
@@ -282,11 +225,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--store", default=None, help="bin deposu; varsayılan SEGFC_BINS_DIR")
     parser.add_argument("--csv-dir", default=DEFAULT_CSV_DIR)
-    parser.add_argument("--from", dest="start", required=True, help="UTC günü, dahil")
-    parser.add_argument("--to", dest="end", required=True, help="UTC günü, dahil")
+    parser.add_argument("--from", dest="start", help="UTC günü, dahil")
+    parser.add_argument("--to", dest="end", help="UTC günü, dahil")
     parser.add_argument("--codes", default=None, help="gidiş kodları, virgüllü (varsayılan: tüm eşlemeli çiftler)")
     parser.add_argument("--out", default=None, help="markdown raporun yazılacağı dosya; yoksa stdout")
+    parser.add_argument("--export-reference", nargs="?", const=str(REFERENCE_PATH), default=None, metavar="PATH",
+                        help=f"CSV'lerden 2025 profillerini JSON'a yaz (varsayılan {REFERENCE_PATH}); rapor üretmez")
     a = parser.parse_args()
+    if a.export_reference:
+        profiles = export_reference(Path(a.csv_dir), Path(a.export_reference))
+        print(f"Referans yazıldı: {a.export_reference} ({len(profiles)} lokasyon)")
+        return
+    if not (a.start and a.end):
+        parser.error("--from ve --to gerekli")
     from config.settings import get_settings
 
     store_root = Path(a.store or get_settings().segment_forecast.bins_dir)

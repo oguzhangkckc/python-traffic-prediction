@@ -29,6 +29,7 @@ async def generate_predictions(ctx: dict) -> bool:
     Tek tek lokasyon hataları loglanır; hiçbir lokasyon başarılı olmazsa False döner.
     """
     from src.data.collectors.weather_collector import OpenMeteoWeatherClient
+    from src.data.repositories.model_registry_repository import ModelRegistryRepository
     from src.data.repositories.prediction_repository import PredictionRepository
     from src.data.repositories.traffic_repository import TrafficRepository
     from src.data.repositories.weather_repository import WeatherRepository
@@ -57,6 +58,7 @@ async def generate_predictions(ctx: dict) -> bool:
                     prediction_repo=PredictionRepository(session),
                     weather_client=weather_client,
                     cache=cache,
+                    active_model=ModelRegistryRepository(session, settings.prediction.default_model).active,
                 )
                 await prediction_service.generate_predictions_for_location(
                     location_code=loc.code, horizons=horizons

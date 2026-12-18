@@ -251,3 +251,38 @@ class CalendarOverrideDB(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )
+
+
+class ModelRegistryDB(Base):
+    """Lokasyon modellerinin sürümleri; model_loader aktif sürümü buradan okur (Faz 5)."""
+
+    __tablename__ = "model_registry"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(50), nullable=False)
+    version: Mapped[str] = mapped_column(String(50), nullable=False)
+    location_id: Mapped[Optional[int]] = mapped_column(ForeignKey("traffic_locations.id"), nullable=True)
+    horizon_hours: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    metrics: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    artifact_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    is_active: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
+    trained_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    backup_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class LocationForecastMetricDB(Base):
+    """Günlük canlı tahmin doğruluğu: dünkü tahminler × gerçekleşen tkm_segment ölçümü (Faz 5.4)."""
+
+    __tablename__ = "location_forecast_metrics"
+
+    date: Mapped[date] = mapped_column(Date, primary_key=True)
+    location_id: Mapped[int] = mapped_column(
+        ForeignKey("traffic_locations.id", ondelete="CASCADE"), primary_key=True
+    )
+    horizon_hours: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model_version: Mapped[str] = mapped_column(String(50), primary_key=True)
+    n: Mapped[int] = mapped_column(Integer, nullable=False)
+    mae_kmh: Mapped[float] = mapped_column(Float, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )

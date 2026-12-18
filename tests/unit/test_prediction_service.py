@@ -104,7 +104,7 @@ def _service(measurements, forecasts=None):
     svc = PredictionService(
         traffic_repo=traffic, weather_repo=WeatherRepo(), prediction_repo=preds,
         weather_client=WeatherClient(forecasts), cache=cache,
-        model_loader=lambda code: (model, fe), max_data_age_hours=3,
+        model_loader=lambda code, active=None: (model, fe), max_data_age_hours=3,
     )
     return svc, SimpleNamespace(model=model, traffic=traffic, preds=preds, cache=cache)
 

@@ -26,6 +26,11 @@ def test_cell_keeps_jsonb_as_text_and_leaves_arrays_alone():
     assert mb._cell(None) is None and mb._cell("x") == "x"
 
 
+def test_archive_state_is_backed_up_last_and_insert_only():
+    assert list(mb.TABLES)[0] == "traffic_locations" and list(mb.TABLES)[-1] == "archive_state"
+    assert mb._insert_sql("archive_state", ["table_name", "hour_bucket", "status"]).endswith("ON CONFLICT DO NOTHING")
+
+
 def test_backup_dir_is_dated():
     assert mb.backup_dir("b2:traffic-archive", DAY) == "b2:traffic-archive/backups/2026-12-20"
 

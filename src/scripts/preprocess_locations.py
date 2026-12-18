@@ -68,9 +68,10 @@ def iter_all_specs() -> Iterable[LocationSpec]:
         yield LocationSpec(det_id, name, donus_code, lat, lon, "donus")
 
 
-def fetch_weather(lat: float, lon: float, start_date: str, end_date: str) -> pd.DataFrame:
+def fetch_weather(lat: float, lon: float, start_date: str, end_date: str,
+                  cache_dir: str | Path = WEATHER_CACHE_DIR) -> pd.DataFrame:
     """Open-Meteo Archive'den saatlik yağmur/kar çek (lat/lon'a göre cache'lenir)."""
-    cache_dir = Path(WEATHER_CACHE_DIR)
+    cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_key = f"weather_{lat:.4f}_{lon:.4f}_{start_date}_{end_date}.csv"
     cache_path = cache_dir / cache_key

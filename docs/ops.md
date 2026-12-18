@@ -110,7 +110,9 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `calendar_package` | warning | `holidays` paketi gelecek yıl için Ramazan/Kurban Bayramı döndürmüyor ya da hiç yüklenemiyor. Aşağıdaki "Takvim" bölümü |
 | `location_mapping:<KOD>` | critical | Lokasyonun bir segmenti `segment_geometry`'de yok ya da 24 saattir verisiz ve saklı yönle ±45°, ≤ 200 m içinde veri gelen aday yok. Eşleme silinmez; tahmin degraded'a düşer. Aşağıdaki "Eşleme koruması" |
 | `location_mapping:_bulk` | critical | Aynı turda `LOCATION_GUARD_MAX_REMAPS`'ten (3) fazla lokasyon kırık: muhtemelen TKM ya da geometri sorunu; hiçbir eşleme değiştirilmedi. Mesaj kodları ve kayıp segmentleri listeler. Aşağıdaki "Eşleme koruması" |
-| `location_swap:<GİDİŞ_KODU>` | warning | Kartal / Kumkapı: son 7 günde iki yönün de 24 sa tahmin MAE'si, ölçümler takaslanınca daha düşük. Gidiş/dönüş eşlemesi ters olabilir. Aşağıdaki "Eşleme koruması" |
+| `location_swap:<GİDİŞ_KODU>` | warning | Kartal / Kumkapı: son 7 günde iki yönün de 24 sa tahmin MAE'si, ölçümler takaslanınca daha düşük. Gidiş/dönüş eşlemesi ters olabilir. Çiftin bir yönü TKM verisiyle yeniden eğitildiyse karar 2025 dedektör profiline göre verilir (model eşlenen yönü öğrendiği için tahmine karşı takas görünmez). Aşağıdaki "Eşleme koruması" |
+| `retrain_failed` | critical | Haftalık model yeniden eğitimi 2 tur üst üste başarısız (genel hata ya da tüm lokasyonlar hata). Tek başarısız tur yalnız tek seferlik warning'dir. Aşağıdaki "Lokasyon modelleri" |
+| `forecast_mae:<KOD>` | warning | Lokasyonun son 7 günlük canlı tahmin MAE'si (1/6/24 sa'ten biri) önceki 4 haftanınkinden %25 kötü (en az 72 / 168 eşleşen saat). Eşleme (`location_mapping:*`, `location_swap:*`), veri kaynağı ve son terfi edilen sürüm (`rollback_model --list`). Aşağıdaki "Lokasyon modelleri" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
 - `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 indirme hatası (ağ ya da sınıflanamayan).
@@ -124,6 +126,10 @@ Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
 - `Arşiv kurtarma — ilk tur (dry-run)` (bilgi).
 - `Lokasyon eşlemesi değişti: <KOD>` (warning): `sync_location_segments` kayıp segmenti yenisiyle
   değiştirdi; mesaj eski → yeni ID'yi, uzaklığı ve açı farkını yazar.
+- `Haftalık model yeniden eğitimi` (bilgi): lokasyon başına karar ve MAE'ler, süre, tepe bellek.
+- `Model yeniden eğitimi başarısız` (warning; 2. turda `retrain_failed` critical), `Model yeniden
+  eğitiminde lokasyon hatası` (warning), `Model yedeği B2'ye yüklenemedi` (warning; terfi yine olur,
+  yedek sonraki turda yeniden denenir).
 
 Açık alarmları görmek: `curl -s https://traffic.oguzhangokcekoca.com/api/v1/health` →
 `open_alerts`; ayrıntı için Redis'te `alert:state:*` anahtarları.
@@ -459,6 +465,7 @@ backups/YYYY-MM-DD/model_registry.parquet           metrics (JSONB) metin olarak
 backups/YYYY-MM-DD/calendar_overrides.parquet
 backups/YYYY-MM-DD/weather_data.parquet
 backups/YYYY-MM-DD/traffic_measurements.parquet     yalnız source='tkm_segment'
+backups/YYYY-MM-DD/archive_state.parquet            B2 arşivinin dizini (saat başına durum, sha256, satır sayısı)
 backups/YYYY-MM-DD/<dosya>.sha256, manifest.json    satır sayıları, sha256, boyut, alembic sürümü
 ```
 Yükleme tek `rclone copy`, doğrulama tek listeleme (her dosyada boyut + B2 SHA-1; arşivle aynı yol).
@@ -501,6 +508,104 @@ yedeğin `manifest.json`'unda ve job logunda (`backup_schema_metadata: {... "byt
 5. `docker compose up -d` (worker + api). Ham `segment_traffic` B2'de kalır; yedek tarihinden sonraki
    saatlik ölçümler için bin deposu `ingest-b2` ile (B2 indirme kotasına dikkat, "B2 hata sınıfları"),
    sonra `python -m src.scripts.backfill_location_measurements` (yukarıdaki "Canlı lokasyon verisi").
-6. Model dosyaları yedekte yok (`model_registry` yalnız kayıt ve `artifact_path`); dosyalar repo/imajla
-   gelir. `archive_state` yedekte yok: yeni DB'de arşivleyici yalnız yeni saatleri işler, B2'deki eski
-   saatler yerinde kalır.
+6. `archive_state` geri yüklenir (yalnız eksik saatler eklenir, var olan satıra dokunulmaz): geri yükleme
+   tatbikatı eski saatleri yeniden aday görür. Yedekte bitmemiş (`pending`/`failed`) görünen ve DB'de verisi
+   olmayan saatleri `recover_archive` ele alır: B2'de varsa `.sha256` ile doğrular, yoksa ve yerel kopya da
+   yoksa `lost` yapar (ilk turu yine yalnız rapor).
+7. Model dosyaları bu yedekte değil (`model_registry` yalnız kayıt, metrikler ve `artifact_path`). 1.0.0
+   (2025 dedektör) dosyaları imajla gelir; yeniden eğitilmiş sürümler B2'den: aşağıdaki "Lokasyon
+   modelleri → Model dosyalarını geri yükleme".
+
+## Lokasyon modelleri (yeniden eğitim, canlı doğruluk, rollback, geri yükleme)
+
+| Job | Zaman (UTC) | Ne yapar |
+|---|---|---|
+| `retrain_location_models` | Pazar 02:00 (zaman aşımı 1 sa) | Şampiyon/challenger yeniden eğitimi; özet Telegram'a. `RETRAIN_ENABLED=false` ile durur |
+| `compute_forecast_metrics` | her gün 05:15 | Son 7 yerel günün 1/6/24 sa tahminlerini gerçekleşen `tkm_segment` ölçümüyle karşılaştırır → `location_forecast_metrics`; `forecast_mae:<KOD>` alarmı |
+
+**Dosyalar ve registry.** Prod'da modeller kalıcı volume'de: `MODELS_DIR=/var/lib/traffic-archive/models`
+(worker yazar, api salt okunur bağlar; compose sabitler). Düzen
+`<MODELS_DIR>/lightgbm/lightgbm_<KOD>_<sürüm>.lgbm.joblib` + `_features.joblib` + iki `.sha256` eşi.
+Sürüm adı eğitim anının UTC saati: `YYYY.MM.DD.HHMM`. İmajdaki `models_saved/` 2025 dedektör modellerini
+(1.0.0) taşır ve hiç silinmez. Aktif sürüm `model_registry.is_active` (lokasyon başına tek aktif satır;
+`uq_model_registry_one_active`). Worker ve api her tahminde aktif sürümü okur; dosya değiştiyse modeli
+yeniden yükler (logda `[KOD] model sürümü değişti: … → …`), restart gerekmez. Registry'de aktif satır
+yoksa ilk kökteki en yeni dosya kullanılır (boş volume → imajdaki 1.0.0). Registry'deki sürümün dosyası
+yoksa en yeni dosyaya düşülür ve error loglanır.
+
+**Haftalık tur (`src/services/retrain.py`):**
+1. Derin geçmiş: `RETRAIN_HISTORY_START`'tan (2026-04-26) bugüne eksik saatler `backfill_missing` ile,
+   sırasıyla `segment_traffic_15m` → bin deposu (sınırsız) → yerel arşiv (2 gün) → B2 (tur başına
+   `RETRAIN_B2_DAYS_PER_RUN`, varsayılan 2 gün; `0` B2'yi kapatır). Saatlik backfill'le aynı
+   `backfill:b2_tried:<gün>` işareti; saatlik job'un 10 günlük penceresi dışındaki gün 120 gün yeniden
+   denenmez. Nisan–Temmuz geçmişi için bin deposunu Pi dışında üretip kopyalamak (yukarıda "Bin
+   deposunu Pi dışında üretip kopyalama") B2 kotasını yemez; ilk turda bin deposundan yazılır.
+2. Registry'de satırı olmayan lokasyonun imajdaki 1.0.0 modeli şampiyon olarak kaydedilir
+   (`metrics.source = detector-2025`, `trained_at` = 2025 verisinin sonu); aktif satır yoksa aktif olur.
+3. Yön kapısı: son 28 günün `tkm_segment` ölçümlerinin hafta içi profili, 2025 dedektör profiline
+   (`src/services/reference/detector_profiles_2025.json`) karşı düz ve takaslı karşılaştırılır
+   (`check_mapping_direction` ile aynı ölçüt). Takas şüphesi olan çiftte challenger terfi etmez.
+4. Lokasyon başına: en az 20 saati ölçülmüş yerel gün sayısı < `RETRAIN_MIN_HISTORY_DAYS` (28) →
+   "atlandı (geçmiş X/28 gün)". Backtest penceresi son `RETRAIN_BACKTEST_DAYS` (14) gün; canlıdaki gibi
+   özyinelemeli 1 sa ve 24 sa MAE (başlangıç saati c, son gerçek ölçüm c-1, hava arşivden). İki challenger:
+   **(a)** backtest öncesi son `RETRAIN_RECENT_DAYS` (90) gün, **(b)** `RETRAIN_HISTORY_START`'tan beri
+   tüm geçmiş (yalnız (a)'dan fazla örnek getiriyorsa). Skoru (1 sa + 24 sa MAE ortalaması) düşük olan
+   seçilir. Eğitim örneği kuralı: hedef saat ölçülmüş, altı lag'in hepsi var, iki rolling penceresinde
+   saatlerin ≥ %75'i ölçülmüş. İnterpolasyon yok; rolling'deki eksik saat canlıdaki gibi mevsimsel
+   ortalamayla girer. Kurtarılmış kısa günler ve kopuk lag'li saatler bu yüzden örnek olmaz.
+5. **Terfi:** challenger skoru şampiyonunkinden ≥ `RETRAIN_MIN_IMPROVEMENT` (%2) iyi **ve** 1 sa ile 24 sa
+   MAE'si mevsimsel profilden (backtest öncesi (a) dilimindeki yerel saat × gün ortalaması) düşük **ve**
+   yön kapısı temiz. Terfi eden varyant backtest penceresi dahil tüm diliminde yeniden eğitilir,
+   `MODELS_DIR`'e yazılır, registry'de aktif olur.
+6. Sürüm sınırı: lokasyon başına en yeni `RETRAIN_KEEP_VERSIONS` (3) TKM sürümü + aktif sürüm kalır;
+   eskilerin registry satırı ve volume'deki dosyaları silinir (B2 yedeği kalır). detector-2025 satırı
+   sayılmaz, silinmez.
+7. B2 yedeği: terfi eden sürümün 4 dosyası `<ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/`'e klasör
+   kopyasıyla yüklenir, listelemeden boyut + B2 SHA-1 ile doğrulanır (tek nesneye dokunulmaz, BTK).
+   Doğrulanınca `model_registry.backup_verified_at` dolar. Başarısızsa terfi yine olur, warning gider
+   ve her tur `backup_verified_at` boş TKM sürümleri yeniden denenir. `ARCHIVE_ENABLED=false` iken atlanır.
+
+Özet Telegram'da (lokasyon başına karar, challenger/şampiyon/profil MAE'leri, süre, tepe bellek); tam
+rapor Redis `retrain:last_report` (60 gün). Tur başarısızsa (genel hata ya da tüm lokasyonlar hata)
+warning, 2 tur üst üste `retrain_failed` critical (`retrain:fail_streak`).
+
+**Elle koşma** (worker container'ında; önce dry-run: DB'ye, model dizinine ve B2'ye yazmaz (yalnız hava önbelleği, SEGFC_TMP_DIR), karar ve MAE'leri raporlar):
+```bash
+docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.retrain_models --dry-run --no-backfill --report /var/lib/traffic-archive/tmp/retrain_dry.json
+docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.retrain_models --notify   # gerçek tur
+# tek lokasyon: --codes KUMKAPI,KUMKAPI_DONUS     tek lokasyonu elle eğitip pasif kaydetmek: python -m src.scripts.train_model --location KUMKAPI
+```
+
+**Rollback** (registry'de aktif sürümü değiştirir; bir sonraki tahmin turunda, her saat :07, kullanılır):
+```bash
+docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.rollback_model --location KUMKAPI --list
+docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.rollback_model --location KUMKAPI          # aktiften bir önceki
+docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.rollback_model --location KUMKAPI --to 1.0.0
+```
+Dosyası olmayan sürüme dönülmez ("dosyası MODELS_DIR'de ve imajda yok"): önce aşağıdaki gibi B2'den geri
+yükle. Rollback'ten sonraki Pazar turu, challenger yine kuralları geçerse yeni bir sürümü terfi ettirebilir;
+kalıcı durdurmak için `RETRAIN_ENABLED=false`.
+
+**Model dosyalarını geri yükleme** (yeni disk / volume kaybı; önce "Tablo yedeği" ile `model_registry`):
+```bash
+# 1) registry: hangi sürümler vardı, hangisi aktifti (yalnız eksik satırlar eklenir)
+docker compose -f docker-compose.prod.yml run --rm worker python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --tables model_registry
+docker compose -f docker-compose.prod.yml run --rm worker python -m src.scripts.rollback_model --location KUMKAPI --list   # "dosya YOK" olanlar
+# 2) aktif sürümün dosyaları, indirme remote'undan klasör kopyasıyla volume'e
+docker compose -f docker-compose.prod.yml run --rm worker rclone copy b2s3:traffic-archive/models/KUMKAPI/2026.12.20.0200 /var/lib/traffic-archive/models/lightgbm/
+# 3) sha256 doğrula (her dosya için "OK")
+docker compose -f docker-compose.prod.yml run --rm worker sh -c 'cd /var/lib/traffic-archive/models/lightgbm && sha256sum -c lightgbm_KUMKAPI_2026.12.20.0200*.sha256'
+```
+B2'de hangi sürümler var: `rclone lsf -R b2s3:traffic-archive/models/`. Dosyası geri gelmeyen aktif
+sürüm için `rollback_model --to 1.0.0` (imajdaki model) yeter; restart gerekmez.
+
+**Canlı doğruluk.** `location_forecast_metrics(date, location_id, horizon_hours, model_version, n, mae_kmh)`:
+gün = hedef saatin yerel günü; her (lokasyon, hedef saat, ufuk) için en son üretilmiş, degraded olmayan
+(güven > 0.3) tahmin. Job son 7 günü her gün yeniden yazar (geç gelen backfill ölçümleri de girer).
+Günlük özet dünkü 1/6/24 sa MAE'lerini ve son Kartal/Kumkapı yön takası kontrolünü (canlı 24 sa MAE g/d,
+takaslı MAE, dedektör profili Δr ve kararın dayanağı) yazar.
+```sql
+SELECT f.date, l.code, f.horizon_hours, f.model_version, f.n, round(f.mae_kmh::numeric, 2)
+FROM location_forecast_metrics f JOIN traffic_locations l ON l.id = f.location_id
+WHERE f.date > current_date - 14 ORDER BY 1 DESC, 2, 3;
+```

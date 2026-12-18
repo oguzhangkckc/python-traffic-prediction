@@ -5,6 +5,7 @@ Tüm ayarlar .env dosyasından veya ortam değişkenlerinden okunur.
 
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 import shlex
@@ -276,6 +277,24 @@ class LocationGuardSettings(BaseSettings):
     max_remaps: int = Field(default=3, ge=0)
 
 
+class RetrainSettings(BaseSettings):
+    """retrain_location_models (Faz 5): haftalık lokasyon modeli yeniden eğitimi."""
+
+    model_config = SettingsConfigDict(env_prefix="RETRAIN_", env_file=".env", extra="ignore")
+
+    enabled: bool = True
+    # TKM arşivinin başı; daha eski gün eğitim verisine girmez
+    history_start: date = date(2026, 4, 26)
+    min_history_days: int = Field(default=28, ge=1)
+    backtest_days: int = Field(default=14, ge=1)
+    # (a) varyantı: backtest öncesi bu kadar gün; (b): history_start'tan beri tüm geçmiş
+    recent_days: int = Field(default=90, ge=7)
+    min_improvement: float = Field(default=0.02, ge=0.0, lt=1.0)
+    min_samples: int = Field(default=168, ge=24)
+    keep_versions: int = Field(default=3, ge=1)
+    b2_days_per_run: int = Field(default=2, ge=0)
+
+
 class Settings:
     """
     Tek nokta config erişimi — tüm alt konfigürasyonları birleştirir.
@@ -295,6 +314,7 @@ class Settings:
         self.notify = NotifySettings()
         self.monitor = MonitorSettings()
         self.location_guard = LocationGuardSettings()
+        self.retrain = RetrainSettings()
 
 
 @lru_cache
