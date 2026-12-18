@@ -281,6 +281,7 @@ class LocationForecastMetricDB(Base):
     )
     horizon_hours: Mapped[int] = mapped_column(Integer, primary_key=True)
     model_version: Mapped[str] = mapped_column(String(50), primary_key=True)
+    model_name: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)   # lightgbm | profile (0021)
     n: Mapped[int] = mapped_column(Integer, nullable=False)
     mae_kmh: Mapped[float] = mapped_column(Float, nullable=False)
     computed_at: Mapped[datetime] = mapped_column(

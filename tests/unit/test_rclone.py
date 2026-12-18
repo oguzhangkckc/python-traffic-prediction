@@ -95,6 +95,31 @@ def test_list_files_raises_on_real_errors(tmp_path):
     assert exc.value.returncode not in (0, rclone.EXIT_DIR_NOT_FOUND)
 
 
+@needs_rclone
+def test_list_paths_lists_files_without_hashes_with_fast_list(tmp_path, monkeypatch):
+    remote = tmp_path / "remote" / "day=13"
+    for h in (11, 12):
+        (remote / f"hour={h}").mkdir(parents=True)
+        (remote / f"hour={h}" / f"segment_traffic_2026-11-13_{h}.parquet").write_bytes(b"x")
+    (remote / "hour=11" / "manifest.json").write_text("{}")
+    settings = _settings(tmp_path)
+    seen = []
+    real_run = rclone.subprocess.run
+
+    def spy(cmd, **kwargs):
+        seen.append(cmd)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(rclone.subprocess, "run", spy)
+    assert sorted(rclone.list_paths(settings, str(remote))) == [
+        "hour=11/manifest.json", "hour=11/segment_traffic_2026-11-13_11.parquet",
+        "hour=12/segment_traffic_2026-11-13_12.parquet"]
+    assert "--fast-list" in seen[0] and "--hash" not in seen[0]
+    assert rclone.list_paths(settings, str(tmp_path / "yok")) == []
+    with pytest.raises(rclone.RcloneError):
+        rclone.list_paths(settings, "tanimsiz:bucket/segment_traffic")
+
+
 def test_list_files_timeout_is_an_error(tmp_path, monkeypatch):
     def slow(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="rclone", timeout=kwargs["timeout"])

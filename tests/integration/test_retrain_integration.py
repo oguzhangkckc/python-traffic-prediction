@@ -1,6 +1,7 @@
-"""Faz 5 gerçek dev DB ile (pytest -m integration): model_registry, yeniden eğitim akışı, tahmin metrikleri.
+"""Faz 5/5b gerçek dev DB ile (pytest -m integration): model_registry, yeniden eğitim akışı (profil türü dahil),
+tahmin metrikleri.
 
-Gereken: docker/docker-compose.dev.yml timescaledb (5433), migration 0020. Yazmalar tek transaction'da yapılıp
+Gereken: docker/docker-compose.dev.yml timescaledb (5433), migration 0021. Yazmalar tek transaction'da yapılıp
 geri alınır; sentetik lokasyon ZZ_FAZ5 ve 2020 tarihleri gerçek veriyle çakışmaz.
 """
 
@@ -19,7 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from config.settings import get_settings
 from src.data.repositories.model_registry_repository import ModelRegistryRepository
+from src.models.profile_model import ProfileTrafficModel
 from src.services import forecast_metrics as fm
+from src.services import model_loader
 from src.services import model_store as ms
 from src.services import retrain as rt
 
@@ -41,12 +44,12 @@ async def session_factory():
     trans = await conn.begin()
     if not await conn.scalar(text(
         "SELECT count(*) FROM information_schema.columns "
-        "WHERE table_name = 'model_registry' AND column_name = 'backup_verified_at'"
+        "WHERE table_name = 'location_forecast_metrics' AND column_name = 'model_name'"
     )):
         await trans.rollback()
         await conn.close()
         await engine.dispose()
-        pytest.skip("model_registry.backup_verified_at yok — önce python -m src.scripts.migrate")
+        pytest.skip("location_forecast_metrics.model_name yok (0021) — önce python -m src.scripts.migrate")
     factory = async_sessionmaker(bind=conn, class_=AsyncSession, expire_on_commit=False,
                                  join_transaction_mode="create_savepoint")
     try:
@@ -92,13 +95,15 @@ async def test_registry_one_active_and_pending_backups(session_factory):
         await repo.register(loc_id, CODE, "1.0.0", {"source": ms.SOURCE_DETECTOR},
                             trained_at=datetime(2020, 1, 1, tzinfo=UTC))
         assert await repo.activate(loc_id, "1.0.0")
-        await repo.register(loc_id, CODE, "2020.02.01.0200", {"source": ms.SOURCE_TKM},
+        await repo.register(loc_id, CODE, "2020.02.01.0200",
+                            {"source": ms.SOURCE_TKM, "champion": {"mae1": float("nan"), "n1": 0}},
                             trained_at=datetime(2020, 2, 1, tzinfo=UTC))
         assert await repo.activate(loc_id, "2020.02.01.0200")
         await session.commit()
 
         versions = await repo.versions(loc_id)
         assert [(v.version, v.is_active) for v in versions] == [("2020.02.01.0200", True), ("1.0.0", False)]
+        assert versions[0].metrics["champion"] == {"mae1": None, "n1": 0}     # jsonb NaN kabul etmez
         assert (await repo.active_by_location())[loc_id] == ms.ActiveModel("2020.02.01.0200", ms.SOURCE_TKM)
         artifact = await session.scalar(text(
             "SELECT artifact_path FROM model_registry WHERE location_id = :l AND version = '2020.02.01.0200'"
@@ -164,8 +169,9 @@ def _no_weather(lat, lon, start, end, cache_dir):
 
 async def test_run_retrain_promotes_registers_backs_up_and_prunes(session_factory, tmp_path):
     loc_id = await _location(session_factory)
-    truth = _truth(45)
-    await _measurements(session_factory, loc_id, truth)
+    truth = _truth(66)
+    first_end = START + timedelta(days=45)
+    await _measurements(session_factory, loc_id, truth[truth.index < first_end])
     models_dir = tmp_path / "models"
     uploads = []
     champions = []
@@ -198,17 +204,78 @@ async def test_run_retrain_promotes_registers_backs_up_and_prunes(session_factor
         (v,) = await repo.versions(loc_id)
         assert v.is_active and v.source == ms.SOURCE_TKM and v.backup_verified_at is not None
         assert v.metrics["backtest"]["mae1"] < 0.01 and v.metrics["champion"]["mae1"] == pytest.approx(6.0)
-        assert v.metrics["train_samples"] > 0 and v.metrics["variant"] == "a"
+        assert v.metrics["train_samples"] > 0 and v.metrics["variant"] == "a" and v.metrics["kind"] == "lightgbm"
+        assert v.kind is None and v.train_to == "2020-02-15T00:00:00+00:00"
 
     for week in range(1, 4):
+        lo = first_end + timedelta(days=7 * (week - 1))
+        await _measurements(session_factory, loc_id, truth[(truth.index >= lo) & (truth.index < lo + timedelta(days=7))])
         report = await once(now + timedelta(days=7 * week))
-        assert report.results[0].status == rt.PROMOTED, report.results[0].line()
+        result = report.results[0]
+        assert result.status == rt.PROMOTED, result.line()
+        # şampiyon önceki turun modeli: yalnız onun train_to'sundan sonraki 7 gün karara girer
+        assert result.evaluation["decision_days"] == pytest.approx(7.0) and result.evaluation["leak_free"]
+        assert result.evaluation["decision_origins"] < result.evaluation["origins"]
     assert report.pruned == ["ZZ_FAZ5@2020.02.15.0200"]
-    assert champions[-1] == ms.ActiveModel("2020.02.29.0200", ms.SOURCE_TKM)
+    assert champions[-1] == ms.ActiveModel("2020.02.29.0200", ms.SOURCE_TKM, None, "2020-02-29T00:00:00+00:00")
     async with session_factory() as session:
         versions = await ModelRegistryRepository(session, "lightgbm").versions(loc_id)
     assert [v.version for v in versions] == ["2020.03.07.0200", "2020.02.29.0200", "2020.02.22.0200"]
     assert ms.version_files(models_dir, "lightgbm", CODE, "2020.02.15.0200") == []
+
+
+async def test_profile_promoted_served_by_loader_and_judged_leak_free_next_week(session_factory, tmp_path,
+                                                                               monkeypatch):
+    loc_id = await _location(session_factory)
+    truth = _truth(52)
+    first_end = START + timedelta(days=45)
+    await _measurements(session_factory, loc_id, truth[truth.index < first_end])
+    models_dir = tmp_path / "models"
+    settings = _settings(models_dir, tmp_path)
+    monkeypatch.setattr(model_loader, "get_settings", lambda: settings)
+    model_loader.clear_cache()
+    uploads = []
+
+    async def backup(files, remote_dir, archive):
+        uploads.append(sorted(f.name for f in files))
+        return []
+
+    def detector(code, active):
+        return Oracle(truth, bias=40.0), rt.fit_state(truth)
+
+    report = await rt.run_retrain(session_factory, settings, datetime(2020, 2, 15, 2, tzinfo=UTC), codes=[CODE],
+                                  fetch=_no_weather, make_model=lambda: Oracle(truth, bias=30.0),
+                                  load_champion=detector, backup=backup)
+    (result,) = report.results
+    assert result.status == rt.PROMOTED and result.evaluation["winner"] == "profile", result.line()
+    assert "→ profil" in result.line() and "B2 yedeği doğrulandı" in result.line()
+    assert uploads == [["lightgbm_ZZ_FAZ5_2020.02.15.0200.profile.joblib",
+                        "lightgbm_ZZ_FAZ5_2020.02.15.0200.profile.joblib.sha256",
+                        "lightgbm_ZZ_FAZ5_2020.02.15.0200_features.joblib",
+                        "lightgbm_ZZ_FAZ5_2020.02.15.0200_features.joblib.sha256"]]
+    async with session_factory() as session:
+        repo = ModelRegistryRepository(session, "lightgbm")
+        (v,) = await repo.versions(loc_id)
+        active = (await repo.active_by_location())[loc_id]
+        artifact = await session.scalar(text(
+            "SELECT artifact_path FROM model_registry WHERE location_id = :l"), {"l": loc_id})
+    assert v.kind == ms.KIND_PROFILE and v.metrics["variant"] is None and v.metrics["train_samples"] > 0
+    assert artifact == "lightgbm/lightgbm_ZZ_FAZ5_2020.02.15.0200.profile.joblib"
+    assert active.is_profile and active.train_to == "2020-02-15T00:00:00+00:00"
+    model, fe = model_loader.load_model_for_location(CODE, active)
+    assert isinstance(model, ProfileTrafficModel) and model.version == "2020.02.15.0200"
+    assert model.info["train_to"] == "2020-02-15T00:00:00+00:00"
+
+    # bir hafta sonra şampiyon gerçek yükleyiciden gelen profil; yalnız train_to sonrası değerlendirilir
+    await _measurements(session_factory, loc_id, truth[truth.index >= first_end])
+    report = await rt.run_retrain(session_factory, settings, datetime(2020, 2, 22, 2, tzinfo=UTC), codes=[CODE],
+                                  fetch=_no_weather, make_model=lambda: Oracle(truth, bias=30.0), backup=backup)
+    (result,) = report.results
+    ev = result.evaluation
+    assert result.champion_version == "2020.02.15.0200" and ev["champion_kind"] == ms.KIND_PROFILE
+    assert ev["eval_from"] == "2020-02-15T00:00:00+00:00" and ev["decision_days"] == pytest.approx(7.0)
+    assert "şampiyon[profil]" in result.line()
+    model_loader.clear_cache()
 
 
 async def test_dry_run_writes_nothing(session_factory, tmp_path):
@@ -259,11 +326,13 @@ async def test_forecast_metrics_latest_non_degraded_prediction(session_factory):
         # daha eski üretim (farklı hata) ve degraded tahmin sayılmaz
         preds.append({"c": t - timedelta(hours=2), "t": t, "h": 1, "p": v + 30.0, "conf": 0.85, "ver": "v1"})
         preds.append({"c": t - timedelta(minutes=30), "t": t, "h": 1, "p": v + 50.0, "conf": 0.3, "ver": "v2"})
+    for p in preds:
+        p["name"] = "profile" if p["ver"] == "v2" else "lightgbm"
     async with session_factory() as session:
         await session.execute(text(
             "INSERT INTO predictions (created_at, target_time, location_id, horizon_hours, predicted_speed, "
             "density_index, confidence, model_name, model_version) "
-            "VALUES (:c, :t, :l, :h, :p, 0.5, :conf, 'lightgbm', :ver)"
+            "VALUES (:c, :t, :l, :h, :p, 0.5, :conf, :name, :ver)"
         ), [{**p, "l": loc_id} for p in preds])
         await session.commit()
 
@@ -273,14 +342,14 @@ async def test_forecast_metrics_latest_non_degraded_prediction(session_factory):
         await session.commit()
         assert out["to"] == "2020-03-10" and out["rows"] == 3
         rows = (await session.execute(text(
-            "SELECT horizon_hours, model_version, n, mae_kmh FROM location_forecast_metrics "
+            "SELECT horizon_hours, model_version, model_name, n, mae_kmh FROM location_forecast_metrics "
             "WHERE location_id = :l ORDER BY horizon_hours"
         ), {"l": loc_id})).all()
-        assert [(r.horizon_hours, r.model_version, r.n, round(r.mae_kmh, 6)) for r in rows] == [
-            (1, "v2", 24, 2.0), (6, "v2", 24, 4.0), (24, "v2", 24, 8.0)]
+        assert [(r.horizon_hours, r.model_version, r.model_name, r.n, round(r.mae_kmh, 6)) for r in rows] == [
+            (1, "v2", "profile", 24, 2.0), (6, "v2", "profile", 24, 4.0), (24, "v2", "profile", 24, 8.0)]
         again = await fm.compute_metrics(session, now)               # idempotent
         assert again["rows"] == 3 and again["removed"] == 0
         lines = await fm.summary_lines(session, day)
-        assert f"  • {CODE} 2.0/4.0/8.0 (n 24)" in lines
+        assert f"  • {CODE} 2.0/4.0/8.0 (n 24, profile)" in lines
         stats = [s for s in await fm.window_stats(session, day) if s.code == CODE]
         assert {(s.horizon, s.n_recent, s.n_base) for s in stats} == {(1, 24, 0), (6, 24, 0), (24, 24, 0)}

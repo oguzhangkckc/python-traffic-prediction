@@ -150,6 +150,23 @@ def cat_file(settings: Any, remote_path: str, *, timeout: float = 30) -> bytes:
     return proc.stdout
 
 
+def list_paths(settings: Any, remote_dir: str, *, timeout: float = 60) -> list[str]:
+    """remote_dir altındaki dosya yolları, hash'siz ve --fast-list'le (S3/B2'de 1000 nesne başına tek Class C
+    çağrısı; klasör klasör gezmez). Dizin yoksa boş liste, başka hata RcloneError."""
+    cmd = rclone_base(settings) + ["lsf", "-R", "--files-only", "--fast-list", remote_dir]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RcloneError(f"rclone lsf zaman aşımı ({timeout:.0f} sn): {remote_dir}") from exc
+    if proc.returncode == EXIT_DIR_NOT_FOUND:
+        return []
+    if proc.returncode != 0:
+        raise RcloneError(
+            f"rclone lsf başarısız (exit {proc.returncode}): {_failure(proc.stderr)}", proc.returncode, proc.stderr
+        )
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
 def list_top_dirs(settings: Any, remote: str, *, timeout: float = 30) -> list[str]:
     """Remote kökündeki klasörler (hafif listeleme: tek API çağrısı)."""
     cmd = rclone_base(settings) + ["lsf", "--dirs-only", "--max-depth", "1", remote]

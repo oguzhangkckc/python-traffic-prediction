@@ -1,4 +1,5 @@
-"""Şampiyon/challenger backtest'i (Faz 5.3): canlıdaki özyinelemeli tahminin vektörel kopyası ve terfi kuralı.
+"""Şampiyon/challenger/profil backtest'i (Faz 5.3, 5b): canlıdaki özyinelemeli tahminin vektörel kopyası ve
+en iyi tahminci kuralı (decide_best).
 
 Canlı (PredictionService, saat c'nin :07'si): geçmiş = [c-168, c-1] ölçümleri, ilk adım c (son gerçek c-1),
 ufuk h'nin hedefi c+h; her adımın tahmini max(0, ŷ) olarak geçmişe eklenir, eksik geçmiş saati modelin
@@ -49,6 +50,9 @@ class Window:
     @property
     def size(self) -> int:
         return len(self.positions)
+
+    def subset(self, keep: np.ndarray) -> Window:
+        return Window(self.positions[keep], {h: a[keep] for h, a in self.actual.items()})
 
 
 def backtest_window(speed: pd.Series, lo: pd.Timestamp, hi: pd.Timestamp) -> Window:
@@ -109,38 +113,52 @@ def score(forecast: np.ndarray, window: Window) -> Scores:
     return Scores(mae1, mae24, n1, n24)
 
 
-def profile_forecast(profile: TrafficFeatureEngineer, calendar: Calendar, window: Window) -> np.ndarray:
-    """Mevsimsel profil: hedef saatin (yerel saat, gün) ortalaması; yalnız skorlanan adımlar dolu."""
-    table = seasonal_table(profile)
-    out = np.full((window.size, STEPS), np.nan)
-    for h in SCORE_HORIZONS:
-        at = window.positions + h
-        out[:, h] = table[calendar.hour[at], calendar.dow[at]]
-    return out
+CHAMPION, CHALLENGER, PROFILE = "champion", "challenger", "profile"
+LABELS = {CHAMPION: "şampiyon", CHALLENGER: "challenger", PROFILE: "profil"}
+_ORDER = (CHAMPION, CHALLENGER, PROFILE)
 
 
 @dataclass(frozen=True)
 class Decision:
-    promote: bool
+    winner: str | None      # canlıya alınacak yeni aday (challenger | profile); None → şampiyon kalır
     reason: str
 
+    @property
+    def promote(self) -> bool:
+        return self.winner is not None
 
-def decide(challenger: Scores, champion: Scores | None, profile: Scores, min_improvement: float,
-           swap_suspect: bool = False) -> Decision:
-    """Terfi: şampiyondan ≥ min_improvement iyi (1 ve 24 sa MAE ortalaması) VE iki ufukta da profilden iyi;
-    takas şüphesi olan çiftte hiçbir zaman."""
+
+def _fmt(s: Scores) -> str:
+    return f"{s.score:.2f} ({s.mae1:.2f}/{s.mae24:.2f})"
+
+
+def decide_best(candidates: dict[str, Scores | None], min_improvement: float, *, swap_suspect: bool = False,
+                leak_free: bool = True) -> Decision:
+    """Adaylar {champion, challenger, profile} aynı başlangıç saatlerinde skorlanmış olmalı. En düşük skor
+    kazanır; şampiyon dışındaki kazanan, skoru ölçülebilen HER adaydan (şampiyon ve profil dahil) en az
+    min_improvement iyi değilse şampiyon kalır. Şampiyon yoksa ya da ölçülemiyorsa en düşük skorlu aday
+    alınır (kalacak bir şampiyon yok)."""
     if swap_suspect:
-        return Decision(False, "yön takası şüphesi (dedektör profili) — terfi yok")
-    if not (np.isfinite(challenger.mae1) and np.isfinite(challenger.mae24)):
-        return Decision(False, "backtest'te ölçülebilir hedef yok")
-    if not (challenger.mae1 < profile.mae1 and challenger.mae24 < profile.mae24):
-        return Decision(False, f"mevsimsel profilden iyi değil (1 sa {challenger.mae1:.2f} / {profile.mae1:.2f}, "
-                               f"24 sa {challenger.mae24:.2f} / {profile.mae24:.2f})")
-    if champion is not None and np.isfinite(champion.score):
-        gain = 1 - challenger.score / champion.score if champion.score > 0 else 0.0
-        if challenger.score > (1 - min_improvement) * champion.score or champion.score <= 0:
-            return Decision(False, f"şampiyondan yeterince iyi değil (skor {challenger.score:.2f} / "
-                                   f"{champion.score:.2f}, kazanç %{gain * 100:.1f} < %{min_improvement * 100:.0f})")
-        return Decision(True, f"şampiyondan %{gain * 100:.1f} iyi (skor {challenger.score:.2f} / "
-                              f"{champion.score:.2f}) ve profilden iyi")
-    return Decision(True, "şampiyon değerlendirilemedi; profilden iyi")
+        return Decision(None, "yön takası şüphesi (dedektör profili) — yeni aday terfi etmez")
+    if not leak_free:
+        return Decision(None, "şampiyon sızıntısız değerlendirilemedi")
+    finite = {k: s for k, s in candidates.items() if s is not None and np.isfinite(s.score)}
+    if not finite:
+        return Decision(None, "backtest'te ölçülebilir hedef yok")
+    best = min(finite, key=lambda k: (finite[k].score, _ORDER.index(k) if k in _ORDER else len(_ORDER)))
+    if best == CHAMPION:
+        return Decision(None, f"şampiyon en iyi (skor {_fmt(finite[best])})")
+    win = finite[best]
+    if CHAMPION not in finite:
+        return Decision(best, f"şampiyon ölçülemedi; en iyi {LABELS.get(best, best)} (skor {_fmt(win)})")
+    for k, other in sorted(finite.items(), key=lambda kv: kv[1].score):
+        if k == best:
+            continue
+        gain = 1 - win.score / other.score if other.score > 0 else 0.0
+        if other.score <= 0 or win.score > (1 - min_improvement) * other.score:
+            return Decision(None, f"en iyi {LABELS.get(best, best)} ({_fmt(win)}) ama {LABELS.get(k, k)}'den "
+                                  f"yeterince iyi değil ({_fmt(other)}, kazanç %{gain * 100:.1f} < "
+                                  f"%{min_improvement * 100:.0f})")
+    others = ", ".join(f"{LABELS.get(k, k)} {_fmt(v)}" for k, v in finite.items() if k != best)
+    return Decision(best, f"{LABELS.get(best, best)} en iyi ve hepsinden ≥ %{min_improvement * 100:.0f} iyi "
+                          f"(skor {_fmt(win)}; {others})")

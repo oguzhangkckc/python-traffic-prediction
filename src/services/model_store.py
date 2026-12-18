@@ -3,6 +3,9 @@
 Düzen (iki kökte aynı):
     <kök>/<model>/<model>_<KOD>_<sürüm><uzantı>            ör. lightgbm/lightgbm_KUMKAPI_2026.12.20.0200.lgbm.joblib
     <kök>/<model>/<model>_<KOD>_<sürüm>_features.joblib
+<model> registry'deki aile adı (DEFAULT_MODEL). Mevsimsel profil sürümleri (Faz 5b, metrics.kind =
+profile) aynı ailede durur, yalnız uzantı farklı: <model>_<KOD>_<sürüm>.profile.joblib. Böylece lokasyon
+başına tek aktif satır kuralı (uq_model_registry_one_active) iki türü birlikte kapsar.
 Kökler, aranma sırasıyla: MODELS_DIR (prod'da kalıcı volume, retrain buraya yazar) → imajdaki models_saved/
 (2025 dedektör modelleri, sürüm 1.0.0). Yeni sürümlerin yanında sha256 eşleri (<dosya>.sha256) durur;
 B2 yedeği <ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/.
@@ -28,6 +31,7 @@ SOURCE_DETECTOR = "detector-2025"
 # İmajdaki 1.0.0 modellerinin eğitim verisinin sonu (2025-01-01 → 2025-11-30); registry sıralaması bununla
 DETECTOR_TRAINED_AT = datetime(2025, 12, 1, tzinfo=timezone.utc)
 SOURCE_TKM = "tkm_segment"
+KIND_PROFILE = "profile"
 FEATURES_SUFFIX = "_features.joblib"
 SIDECAR_SUFFIX = ".sha256"
 
@@ -37,6 +41,7 @@ _EXTENSIONS = {
     "xgboost": ".xgb.json",
     "random_forest": ".rf.joblib",
     "ensemble": "",
+    KIND_PROFILE: ".profile.joblib",
 }
 
 
@@ -44,22 +49,33 @@ _EXTENSIONS = {
 class ActiveModel:
     version: str
     source: str | None = None
+    kind: str | None = None          # None: ailenin modeli (lightgbm); "profile": mevsimsel profil
+    train_to: str | None = None      # TKM sürümlerinde eğitim verisinin (hariç) sonu, ISO
+
+    @property
+    def is_profile(self) -> bool:
+        return self.kind == KIND_PROFILE
 
 
 def extension(model_name: str) -> str:
     return _EXTENSIONS.get(model_name, ".joblib")
 
 
-def artifact_name(model_name: str, code: str, version: str) -> str:
-    return f"{model_name}_{code}_{version}{extension(model_name)}"
+def artifact_name(model_name: str, code: str, version: str, kind: str | None = None) -> str:
+    ext = extension(KIND_PROFILE) if kind == KIND_PROFILE else extension(model_name)
+    return f"{model_name}_{code}_{version}{ext}"
 
 
 def features_name(model_name: str, code: str, version: str) -> str:
     return f"{model_name}_{code}_{version}{FEATURES_SUFFIX}"
 
 
-def relative_artifact(model_name: str, code: str, version: str) -> str:
-    return f"{model_name}/{artifact_name(model_name, code, version)}"
+def relative_artifact(model_name: str, code: str, version: str, kind: str | None = None) -> str:
+    return f"{model_name}/{artifact_name(model_name, code, version, kind)}"
+
+
+def is_profile_artifact(path: Path) -> bool:
+    return path.name.endswith(extension(KIND_PROFILE))
 
 
 def model_roots(models_dir: str | Path) -> list[Path]:
@@ -70,10 +86,11 @@ def model_roots(models_dir: str | Path) -> list[Path]:
     return roots
 
 
-def version_of(file_name: str, model_name: str, code: str) -> str | None:
-    """`<model>_<KOD>_<sürüm><uzantı>` ise sürüm. Sürüm rakamla başlar: KUMKAPI, KUMKAPI_DONUS ile çakışmaz."""
+def version_of(file_name: str, model_name: str, code: str, kind: str | None = None) -> str | None:
+    """`<model>_<KOD>_<sürüm><uzantı>` ise sürüm. Sürüm rakamla başlar: KUMKAPI, KUMKAPI_DONUS ile çakışmaz.
+    kind verilmezse yalnız ailenin model dosyaları (en yeni dosyaya düşüş profil seçmez)."""
     base = Path(file_name).name
-    ext = extension(model_name)
+    ext = extension(KIND_PROFILE) if kind == KIND_PROFILE else extension(model_name)
     if base.endswith(FEATURES_SUFFIX) or base.endswith(SIDECAR_SUFFIX) or (ext and not base.endswith(ext)):
         return None
     stem = base[: len(base) - len(ext)] if ext else base
@@ -97,9 +114,9 @@ def versions_in(root: Path, model_name: str, code: str) -> dict[str, Path]:
     return found
 
 
-def find_version(roots: list[Path], model_name: str, code: str, version: str) -> Path | None:
+def find_version(roots: list[Path], model_name: str, code: str, version: str, kind: str | None = None) -> Path | None:
     for root in roots:
-        path = root / model_name / artifact_name(model_name, code, version)
+        path = root / model_name / artifact_name(model_name, code, version, kind)
         if path.is_file():
             return path
     return None
@@ -116,7 +133,7 @@ def latest_artifact(roots: list[Path], model_name: str, code: str) -> Path | Non
 
 def resolve_artifact(roots: list[Path], model_name: str, code: str, active: ActiveModel | None) -> Path | None:
     if active is not None:
-        path = find_version(roots, model_name, code, active.version)
+        path = find_version(roots, model_name, code, active.version, active.kind)
         if path is not None:
             return path
         logger.error("[%s] registry'deki aktif sürüm %s dosyası yok (%s); en yeni dosyaya düşülüyor",
@@ -125,7 +142,7 @@ def resolve_artifact(roots: list[Path], model_name: str, code: str, active: Acti
 
 
 def features_path_for(artifact: Path, model_name: str) -> Path:
-    ext = extension(model_name)
+    ext = extension(KIND_PROFILE) if is_profile_artifact(artifact) else extension(model_name)
     stem = artifact.name[: len(artifact.name) - len(ext)] if ext and artifact.name.endswith(ext) else artifact.stem
     return artifact.with_name(stem + FEATURES_SUFFIX)
 
@@ -134,22 +151,27 @@ def new_version(now: datetime) -> str:
     return now.strftime("%Y.%m.%d.%H%M")
 
 
-def save_version(model: Any, feature_engineer: Any, models_dir: str | Path, code: str, version: str) -> list[Path]:
-    """Model + özellik durumu + iki sha256 eşi; dönüş: yazılan dört dosya."""
+def save_version(model: Any, feature_engineer: Any, models_dir: str | Path, code: str, version: str,
+                 family: str | None = None, kind: str | None = None) -> list[Path]:
+    """Model + özellik durumu + iki sha256 eşi; dönüş: yazılan dört dosya. family: aile klasörü ve dosya
+    önekinin adı (varsayılan model.name); kind=profile profil uzantısını seçer."""
     from src.scripts.archive.checksum import write_sha256_sidecar
 
-    model_dir = Path(models_dir) / model.name
+    family = family or model.name
+    model_dir = Path(models_dir) / family
     model_dir.mkdir(parents=True, exist_ok=True)
-    artifact = model_dir / artifact_name(model.name, code, version)
-    features = model_dir / features_name(model.name, code, version)
+    artifact = model_dir / artifact_name(family, code, version, kind)
+    features = model_dir / features_name(family, code, version)
     model.save(str(artifact))
     feature_engineer.save_state(str(features))
     return [artifact, features, write_sha256_sidecar(artifact), write_sha256_sidecar(features)]
 
 
 def version_files(models_dir: str | Path, model_name: str, code: str, version: str) -> list[Path]:
+    """Sürümün dosyaları, türünden bağımsız (model ya da profil artefaktı + özellik durumu + eşleri)."""
     model_dir = Path(models_dir) / model_name
-    names = [artifact_name(model_name, code, version), features_name(model_name, code, version)]
+    names = [artifact_name(model_name, code, version), artifact_name(model_name, code, version, KIND_PROFILE),
+             features_name(model_name, code, version)]
     paths = [model_dir / n for n in names] + [model_dir / (n + SIDECAR_SUFFIX) for n in names]
     return [p for p in paths if p.is_file()]
 
