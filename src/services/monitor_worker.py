@@ -1,7 +1,7 @@
 """İzleme job'ları.
 
-monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv, B2 erişimi (6 saatte bir),
-                  disk, tahmin tazeliği, lokasyon ölçüm yaşı (degraded tahmin), takvim paketi,
+monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv, B2 erişimi (6 saatte bir;
+                  yetki/kota/ağ sınıfına göre), geri yükleme tatbikatı tazeliği, disk, tahmin tazeliği, lokasyon ölçüm yaşı (degraded tahmin), takvim paketi,
                   sır son kullanma tarihleri → alarm + health durumu
                   + dış ölü adam anahtarı (HEALTHCHECK_PING_URL) ping'i
 daily_summary   — her gün 06:00 UTC (09:00 İstanbul): tek mesajlık günlük özet
@@ -35,6 +35,7 @@ from src.services.monitor_checks import (
     check_job_heartbeat,
     check_predictions,
     check_predictions_degraded,
+    check_restore_drill,
     check_secret_expiry,
     check_tkm_frozen,
     check_tkm_schema,
@@ -160,11 +161,24 @@ async def latest_archived_hour() -> datetime | None:
     )
 
 
-async def probe_b2_access(archive_settings: Any, latest_hour: datetime | None, now: datetime) -> dict[str, Any]:
-    """Yükleme remote'unda kök listeleme + indirme remote'undan en son saatlik manifest.json."""
+async def probe_b2_access(
+    archive_settings: Any, latest_hour: datetime | None, now: datetime, previous: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Yükleme remote'unda kök listeleme + indirme remote'undan en son saatlik manifest.json.
+
+    Hatalar sınıflanır (upload_kind / download_kind); kota sürüyorsa ilk görüldüğü an (quota_since)
+    önceki sonuçtan taşınır.
+    """
     import asyncio
 
-    from src.infrastructure.rclone import cat_file, download_remote, list_top_dirs
+    from src.infrastructure.rclone import (
+        QUOTA,
+        cat_file,
+        classify_exception,
+        classify_failure,
+        download_remote,
+        list_top_dirs,
+    )
     from src.scripts.archive.config import remote_dir_for
 
     probe: dict[str, Any] = {
@@ -180,15 +194,21 @@ async def probe_b2_access(archive_settings: Any, latest_hour: datetime | None, n
         )
     except Exception as exc:
         probe["upload_error"] = str(exc)[:300]
-    if latest_hour is None:
+        probe["upload_kind"] = classify_exception(exc, listing_ok=False)
+    if latest_hour is not None:
+        hour_dir = remote_dir_for(probe["download_remote"], ARCHIVE_TABLE, latest_hour)
+        probe["download_path"] = f"{hour_dir}/manifest.json"
+        try:
+            await asyncio.to_thread(
+                cat_file, archive_settings, probe["download_path"], timeout=B2_ACCESS_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            probe["download_error"] = str(exc)[:300]
+            probe["download_kind"] = await asyncio.to_thread(classify_failure, archive_settings, exc, hour_dir)
+    else:
         probe["download_skipped"] = "arşivlenmiş saat yok"
-        return probe
-    path = f"{remote_dir_for(probe['download_remote'], ARCHIVE_TABLE, latest_hour)}/manifest.json"
-    probe["download_path"] = path
-    try:
-        await asyncio.to_thread(cat_file, archive_settings, path, timeout=B2_ACCESS_TIMEOUT_SECONDS)
-    except Exception as exc:
-        probe["download_error"] = str(exc)[:300]
+    if QUOTA in (probe.get("upload_kind"), probe.get("download_kind")):
+        probe["quota_since"] = (previous or {}).get("quota_since") or now.isoformat()
     return probe
 
 
@@ -353,16 +373,30 @@ async def run_checks(
         probe = json.loads(raw) if raw else None
         checked_at = _parse_dt(probe.get("checked_at")) if probe else None
         if checked_at is None or now - checked_at >= B2_ACCESS_INTERVAL:
-            probe = await probe_b2_access(settings.archive, await latest_archived_hour(), now)
+            probe = await probe_b2_access(settings.archive, await latest_archived_hour(), now, previous=probe)
             await redis.set(B2_ACCESS_KEY, json.dumps(probe), ex=int(2 * B2_ACCESS_INTERVAL.total_seconds()))
-        results.append(check_b2_access(probe))
-        open_until = await DownloadBreaker(redis, now).open_until()
+        results.append(check_b2_access(probe, now))
+        breaker = DownloadBreaker(redis, now)
+        open_until = await breaker.open_until()
         status["b2_access"] = {
             "checked_at": probe.get("checked_at"),
             "upload_ok": not probe.get("upload_error"),
             "download_ok": None if probe.get("download_skipped") else not probe.get("download_error"),
+            "upload_kind": probe.get("upload_kind"),
+            "download_kind": probe.get("download_kind"),
             "download_closed_until": open_until.isoformat() if open_until else None,
+            "download_closed_reason": await breaker.open_reason(),
         }
+
+    async def restore_drill() -> None:
+        from src.scripts.archive.restore_drill import LAST_OK_KEY, WATCH_SINCE_KEY
+
+        if not settings.archive.enabled:
+            return
+        await redis.set(WATCH_SINCE_KEY, now.isoformat(), nx=True)
+        last_ok = _parse_dt(await redis.get(LAST_OK_KEY))
+        results.append(check_restore_drill(last_ok, _parse_dt(await redis.get(WATCH_SINCE_KEY)), now))
+        status["restore_drill_last_ok"] = last_ok.isoformat() if last_ok else None
 
     async def disk() -> None:
         try:
@@ -411,6 +445,7 @@ async def run_checks(
     await guarded("jobs", heartbeats)
     await guarded("archive", archive)
     await guarded("b2_access", b2_access)
+    await guarded("restore_drill", restore_drill)
     await guarded("disk", disk)
     await guarded("predictions", predictions)
     await guarded("location_data", location_data)

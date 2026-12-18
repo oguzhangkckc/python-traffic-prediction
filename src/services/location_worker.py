@@ -132,7 +132,15 @@ class ArchiveB2Fetcher:
             return False
         return not await self._redis.exists(B2_TRIED_KEY.format(day=day.isoformat()))
 
+    def _day_dir(self, day: date) -> str:
+        from src.infrastructure.rclone import download_remote
+
+        return (f"{download_remote(self._archive)}/segment_traffic/year={day.year}/month={day.month:02d}"
+                f"/day={day.day:02d}")
+
     async def fetch(self, day: date) -> None:
+        from src.infrastructure.rclone import classify_failure
+
         key = B2_TRIED_KEY.format(day=day.isoformat())
         base = Path(self._seg.tmp_dir) / "segfc_ingest"
         t0 = time.monotonic()
@@ -145,7 +153,8 @@ class ArchiveB2Fetcher:
             logger.exception("backfill: %s B2'den özetlenemedi", day)
             await self._redis.set(key, f"error:{type(exc).__name__}", ex=int(B2_RETRY_AFTER_ERROR.total_seconds()))
             if self._breaker is not None:
-                await self._breaker.record_failure(f"{day}: {type(exc).__name__}: {exc}")
+                kind = await asyncio.to_thread(classify_failure, self._archive, exc, self._day_dir(day))
+                await self._breaker.record_failure(f"{day}: {type(exc).__name__}: {exc}", kind)
             return
         if self._breaker is not None:
             await self._breaker.record_success()

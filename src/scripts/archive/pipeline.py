@@ -18,6 +18,7 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.settings import ArchiveSettings
+from src.infrastructure.rclone import QUOTA, QUOTA_MESSAGE, classify_exception
 from src.scripts.archive import config as arc_cfg
 from src.scripts.archive import state as arc_state
 from src.scripts.archive.checksum import sha256_file, write_checksum_file
@@ -119,7 +120,11 @@ async def archive_one_hour(
 
     except Exception as exc:
         await session.rollback()
+        quota = classify_exception(exc) == QUOTA
         async with session.begin():
-            await arc_state.mark_failed(session, TABLE, hour_bucket, error=str(exc))
+            await arc_state.mark_failed(
+                session, TABLE, hour_bucket, error=f"{QUOTA_MESSAGE}: {exc}" if quota else str(exc),
+                count_retry=not quota,
+            )
         logger.error("archive_one_hour: HATA — %s — %s", hour_bucket.isoformat(), exc)
         raise

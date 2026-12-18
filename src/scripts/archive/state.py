@@ -103,8 +103,10 @@ async def mark_cleaned(
 
 
 async def mark_failed(
-    session: AsyncSession, table: str, hour_bucket: datetime, error: str
+    session: AsyncSession, table: str, hour_bucket: datetime, error: str, *, count_retry: bool = True
 ) -> None:
+    """count_retry=False: B2 kotası gibi saatin kendisinden kaynaklanmayan hata; geri çekilme ve
+    archive_retry alarmı bu denemeyi saymaz."""
     row = await get(session, table, hour_bucket)
     if row is None:
         row = ArchiveStateDB(
@@ -116,7 +118,8 @@ async def mark_failed(
         session.add(row)
     else:
         row.status = "failed"
-        row.retry_count = (row.retry_count or 0) + 1
+        if count_retry:
+            row.retry_count = (row.retry_count or 0) + 1
     row.error = error[:2000]  # sütun sınırı için kırp
     row.last_attempt_at = _now()
 

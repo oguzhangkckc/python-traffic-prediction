@@ -11,6 +11,7 @@ from src.services.monitor_checks import (
     ArchiveStats,
     check_archive,
     check_b2_access,
+    check_restore_drill,
     check_calendar_package,
     check_data_freshness,
     check_disk,
@@ -204,6 +205,46 @@ def test_b2_access_check():
     both = check_b2_access({**ok, "upload_error": "exit 1", "download_error": "exit 3"})
     assert "yükleme/listeleme (b2:traffic-archive): exit 1" in both.detail
     assert "indirme (b2s3:traffic-archive): exit 3" in both.detail
+
+
+def test_b2_access_check_by_error_class():
+    ok = {"upload_remote": "b2:traffic-archive", "download_remote": "b2s3:traffic-archive",
+          "upload_error": None, "download_error": None}
+    forbidden = "rclone cat başarısız (exit 1): api error Forbidden: Forbidden"
+
+    quota = check_b2_access({**ok, "download_error": forbidden, "download_kind": "quota",
+                             "quota_since": NOW.isoformat()}, NOW)
+    assert quota.level is Level.WARNING
+    assert quota.detail.startswith(
+        "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts): indirme (b2s3:traffic-archive)"
+    )
+    one_reset = check_b2_access({**ok, "download_error": forbidden, "download_kind": "quota",
+                                 "quota_since": (NOW - timedelta(days=1)).isoformat()}, NOW)
+    assert one_reset.level is Level.WARNING
+    two_resets = check_b2_access({**ok, "upload_error": "transaction_cap_exceeded", "upload_kind": "quota",
+                                  "quota_since": (NOW - timedelta(days=2)).isoformat()}, NOW)
+    assert two_resets.level is Level.CRITICAL and "iki sıfırlamadan sonra da dolu" in two_resets.detail
+
+    auth = check_b2_access({**ok, "upload_error": "(401 bad_auth_token)", "upload_kind": "auth",
+                            "download_error": forbidden, "download_kind": "quota"}, NOW)
+    assert auth.level is Level.CRITICAL
+    assert auth.detail.startswith("B2 anahtarı reddedildi") and "docs/ops.md" in auth.detail
+
+    missing = check_b2_access({**ok, "download_error": "exit 3", "download_kind": "not_found"}, NOW)
+    assert missing.level is Level.WARNING and missing.detail.startswith("B2'de beklenen nesne bulunamadı")
+    network = check_b2_access({**ok, "download_error": "i/o timeout", "download_kind": "network"}, NOW)
+    assert network.detail.startswith("B2'de yeni bir alan adı engellenmiş olabilir")
+
+
+def test_restore_drill_staleness():
+    assert check_restore_drill(None, None, NOW).level is None
+    assert check_restore_drill(None, NOW - timedelta(days=8), NOW).level is None
+    never = check_restore_drill(None, NOW - timedelta(days=8, hours=1), NOW)
+    assert never.key == "restore_drill_stale" and never.level is Level.WARNING
+    assert "hiç başarılı tatbikat yok" in never.detail
+    assert check_restore_drill(NOW - timedelta(days=7), NOW - timedelta(days=30), NOW).level is None
+    stale = check_restore_drill(NOW - timedelta(days=9), NOW - timedelta(days=30), NOW)
+    assert stale.level is Level.WARNING and "9 gün" in stale.detail
 
 
 @pytest.mark.parametrize(("pct", "level"), [(79.9, None), (80, Level.WARNING), (90, Level.CRITICAL)])

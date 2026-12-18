@@ -214,12 +214,14 @@ class FakeArchiveState:
     async def mark_cleaned(self, session, table, hour):
         self._require(hour).status = "cleaned"
 
-    async def mark_failed(self, session, table, hour, error):
+    async def mark_failed(self, session, table, hour, error, *, count_retry=True):
         row = self.rows.get(hour)
         if row is None:
             row = self.add_row(hour, "failed")
         else:
-            row.status, row.retry_count = "failed", (row.retry_count or 0) + 1
+            row.status = "failed"
+            if count_retry:
+                row.retry_count = (row.retry_count or 0) + 1
         row.error, row.last_attempt_at = error[:2000], self.now
 
     async def mark_attempt(self, session, table, hour):

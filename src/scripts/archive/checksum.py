@@ -39,6 +39,13 @@ def write_checksum_file(parquet_path: Path) -> Path:
     return checksum_path
 
 
+def write_sha256_sidecar(path: Path) -> Path:
+    """<dosya adı>.sha256 (her uzantı için; parquet'te write_checksum_file ile aynı ad)."""
+    sidecar = path.with_name(f"{path.name}.sha256")
+    sidecar.write_text(f"{sha256_file(path)}  {path.name}\n", encoding="utf-8")
+    return sidecar
+
+
 def verify_checksum_file(parquet_path: Path) -> bool:
     """Eşlik eden .sha256 dosyasını kontrol eder."""
     checksum_path = parquet_path.with_suffix(".parquet.sha256")

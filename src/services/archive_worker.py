@@ -5,7 +5,11 @@ cleanup_archived_data       — her saat :30 — verified saatleri DB'den temizl
 enforce_retention_backstop  — her saat :40 — 10 günden eski saatler yalnız verified/yerel kopyalıysa silinir
 recover_archive             — her saat :50 — DB'de verisi kalmamış saatleri yerel kopyadan B2'ye (ilk tur dry-run)
 write_daily_manifest        — her gece 00:20 — günlük özet manifest
-backup_schema_metadata      — her pazar 03:00 — DB şeması + küçük tablolar
+backup_schema_metadata      — her pazar 03:00 — şema + küçük tablolar + traffic_measurements (tkm_segment) → backups/
+restore_drill               — her gün 04:00 — Pazar (ya da önceki tur atlandıysa) bir arşiv saatini indirip doğrular
+
+B2 kota/yetki hatası arşiv turlarını durdurur (kalan saatleri denemek aynı hatayı tekrarlar) ve B2 erişim
+kontrolünü bir sonraki monitor turuna öne çeker; kota hatası retry sayacını artırmaz.
 
 Tüm job'lar job_manager.py'de kayıtlıdır.
 """
@@ -45,6 +49,16 @@ def _event_sender(alerts):
     return send
 
 
+async def _force_b2_probe() -> None:
+    from src.infrastructure.cache.redis_manager import get_redis
+    from src.services.monitor_worker import B2_ACCESS_KEY
+
+    try:
+        await (await get_redis()).delete(B2_ACCESS_KEY)
+    except Exception as exc:
+        logger.warning("B2 erişim kontrolü öne çekilemedi: %s", type(exc).__name__)
+
+
 def _disk_pct_fn(settings):
     from src.services.monitor_worker import disk_used_pct
 
@@ -68,6 +82,7 @@ async def archive_segment_traffic(ctx: dict) -> bool | None:
     """
     from config.settings import get_settings
     from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.infrastructure.rclone import AUTH, KIND_LABELS, QUOTA, QUOTA_MESSAGE, classify_exception
     from src.scripts.archive import state as arc_state
     from src.scripts.archive.pipeline import archive_one_hour
     from src.scripts.archive.scheduling import HourState, select_hours
@@ -111,6 +126,7 @@ async def archive_segment_traffic(ctx: dict) -> bool | None:
     loop = asyncio.get_event_loop()
     started = loop.time()
     attempted = failed = 0
+    stopped = None
     for hour in hours_to_process:
         # Graceful bütçe: job_timeout'a (900s) çarpıp hard-kill olmadan temiz çık.
         elapsed = loop.time() - started
@@ -133,12 +149,25 @@ async def archive_segment_traffic(ctx: dict) -> bool | None:
                 hour.isoformat(),
                 exc,
             )
+            kind = classify_exception(exc)
+            if kind in (QUOTA, AUTH):
+                stopped = kind
+                logger.warning(
+                    "archive_segment_traffic: B2 %s hatası — tur durduruldu, kalan saatler sonraki run'a",
+                    KIND_LABELS[kind],
+                )
+                break
             # Bu saat mark_failed ile işaretlendi; diğer saatlere devam et
             continue
 
         # DB ve B2'ye nefes ver
         await asyncio.sleep(0.5)
 
+    if stopped is not None:
+        await _force_b2_probe()
+        if stopped == AUTH:
+            return False
+        return {"skipped": QUOTA_MESSAGE, "attempted": attempted, "failed": failed}
     return not (attempted and failed == attempted)
 
 
@@ -292,6 +321,7 @@ async def recover_archive(ctx: dict) -> dict | bool | None:
     olmayanları 'lost' yapar. Bir ortamda ilk tur yalnız rapor (dry-run) gönderir."""
     from config.settings import get_settings
     from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.infrastructure.rclone import QUOTA
     from src.scripts.archive.recovery import run_recovery
 
     settings = get_settings()
@@ -319,7 +349,9 @@ async def recover_archive(ctx: dict) -> dict | bool | None:
                     "ARCHIVE_RECOVERY_ENABLED=false.",
                 ]),
             )
-    if report.failed and not report.recovered:
+    if report.stopped is not None:
+        await _force_b2_probe()
+    if report.failed and not report.recovered and report.stopped != QUOTA:
         return False
     return report.as_dict()
 
@@ -362,95 +394,53 @@ async def write_daily_manifest(ctx: dict) -> None:
         )
 
 
-async def backup_schema_metadata(ctx: dict) -> bool | None:
-    """Haftalık: DB şeması + küçük tabloların Parquet snapshot'ını B2'ye yükler.
-
-    Herhangi bir adım başarısızsa False döner (diğer adımlar yine de denenir).
-    """
-    import subprocess
-    import tempfile
-    from pathlib import Path
-
+async def backup_schema_metadata(ctx: dict) -> dict | bool | None:
+    """Haftalık tablo yedeği: şema + traffic_locations, tunnel_segments, model_registry, calendar_overrides,
+    weather_data, traffic_measurements (yalnız tkm_segment) → {b2_remote}/backups/YYYY-MM-DD/ (parquet +
+    .sha256 + manifest.json; boyut + B2 SHA-1 ile doğrulanır). Bir adım başarısızsa False (diğerleri denenir)."""
     from config.settings import get_settings
-    from src.scripts.archive.uploader import upload_file
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.scripts.archive.metadata_backup import run_backup
 
     settings = get_settings()
     if not settings.archive.enabled:
-        return
-
-    today = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
-    schema_ok = True
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        db = settings.db
-
-        # ── DB şeması ──────────────────────────────────────────────────────────
-        schema_file = tmp_path / f"schema_{today}.sql"
-        try:
-            subprocess.run(
-                [
-                    "pg_dump",
-                    f"--host={db.host}",
-                    f"--port={db.port}",
-                    f"--username={db.user}",
-                    f"--dbname={db.name}",
-                    "--schema-only",
-                    "--no-owner",
-                    "--no-acl",
-                    f"--file={schema_file}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                env={"PGPASSWORD": db.password},
-                check=True,
-            )
-            b2_schema_dir = f"{settings.archive.b2_remote}/schema"
-            await upload_file(schema_file, b2_schema_dir, settings.archive)
-            logger.info("backup_schema_metadata: şema yüklendi → %s/schema/%s.sql", settings.archive.b2_remote, today)
-        except Exception as exc:
-            schema_ok = False
-            logger.error("backup_schema_metadata: şema dump hatası: %s", exc)
-
-        # ── Küçük tablolar ─────────────────────────────────────────────────────
-        tables_ok = await _export_small_tables(tmp_path, today, settings)
-
-    return schema_ok and tables_ok
+        return None
+    report = await run_backup(AsyncSessionLocal, settings, _utcnow().date())
+    if report.errors:
+        logger.error("backup_schema_metadata: %s", "; ".join(report.errors))
+        return False
+    logger.info("backup_schema_metadata: %s", report.as_dict())
+    return report.as_dict()
 
 
-async def _export_small_tables(tmp_path, today: str, settings) -> bool:
-    """traffic_locations, tunnel_segments, model_registry → Parquet + B2 upload.
+async def restore_drill(ctx: dict) -> dict | bool | None:
+    """Pazar (ya da önceki tur atlandıysa) bir arşiv saatini indirme remote'undan indirip doğrular.
 
-    Hepsi başarılıysa True.
+    Uyuşmazlık → tek critical; indirme yolu kapalıysa atlanır, 3 gün üst üste atlanırsa warning.
     """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    from sqlalchemy import text
+    from config.settings import get_settings
     from src.infrastructure.database.connection import AsyncSessionLocal
-    from src.scripts.archive.uploader import upload_file
+    from src.scripts.archive import restore_drill as drill
+    from src.services.b2_download_breaker import DownloadBreaker
 
-    SMALL_TABLES = ["traffic_locations", "tunnel_segments", "model_registry"]
-    year, month, day = today.split("-")
-    b2_dir = (
-        f"{settings.archive.b2_remote}/metadata"
-        f"/year={year}/month={month}/day={day}"
-    )
-
-    all_ok = True
-    async with AsyncSessionLocal() as session:
-        for tbl in SMALL_TABLES:
-            try:
-                result = await session.execute(text(f"SELECT * FROM {tbl}"))  # noqa: S608
-                rows = result.fetchall()
-                cols = list(result.keys())
-                data = {c: [r[i] for r in rows] for i, c in enumerate(cols)}
-                table = pa.table(data)
-                path = tmp_path / f"{tbl}.parquet"
-                pq.write_table(table, str(path), compression="snappy")
-                await upload_file(path, b2_dir, settings.archive)
-                logger.info("backup_schema_metadata: %s → %d satır", tbl, len(rows))
-            except Exception as exc:
-                all_ok = False
-                logger.error("backup_schema_metadata: %s hatası: %s", tbl, exc)
-    return all_ok
+    settings = get_settings()
+    if not settings.archive.enabled:
+        return None
+    redis, alerts = await _alerts(settings)
+    now = _utcnow()
+    raw = await redis.get(drill.SKIPS_KEY)
+    if not drill.is_due(now, int(raw) if raw and str(raw).isdigit() else 0):
+        return None
+    try:
+        result = await drill.run_drill(
+            AsyncSessionLocal, settings.archive, now,
+            breaker=DownloadBreaker(redis, now, _event_sender(alerts)),
+            tmp_root=settings.segment_forecast.tmp_dir,
+        )
+    except Exception:
+        logger.exception("restore_drill başarısız")
+        return False
+    await drill.record_outcome(redis, result, now, alerts)
+    log = logger.error if result.outcome == drill.MISMATCH else logger.info
+    log("restore_drill: %s", result.line())
+    return result.as_dict()

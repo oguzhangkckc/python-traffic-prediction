@@ -175,7 +175,12 @@ def ingest_local(
 
 def rclone_copy_days(archive_settings, dest_root: Path, days: list[date], transfers: int = 8) -> None:
     """Verilen günlerin ham arşiv dosyalarını indirme remote'undan dest_root altına kopyala."""
-    from src.infrastructure.rclone import DOWNLOAD_TIMEOUT_PER_DAY_SECONDS, download_remote, rclone_base
+    from src.infrastructure.rclone import (
+        DOWNLOAD_TIMEOUT_PER_DAY_SECONDS,
+        RcloneError,
+        download_remote,
+        rclone_base,
+    )
 
     dest_root = Path(dest_root)
     # rclone filtre kuralları sırayla değerlendirilir, ilk eşleşen kazanır:
@@ -197,7 +202,15 @@ def rclone_copy_days(archive_settings, dest_root: Path, days: list[date], transf
             "--filter-from", filter_file,
         ]
         logger.info("rclone: %d gün indiriliyor (%s) → %s", len(days), remote, dest_root)
-        subprocess.run(cmd, check=True, timeout=DOWNLOAD_TIMEOUT_PER_DAY_SECONDS * len(days))
+        timeout = DOWNLOAD_TIMEOUT_PER_DAY_SECONDS * len(days)
+        # stderr yakalanır: hata sınıfı (kota / yetki / ağ) devre kesicinin ve alarmın kararını belirler.
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RcloneError(f"rclone copy zaman aşımı ({timeout} sn): {remote}/{TABLE}") from exc
+        if proc.returncode != 0:
+            tail = " | ".join(ln for ln in proc.stderr.strip().splitlines()[-3:] if ln.strip())[-600:]
+            raise RcloneError(f"rclone copy başarısız (exit {proc.returncode}): {tail}", proc.returncode, proc.stderr)
     finally:
         Path(filter_file).unlink(missing_ok=True)
 
