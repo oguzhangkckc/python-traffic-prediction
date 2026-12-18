@@ -532,6 +532,40 @@ async def read_health_status(redis: Any, now: datetime) -> dict[str, Any]:
     }
 
 
+def _swap_line(pair: dict[str, Any]) -> str:
+    f, b = pair["pair"]
+    parts = []
+    if pair.get("mae_direct"):
+        d, s = pair["mae_direct"], pair["mae_swapped"]
+        parts.append(f"canlı 24 sa MAE g/d {d[0]:.1f}/{d[1]:.1f}, takaslı {s[0]:.1f}/{s[1]:.1f} (n {pair['n']})")
+    profile = pair.get("profile")
+    if profile:
+        parts.append(f"dedektör profili Δr {profile['dr']:+.2f} → {profile['decision']}")
+    basis = pair.get("basis", "tahmin")
+    return f"  • {f}/{b}: " + (" · ".join(parts) or "veri yok") + f" [karar: {basis}]"
+
+
+async def forecast_summary(redis: Any, now: datetime) -> list[str]:
+    """Dünkü tahmin MAE'leri (location_forecast_metrics) + son Kartal/Kumkapı yön takası kontrolü."""
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.services.forecast_metrics import summary_lines, yesterday
+    from src.services.location_worker import SWAP_LAST_KEY
+
+    lines: list[str] = []
+    try:
+        async with AsyncSessionLocal() as session:
+            lines += await summary_lines(session, yesterday(now))
+    except Exception as exc:
+        logger.warning("Günlük özet: tahmin metrikleri okunamadı: %s", exc)
+        lines.append(f"Tahmin hatası: okunamadı ({type(exc).__name__})")
+    raw = await redis.get(SWAP_LAST_KEY)
+    if raw:
+        data = json.loads(raw)
+        lines.append(f"Yön takası kontrolü ({istanbul_time(datetime.fromisoformat(data['checked_at']))}):")
+        lines.extend(_swap_line(p) for p in data.get("pairs", []))
+    return lines
+
+
 async def build_daily_summary(
     redis: Any, settings: Any, now: datetime, open_alerts: dict[str, dict]
 ) -> str:
@@ -565,6 +599,7 @@ async def build_daily_summary(
     disk = f"%{pct:.1f}" if pct is not None else "ölçülemedi"
     db = f"{db_size / 1024**3:.2f} GB" if db_size is not None else "?"
     lines.append(f"Disk: {disk} · veritabanı {db}")
+    lines.extend(await forecast_summary(redis, now))
 
     lines.append(f"Açık alarm: {len(open_alerts)}")
     lines.extend(

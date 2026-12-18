@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -90,6 +92,13 @@ def world(monkeypatch) -> World:
     monkeypatch.setattr(monitor_worker, "secret_env", lambda: w.secrets)
     monkeypatch.setattr(monitor_worker, "_ping_healthcheck", ping)
     monkeypatch.setattr(monitor_worker, "location_data_latest", locations)
+
+    @asynccontextmanager
+    async def no_db():
+        raise ConnectionError("birim testinde DB yok")
+        yield
+
+    monkeypatch.setattr("src.infrastructure.database.connection.AsyncSessionLocal", no_db)
     return w
 
 
@@ -475,6 +484,34 @@ async def test_daily_summary_body(world, fake_redis):
     assert "Arşiv: kapalı" in body
     assert "Disk: %81.5 · veritabanı 2.00 GB" in body
     assert "Açık alarm: 1" in body and "[warning] Disk doluyor" in body
+    assert "Tahmin hatası: okunamadı (ConnectionError)" in body
+
+
+async def test_daily_summary_forecast_and_swap_lines(world, fake_redis, monkeypatch):
+    from src.services import forecast_metrics
+    from src.services.location_worker import SWAP_LAST_KEY
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    async def lines(sess, day):
+        return [f"Tahmin hatası ({day}, MAE km/s, 1/6/24 sa):", "  • KUMKAPI 4.0/6.5/8.1 (n 23)"]
+
+    monkeypatch.setattr("src.infrastructure.database.connection.AsyncSessionLocal", session)
+    monkeypatch.setattr(forecast_metrics, "summary_lines", lines)
+    await fake_redis.set(SWAP_LAST_KEY, json.dumps({"checked_at": NOW.isoformat(), "pairs": [
+        {"pair": ["KUMKAPI", "KUMKAPI_DONUS"], "n": 160, "mae_direct": [5.0, 6.0], "mae_swapped": [9.5, 9.0],
+         "suspect": False, "basis": "dedektör profili",
+         "profile": {"dr": 0.41, "dmae": 3.2, "decision": "uyumlu", "pair": ["KUMKAPI", "KUMKAPI_DONUS"]}},
+        {"pair": ["D100_KARTAL", "D100_KARTAL_DONUS"], "n": 0, "mae_direct": None, "mae_swapped": None,
+         "suspect": False, "profile": None, "basis": "tahmin"},
+    ]}))
+    body = await monitor_worker.build_daily_summary(fake_redis, _settings(archive_enabled=False), NOW, {})
+    assert "KUMKAPI 4.0/6.5/8.1 (n 23)" in body
+    assert ("KUMKAPI/KUMKAPI_DONUS: canlı 24 sa MAE g/d 5.0/6.0, takaslı 9.5/9.0 (n 160) · dedektör profili "
+            "Δr +0.41 → uyumlu [karar: dedektör profili]") in body
+    assert "D100_KARTAL/D100_KARTAL_DONUS: veri yok [karar: tahmin]" in body
 
 
 async def test_calendar_check_warns_when_next_year_bayrams_missing(world, fake_redis, notifier, monkeypatch):

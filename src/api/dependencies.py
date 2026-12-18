@@ -6,7 +6,6 @@ Tum Repository ve Service'lerin orneklendigi ve route'lara saglandigi yer.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -62,16 +61,20 @@ async def get_prediction_service(
     prediction_repo: IPredictionRepository = Depends(get_prediction_repository),
     weather_client: IWeatherClient = Depends(get_weather_client),
     cache: CacheManager = Depends(get_cache_manager),
+    session: AsyncSession = Depends(get_db),
 ) -> PredictionService:
     """Tahmin senaryolarini yoneten ana orkestrasyon servisi.
 
-    Model ve feature_engineer artık per-location lazy load edilir
-    (bkz. src/services/model_loader.py). PredictionService default loader'ı kullanır.
+    Model ve feature_engineer per-location lazy load edilir (src/services/model_loader.py);
+    sürüm model_registry'deki aktif satırdan, yoksa MODELS_DIR → imajdaki models_saved/.
     """
+    from src.data.repositories.model_registry_repository import ModelRegistryRepository
+
     return PredictionService(
         traffic_repo=traffic_repo,
         weather_repo=weather_repo,
         prediction_repo=prediction_repo,
         weather_client=weather_client,
         cache=cache,
+        active_model=ModelRegistryRepository(session, get_settings().prediction.default_model).active,
     )

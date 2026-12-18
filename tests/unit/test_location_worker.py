@@ -59,6 +59,22 @@ async def test_fetch_marks_day_and_cleans_tmp(fake_redis, tmp_path, monkeypatch)
     assert not (tmp_path / "tmp" / "segfc_ingest").exists()
 
 
+async def test_deep_history_days_marked_longer_for_retrain(fake_redis, tmp_path, monkeypatch):
+    archive, seg = _settings(tmp_path)
+
+    def fake_ingest(arch, store, start, end, tmp_dir, *args, **kwargs):
+        return {"days_written": 0, "days_missing": 1, "rows": 0, "missing_hours": {}}
+
+    monkeypatch.setattr("src.segment_forecast.ingest.ingest_from_b2", fake_ingest)
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=object(), now=NOW,
+                                  old_day_ttl=timedelta(days=120))
+    for day in (date(2026, 12, 10), date(2026, 7, 1)):
+        await fetcher.fetch(day)
+    # saatlik job'un penceresindeki gün normal süreyle, derin geçmiş uzun süreyle işaretlenir
+    assert fake_redis.ttl[lw.B2_TRIED_KEY.format(day="2026-12-10")] == int(lw.B2_TRIED_TTL.total_seconds())
+    assert fake_redis.ttl[lw.B2_TRIED_KEY.format(day="2026-07-01")] == 120 * 86400
+
+
 async def test_fetch_error_is_retried_later_and_does_not_raise(fake_redis, tmp_path, monkeypatch):
     archive, seg = _settings(tmp_path)
 
@@ -181,8 +197,9 @@ async def test_sync_location_segments_runs_guard_then_swap_and_reports_failure(m
         calls.append(("guard", at, min_coverage, max_remaps))
         return {"checked": 12, "remapped": [], "unresolved": []}
 
-    async def swaps(factory, alerts, at):
+    async def swaps(factory, alerts, at, redis=None):
         calls.append(("swap", at))
+        assert redis is fake_redis
         return [{"pair": ["KUMKAPI", "KUMKAPI_DONUS"], "suspect": False}]
 
     async def redis():

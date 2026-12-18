@@ -112,7 +112,7 @@ class ArchiveB2Fetcher:
 
     def __init__(
         self, redis: Any, archive_settings: Any, seg_settings: Any, store: Any, now: datetime,
-        breaker: Any = None,
+        breaker: Any = None, old_day_ttl: timedelta | None = None,
     ) -> None:
         self._redis = redis
         self._archive = archive_settings
@@ -120,6 +120,14 @@ class ArchiveB2Fetcher:
         self._store = store
         self._now = now
         self._breaker = breaker
+        self._old_day_ttl = old_day_ttl
+
+    def _tried_ttl(self, day: date) -> timedelta:
+        # Saatlik job'un penceresi dışındaki gün (yeniden eğitimin derin geçmişi): B2'de olmayan gün her
+        # turda bütçeyi yemesin; indirilen gün zaten bin deposunda kalır.
+        if self._old_day_ttl is not None and day < self._now.date() - B2_TRIED_TTL:
+            return self._old_day_ttl
+        return B2_TRIED_TTL
 
     async def can_fetch(self, day: date, hours: set[int]) -> bool:
         from src.infrastructure.rclone import download_remote
@@ -158,7 +166,7 @@ class ArchiveB2Fetcher:
             return
         if self._breaker is not None:
             await self._breaker.record_success()
-        await self._redis.set(key, json.dumps(stats, default=str), ex=int(B2_TRIED_TTL.total_seconds()))
+        await self._redis.set(key, json.dumps(stats, default=str), ex=int(self._tried_ttl(day).total_seconds()))
         if stats.get("days_missing"):
             logger.warning("backfill: B2'de %s için arşiv dosyası yok", day)
         logger.info("backfill: %s B2'den depoyla birleştirildi (%d bin satırı, %d yeni, eksik saatler %s, %.1fs)",
@@ -264,6 +272,9 @@ async def enqueue_startup_catchup(ctx: dict) -> None:
 MAPPING_ALERT_KEY = "location_mapping:{code}"
 BULK_ALERT_KEY = "location_mapping:_bulk"
 SWAP_ALERT_KEY = "location_swap:{code}"
+# Son takas kontrolünün sonucu (günlük özet okur)
+SWAP_LAST_KEY = "location_swap:last"
+SWAP_LAST_TTL = timedelta(days=3)
 
 _GUARD_LOCATIONS_SQL = """
     SELECT id, code, lat, lon, segment_ids, segment_bearing
@@ -401,12 +412,20 @@ async def guard_mappings(
     return out
 
 
-async def check_direction_swaps(session_factory: Any, alerts: Any, now: datetime) -> list[dict]:
-    """SWAP_WATCH çiftleri: iki yönün canlı MAE'si takaslı eşlemeninkinden kötüyse warning."""
+async def check_direction_swaps(session_factory: Any, alerts: Any, now: datetime, redis: Any = None) -> list[dict]:
+    """SWAP_WATCH çiftleri: iki yönün canlı MAE'si (24 sa tahmin) takaslı eşlemeninkinden kötüyse warning.
+
+    Çiftin bir yönünün aktif modeli tkm_segment ile yeniden eğitilmişse model eşlenen yönün verisini öğrenmiştir
+    ve takası göremez; karar o zaman 2025 dedektör profiline göre verilir (direction_profile.check_pairs).
+    Sonuç günlük özet için Redis'e (SWAP_LAST_KEY) yazılır."""
     from sqlalchemy import text
 
+    from config.settings import get_settings
+    from src.data.repositories.model_registry_repository import ModelRegistryRepository
     from src.infrastructure.notify import Level
+    from src.services.direction_profile import SUSPECT, check_pairs
     from src.services.location_guard import SWAP_HORIZON_HOURS, SWAP_WATCH, SWAP_WINDOW, swap_check
+    from src.services.model_store import SOURCE_TKM
 
     hi = floor_hour(now)
     lo = hi - SWAP_WINDOW
@@ -415,6 +434,13 @@ async def check_direction_swaps(session_factory: Any, alerts: Any, now: datetime
         ids = {r.code: r.id for r in (await session.execute(text(
             "SELECT id, code FROM traffic_locations WHERE is_active AND segment_ids IS NOT NULL"
         ))).all()}
+        active = await ModelRegistryRepository(session, get_settings().prediction.default_model).active_by_location()
+        watched = {c: ids[c] for pair in SWAP_WATCH for c in pair if c in ids}
+        try:
+            profiles = {r.forward: r for r in await check_pairs(session, watched, hi)}
+        except Exception:
+            logger.exception("sync_location_segments: dedektör profili karşılaştırması başarısız")
+            profiles = {}
         for forward, backward in SWAP_WATCH:
             if forward not in ids or backward not in ids:
                 continue
@@ -423,14 +449,30 @@ async def check_direction_swaps(session_factory: Any, alerts: Any, now: datetime
                 "created_lo": lo - timedelta(hours=SWAP_HORIZON_HOURS + 1),
             })).all()
             check = swap_check(forward, backward, rows)
-            out.append(check.as_dict())
-            logger.info("sync_location_segments: yön takası kontrolü — %s", check.describe())
+            profile = profiles.get(forward)
+            retrained = any(
+                (a := active.get(ids[code])) is not None and a.source == SOURCE_TKM for code in (forward, backward)
+            )
+            entry = check.as_dict()
+            entry["profile"] = profile.as_dict() if profile else None
+            entry["basis"] = "dedektör profili" if retrained else "tahmin"
+            out.append(entry)
+            logger.info("sync_location_segments: yön takası kontrolü — %s · %s", check.describe(),
+                        profile.describe() if profile else "dedektör profili yok")
+            if retrained:
+                suspect, enough = profile is not None and profile.decision == SUSPECT, profile is not None
+                detail = profile.describe() if profile else ""
+            else:
+                suspect, enough, detail = check.suspect, check.enough, check.describe()
             key = SWAP_ALERT_KEY.format(code=forward)
-            if check.suspect:
+            if suspect:
                 await alerts.fire(key, Level.WARNING, f"Gidiş/dönüş takası şüphesi: {forward}",
-                                  check.describe() + ". Eşlemeyi haritada doğrula (docs/ops.md).")
-            elif check.enough:
+                                  detail + ". Eşlemeyi haritada doğrula (docs/ops.md).")
+            elif enough:
                 await alerts.resolve(key)
+    if redis is not None:
+        await redis.set(SWAP_LAST_KEY, json.dumps({"checked_at": now.isoformat(), "pairs": out}, default=str),
+                        ex=int(SWAP_LAST_TTL.total_seconds()))
     return out
 
 
@@ -442,12 +484,13 @@ async def sync_location_segments(ctx: dict) -> dict | bool:
 
     settings = get_settings()
     now = _utcnow()
-    alerts = build_alert_manager(await get_redis(), settings)
+    redis = await get_redis()
+    alerts = build_alert_manager(redis, settings)
     guard = settings.location_guard
     try:
         out = await guard_mappings(AsyncSessionLocal, alerts, now,
                                    min_coverage=guard.min_coverage, max_remaps=guard.max_remaps)
-        out["swap"] = await check_direction_swaps(AsyncSessionLocal, alerts, now)
+        out["swap"] = await check_direction_swaps(AsyncSessionLocal, alerts, now, redis)
     except Exception:
         logger.exception("sync_location_segments başarısız")
         return False

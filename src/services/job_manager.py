@@ -58,6 +58,7 @@ from src.services.location_worker import (
 from src.services.segment_forecast_worker import aggregate_segment_bins, export_daily_segment_bins
 from src.services.job_heartbeat import mark_worker_started, with_heartbeat
 from src.services.monitor_worker import daily_summary, monitor_system
+from src.services.model_worker import compute_forecast_metrics, retrain_location_models
 
 _settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -264,6 +265,27 @@ _JOBS = [
         _DAILY,
         hour=4,
         minute=0,
+    ),
+    # ── Lokasyon modelleri (Faz 5) ────────────────────────────────────────────
+    _job(
+        "Lokasyon modellerini tkm_segment ölçümleriyle yeniden eğitir; son 2 haftada şampiyondan ≥ %2 ve "
+        "mevsimsel profilden iyiyse terfi (MODELS_DIR + model_registry), 3 sürüm, B2 yedeği.",
+        "Haftalık Pazar 02:00",
+        retrain_location_models,
+        _WEEKLY,
+        weekday=6,
+        hour=2,
+        minute=0,
+        timeout=3600,
+    ),
+    _job(
+        "Dünkü 1/6/24 sa tahminlerini gerçekleşen ölçümle karşılaştırır → location_forecast_metrics; "
+        "7 günlük MAE önceki 4 haftadan %25 kötüyse warning.",
+        "Her gün 05:15 (günlük özetten önce)",
+        compute_forecast_metrics,
+        _DAILY,
+        hour=5,
+        minute=15,
     ),
 ]
 

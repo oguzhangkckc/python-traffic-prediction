@@ -145,6 +145,7 @@ def test_registry_names_unchanged_and_wrapped():
         "aggregate_segment_bins", "materialize_location_measurements",
         "backfill_location_measurements", "export_daily_segment_bins",
         "enforce_retention_backstop", "recover_archive", "sync_location_segments", "restore_drill",
+        "retrain_location_models", "compute_forecast_metrics",
     ]
     for name, job in JOB_REGISTRY.items():
         assert job.name == name
@@ -177,6 +178,8 @@ def test_max_silence_values():
     assert silence["recover_archive"] == timedelta(hours=3)
     assert silence["sync_location_segments"] == timedelta(hours=26)
     assert silence["restore_drill"] == timedelta(hours=26)
+    assert silence["retrain_location_models"] == timedelta(days=8)
+    assert silence["compute_forecast_metrics"] == timedelta(hours=26)
 
 
 def test_location_jobs_schedule():
@@ -196,6 +199,20 @@ def test_location_jobs_schedule():
     guard = JOB_REGISTRY["sync_location_segments"].cron_job
     assert (guard.hour, guard.minute, guard.weekday) == (5, 0, None)
     assert guard.hour > geometry.hour
+
+
+def test_model_jobs_schedule():
+    from src.services.job_manager import JOB_REGISTRY
+
+    retrain = JOB_REGISTRY["retrain_location_models"].cron_job
+    assert (retrain.weekday, retrain.hour, retrain.minute) == (6, 2, 0)
+    assert retrain.timeout_s == 3600
+    # Pazar 03:00 tablo yedeği yeni sürümlerin registry satırlarını da alır
+    backup = JOB_REGISTRY["backup_schema_metadata"].cron_job
+    assert (backup.weekday, backup.hour) == (6, 3) and retrain.hour < backup.hour
+    metrics = JOB_REGISTRY["compute_forecast_metrics"].cron_job
+    summary = JOB_REGISTRY["daily_summary"].cron_job
+    assert (metrics.hour, metrics.minute) == (5, 15) and metrics.hour < summary.hour
 
 
 # ── TKM metrikleri ────────────────────────────────────────────────────────────

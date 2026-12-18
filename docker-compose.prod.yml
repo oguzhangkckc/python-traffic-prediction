@@ -131,6 +131,11 @@ services:
       REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       WAIT_TIMEOUT_SECONDS: "120"
+      # Yeniden eğitilen modeller (worker yazar); yoksa imajdaki models_saved/ (Faz 5)
+      MODELS_DIR: /var/lib/traffic-archive/models
+    volumes:
+      # Önbellekte olmayan tahmin istekte üretilir: modeller okunur, yazılmaz
+      - traffic_archive:/var/lib/traffic-archive:ro
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -163,6 +168,7 @@ services:
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone
       ARCHIVE_RCLONE_CONFIG: /root/.config/rclone/rclone.conf
+      MODELS_DIR: /var/lib/traffic-archive/models
     volumes:
       - traffic_archive:/var/lib/traffic-archive
       - rclone_config:/root/.config/rclone
@@ -189,7 +195,7 @@ services:
 volumes:
   timescaledb_data:
   redis_data:
-  traffic_archive:       # geçici parquet export dosyaları (verify sonrası silinir)
+  traffic_archive:       # arşiv yerel kopyaları, bin deposu, tmp, yeniden eğitilen modeller (models/)
   rclone_config:         # rclone B2 kimlik bilgileri — ilk deploy sonrası elle doldurulur
 
 # ─── Ağ: MTU 1280 ─────────────────────────────────────────────────────────────

@@ -490,9 +490,17 @@ async def test_export_hours_sql_matches_distinct_date_trunc(session_factory):
     assert got == expected == {T0, T0 + timedelta(hours=2)}
 
 
+async def _deactivate_models(session_factory) -> None:
+    # dev DB'de gerçek retrain koşusundan aktif tkm modelleri olabilir; o zaman karar tahminden değil profilden
+    async with session_factory() as session:
+        await session.execute(text("UPDATE model_registry SET is_active = FALSE WHERE is_active"))
+        await session.commit()
+
+
 async def test_swap_check_reads_24h_predictions_and_tkm_actuals(session_factory):
     locs = await _mapped(session_factory)
     fwd, back = locs["KUMKAPI"], locs["KUMKAPI_DONUS"]
+    await _deactivate_models(session_factory)
     hi = GUARD_NOW.replace(minute=0)
     hours = [hi - timedelta(hours=h) for h in range(1, 81)]
     preds, actuals = [], []
@@ -523,3 +531,41 @@ async def test_swap_check_reads_24h_predictions_and_tkm_actuals(session_factory)
     assert [(c[1], c[2]) for c in fires] == [("location_swap:KUMKAPI", Level.WARNING)]
     assert by_pair[("D100_KARTAL", "D100_KARTAL_DONUS")]["n"] == 0
     assert ("resolve", "location_swap:D100_KARTAL") not in alerts.calls
+    assert kumkapi["basis"] == "tahmin"
+
+
+async def test_swap_check_uses_detector_profile_once_pair_is_retrained(session_factory):
+    from src.data.repositories.model_registry_repository import ModelRegistryRepository
+    from src.services.direction_profile import SUSPECT, load_reference
+    from src.services.model_store import SOURCE_TKM
+
+    locs = await _mapped(session_factory)
+    fwd, back = locs["KUMKAPI"], locs["KUMKAPI_DONUS"]
+    await _deactivate_models(session_factory)
+    ref = load_reference()
+    rows = []
+    for day in pd.bdate_range("2020-01-20", "2020-01-31"):
+        for hour in range(24):
+            t = (day + pd.Timedelta(hours=hour)).tz_localize("Europe/Istanbul").tz_convert("UTC").to_pydatetime()
+            # her yöne karşı yönün 2025 profili yazılır: eşleme takaslı
+            for loc, code in ((fwd, "KUMKAPI_DONUS"), (back, "KUMKAPI")):
+                rows.append({"t": t, "l": loc.id, "v": float(ref[code].speed[hour])})
+    async with session_factory() as session:
+        await session.execute(text(
+            "INSERT INTO traffic_measurements (time, location_id, average_speed, direction, source) "
+            "VALUES (:t, :l, :v, 'avrupa_to_anadolu', 'tkm_segment')"
+        ), rows)
+        repo = ModelRegistryRepository(session, get_settings().prediction.default_model)
+        await repo.register(fwd.id, "KUMKAPI", "2020.02.01.0000", {"source": SOURCE_TKM})
+        assert await repo.activate(fwd.id, "2020.02.01.0000")
+        await session.commit()
+
+    alerts = _Alerts()
+    out = await lw.check_direction_swaps(session_factory, alerts, GUARD_NOW)
+    kumkapi = {tuple(r["pair"]): r for r in out}[("KUMKAPI", "KUMKAPI_DONUS")]
+    assert kumkapi["basis"] == "dedektör profili"
+    assert kumkapi["n"] == 0   # tahmin yok: tahmine dayalı kontrol karar veremezdi
+    assert kumkapi["profile"]["decision"] == SUSPECT and kumkapi["profile"]["cur_days"] == [10, 10]
+    fires = [c for c in alerts.calls if c[0] == "fire"]
+    assert [(c[1], c[2]) for c in fires] == [("location_swap:KUMKAPI", Level.WARNING)]
+    assert "dedektör profiline karşı" in fires[0][3]

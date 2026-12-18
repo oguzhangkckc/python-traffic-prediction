@@ -31,6 +31,8 @@ src/
       prediction_repository.py
       segment_repository.py  # segment_traffic + tunnel_segments bulk insert/upsert
       calendar_override_repository.py  # calendar_overrides list/upsert/delete
+      model_registry_repository.py     # model_registry: aktif sürüm, sürümler, register/activate (lokasyon başına
+                                       #   tek aktif; uq_model_registry_one_active), B2 yedeği bekleyenler
   models/           # ML model adapters (Strategy Pattern)
     catboost_model.py     # CatBoost adapter implementing ITrafficModel
     lightgbm_model.py     # LightGBM adapter (BEST: RMSE=8.02)
@@ -41,7 +43,22 @@ src/
   services/         # Business logic orchestration
     prediction_service.py  # Main prediction pipeline (recursive multi-horizon forecasting). Lag'ler yalnız
                            #   traffic_measurements'tan; tahminler lag olarak geri beslenmez. Son gerçek ölçüm
-                           #   PREDICTION_MAX_DATA_AGE_HOURS'tan eskiyse degraded (seasonal fallback, güven 0.3)
+                           #   PREDICTION_MAX_DATA_AGE_HOURS'tan eskiyse degraded (seasonal fallback, güven 0.3).
+                           #   Model sürümü model_registry'deki aktif satırdan (yoksa MODELS_DIR → imaj)
+    model_store.py         # Model dosyaları: kökler MODELS_DIR → imajdaki models_saved/ (2025 dedektör 1.0.0, asla
+                           #   silinmez), save_version (model + özellik + 2 .sha256), B2 yedeği models/<KOD>/<sürüm>/
+    model_loader.py        # Lokasyon başına model yükleyici; cache dosya yoluna bağlı, sürüm değişince (terfi /
+                           #   rollback) restart'sız yeniden yükler
+    training_data.py       # Faz 5 eğitim verisi: tkm_segment serisi + Open-Meteo Archive hava + takvim; özellikler
+                           #   canlıyla aynı; örnek = hedef + 6 lag ölçülmüş, rolling ≥ %75 ölçülmüş (interpolasyon yok)
+    backtest.py            # Vektörize recursive backtest (canlı make_prediction_row'la eşdeğer), mevsimsel profil,
+                           #   decide (terfi kuralı)
+    retrain.py             # Haftalık tur: derin backfill → dedektör şampiyonları → yön kapısı → lokasyon başına
+                           #   şampiyon/challenger(a: son 90 gün, b: 2026-04-26'dan beri)/profil → terfi → budama → B2
+    model_worker.py        # retrain_location_models (Pazar 02:00) + compute_forecast_metrics (05:15) job'ları
+    forecast_metrics.py    # location_forecast_metrics (1/6/24 sa MAE, degraded hariç) + forecast_mae:<KOD> alarmı
+    direction_profile.py   # 2025 dedektör profiline karşı yön takası ölçütü (retrain kapısı, yeniden eğitilmiş çiftin
+                           #   günlük takas kontrolü); referans reference/detector_profiles_2025.json (commit'li)
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
     segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
     segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins + export_daily_segment_bins
@@ -103,7 +120,10 @@ src/
                                       #   --show-day); işletim docs/ops.md
     find_nearest_segments.py          # Lokasyon başına aday segment tablosu (dev DB ya da --api)
     check_mapping_direction.py        # Salt okunur yön doğrulama: 2025 dedektör profili vs güncel eşleme
-                                      #   (düz/takaslı r+MAE) → docs/reports/yon_dogrulama.md
+                                      #   (düz/takaslı r+MAE) → docs/reports/yon_dogrulama.md;
+                                      #   --export-reference: referans profil JSON'unu yazar
+    retrain_models.py               # retrain turunun elle hali (--dry-run --codes --report --no-backfill --notify)
+    rollback_model.py               # Aktif model sürümünü değiştir (--location --to --list)
     archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
                     #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
                     #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
@@ -111,13 +131,14 @@ src/
                     #   restore_drill (tatbikat + CLI), metadata_backup (tablo yedeği → backups/YYYY-MM-DD/ +
                     #   restore CLI: sha256 doğrular, ON CONFLICT DO NOTHING, lokasyon id çelişkisinde yazmaz)
     source_diff_report.py # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur)
-    train_model.py  # Model training pipeline
+    train_model.py  # Tek lokasyon eğitimi: --source db (varsayılan; tkm_segment, MODELS_DIR'e, registry'de pasif,
+                    #   --activate) | --source csv (eski 2025 yolu)
 
 config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, TkmApi, Archive,
-                    #                    SegmentForecast)
+                    #                    SegmentForecast, Retrain)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0019)
+migrations/         # Alembic migrations (0001→0020)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -164,8 +185,11 @@ cd docker && docker compose -f docker-compose.dev.yml up -d
 # Data seeding
 python -m src.scripts.seed_data
 
-# Model training
-python -m src.scripts.train_model --model lightgbm --version 1.0.0 --location FSM_AVRUPA
+# Model training (tek lokasyon, DB'den; dev'de MODELS_DIR imajdaki models_saved/ olmamalı)
+MODELS_DIR=./models_retrained python -m src.scripts.train_model --location FSM_AVRUPA
+# Haftalık yeniden eğitimin elle hali (önce dry-run: DB'ye/diske yazmaz) ve rollback; işletim docs/ops.md
+python -m src.scripts.retrain_models --dry-run --no-backfill
+python -m src.scripts.rollback_model --location KUMKAPI --list
 
 # API server
 uvicorn src.api.main:app --reload --host 0.0.0.0 --port 8000
@@ -240,6 +264,9 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - SEGFC_* (segment tahmini; BIN_MINUTES/BINS_DIR/TMP_DIR/DUCKDB_* Faz 3a job'larınca kullanılıyor) → `.env.example`
 - PREDICTION_MAX_DATA_AGE_HOURS=3 (bundan eski gerçek ölçümle tahmin degraded)
 - LOCATION_GUARD_MIN_COVERAGE=0.80, LOCATION_GUARD_MAX_REMAPS=3 (sync_location_segments; .env.example)
+- RETRAIN_* (yeniden eğitim; .env.example). MODELS_DIR: prod'da compose sabitler
+  (/var/lib/traffic-archive/models, api'de salt okunur); retrain imajdaki models_saved/'e yazmayı reddeder.
+  Registry boşsa tahmin imajdaki 1.0.0 modeline düşer; ilk retrain 12 modeli 1.0.0 / detector-2025 kaydeder
 - Bin deposu (`BinStore`) gün başına bir parquet; `merge_day` mevcut satırı korur, depoyu yalnız açık
   `--overwrite` (ingest / ingest-b2 CLI) kısaltabilir
 - ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)
@@ -332,12 +359,16 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - [x] Faz 4b — restore drill (her Pazar, indirme remote'uyla; uyuşmazlık critical, 3 atlama warning, 8 gün
       bayatlık), tablo yedeği backups/YYYY-MM-DD/ + restore CLI (4.5), rclone hata sınıflandırması (kota /
       yetki / ağ / nesne yok) devre kesici + b2_access + arşiv turlarında (4.3 kalanı + 4.6)
-- [ ] Faz 5–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
+- [x] Faz 5 — yeniden eğitim: DB'den eğitim (tkm_segment), model deposu volume'de + registry'den aktif sürüm
+      (restart'sız), haftalık şampiyon/challenger/profil backtest'i (14 gün, 1+24 sa) + yön kapısı, B2 model
+      yedeği, rollback CLI, location_forecast_metrics + forecast_mae alarmı (migration 0020); ilk koşu
+      docs/reports/faz5_ilk_egitim.md
+- [ ] Faz 6–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)
 - [ ] Web/mobile frontend with Istanbul map visualization
-- [ ] Model retraining automation
+- [x] Model retraining automation (Faz 5)
 - [x] Monitoring & alerting (Faz 1; sonraki fazlar kendi kontrollerini monitor_checks'e ekler)
 - [ ] CI/CD pipeline
 - [ ] Unit & integration tests

@@ -429,7 +429,7 @@ canlı doğrulukları ölçülmüyor.
 >   - 5.3'ün "champion'dan en az %2 iyi" eşiği ayrıca geçerli.
 > - **Öncelik:** Kumkapı ve Kartal (seviye farkı en büyük).
 
-- [ ] 5.1 **DB'den eğitim:** `train_model.py`'ye `--source db` (varsayılan) ekle: veri
+- [x] 5.1 **DB'den eğitim:** `train_model.py`'ye `--source db` (varsayılan) ekle: veri
       `traffic_measurements` (`source='tkm_segment'`), hava Open-Meteo Archive (mevcut
       `preprocess_locations.py` fonksiyonları, `weather_cache` ile), takvim Faz 2 modülünden.
       `--source csv` eski yol olarak kalsın.
@@ -444,11 +444,11 @@ canlı doğrulukları ölçülmüyor.
     "atlandı (geçmiş X/28 gün)" diye raporlanır. Haftalık retrain'de günlük bütçe yavaş
     kalırsa, istenen geniş pencereyi saatlik backfill job'unun B2 bütçesiyle doldurmak da
     seçenek; tasarım Faz 5'te.
-- [ ] 5.2 **Model deposu kalıcı volume'de:** prod'da `MODELS_DIR=/var/lib/traffic-archive/models`
+- [x] 5.2 **Model deposu kalıcı volume'de:** prod'da `MODELS_DIR=/var/lib/traffic-archive/models`
       (worker ve api için; api'ye volume'ü salt okunur bağla). `model_loader` önce bu dizine, yoksa
       imajdaki `models_saved/`'e baksın. Aktif sürüm `model_registry.is_active`'ten okunsun;
       process cache'i registry'deki sürüm değişince yenilensin (restart gerekmesin).
-- [ ] 5.3 **`retrain_location_models` job'u** (haftalık, Pazar 02:00 UTC, `max_silence` 8 gün):
+- [x] 5.3 **`retrain_location_models` job'u** (haftalık, Pazar 02:00 UTC, `max_silence` 8 gün):
   - Lokasyonda ≥ 28 günlük `tkm_segment` verisi yoksa atla (rapora yaz).
   - Challenger: son 7 gün hariç eğit; son 7 gün üzerinde canlıdaki gibi **recursive** 1h ve 24h
     MAE hesapla; champion'ı aynı pencerede değerlendir (champion CSV ile eğitilmişse karşılaştırma
@@ -458,7 +458,7 @@ canlı doğrulukları ölçülmüyor.
   - Lokasyon başına son 3 sürüm saklanır; `python -m src.scripts.rollback_model --location X`
     CLI'si önceki sürüme döner.
   - Sonuç özeti Telegram'a (`info`), hata `warning`; 2 hafta üst üste başarısızlık `critical`.
-- [ ] 5.4 **Canlı doğruluk:** yeni tablo `location_forecast_metrics (date, location_id, horizon_hours, n, mae_kmh, model_version)`;
+- [x] 5.4 **Canlı doğruluk:** yeni tablo `location_forecast_metrics (date, location_id, horizon_hours, n, mae_kmh, model_version)`;
       günlük job dünkü 1h/6h/24h tahminlerini gerçekleşenle karşılaştırır. Günlük özete eklenir;
       7 günlük MAE önceki 4 haftanın ortalamasından %25 kötüleşirse `warning`.
   - *(Faz 3b notu)* Kartal (`D100_KARTAL`/`_DONUS`) ve Kumkapı (`KUMKAPI`/`_DONUS`) özette ayrıca
@@ -484,7 +484,7 @@ canlı doğrulukları ölçülmüyor.
     yönde olduğu, karşı yönle r/MAE). Rapor: `docs/reports/yon_dogrulama.md`; 2026-12-18 itibarıyla
     takas şüphesi yok. 5.3'te yeni eşleme ya da yeniden eğitimden önce bu betik koşulsun; takas
     şüphesi çıkan çiftte challenger terfi etmesin.
-- [ ] 5.5 Bellek/süre: 12 lokasyon × birkaç bin satır küçük; job worker içinde sırayla çalışabilir.
+- [x] 5.5 Bellek/süre: 12 lokasyon × birkaç bin satır küçük; job worker içinde sırayla çalışabilir.
       Süreyi raporla.
 
 **Kabul kriterleri:** dev'de backfill edilmiş veriyle job champion/challenger kararını doğru veriyor
@@ -572,6 +572,7 @@ tetiklenip champion/challenger kararını vermiş.
       almadan** exit 0 ile devam etmeli. Birim testiyle gelir.
 - [ ] 7.7 `docs/ops.md` runbook: her alarm anahtarı ne demek, ne yapılır; sır yenileme tarihleri;
       B2'den geri yükleme; model geri alma; trainer'ı elle çalıştırma.
+- [ ] 7.8 *(PR #13 notu)* `ARCHIVE_DOWNLOAD_REMOTE` boşsa ya da native `b2` tipinde bir remote'a işaret ediyorsa monitor `warning` versin (tek nesne okuyan yollar — `cat_file`, `copy_file` — BTK engeline düşer).
 
 **Kabul kriterleri:** deploy PAT olmadan (ya da süresi izlenerek) çalışıyor; sürümler sabit;
 açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runbook var.
@@ -3231,4 +3232,160 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
   - `archive_state` yedekte yok (geri yüklemede arşivleyici yalnız yeni saatleri işler; B2'deki eski saatler
     yerinde kalır). Model dosyaları yedekte yok (repo/imajla gelir).
   - Tatbikat haftada tek saat örnekler; tam doğrulama değildir. Yedekler B2'de birikir (koddan silinmez).
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 5 — Lokasyon modellerinin otomatik yeniden eğitimi
+- **Branch / PR:** `faz-5-yeniden-egitim` (PR #13 merge'ünden sonra `main` @ `47515b1`'e rebase) · PR_LINK
+- **Kapsam:** plan 5.1–5.5 + Faz 5 başındaki eğitim verisi notu + kullanıcının 2026-12-18 ek şartları (model
+  yedeği B2'de, eğitim verisinin kapsamı ve mevsim karşılaştırması, ilk eğitim raporu, takas kapısı dedektör
+  profiline karşı) + model_registry eki (prod'da registry boş: aktif satır yoksa imajdaki model; ilk tur 12
+  modeli `1.0.0` / `detector-2025` olarak kaydeder). İlk commit `5f828c8` Faz 4b takibi.
+- **Yapılanlar:**
+  - **Faz 4b takibi (`5f828c8`):** `archive_state` haftalık tablo yedeğinde (`metadata_backup`); geri
+    yüklemede yalnız eksik saatler eklenir (`ON CONFLICT DO NOTHING`), var olan satıra dokunulmaz; sıra
+    `traffic_locations` → … → `archive_state`. ops.md "Tablo yedeği" 6. adım.
+  - **Migration 0020 (`47b037c`):** `model_registry` guard'lı `CREATE` (init.sql'siz zincir için) +
+    `backup_verified_at` + lokasyon başına tek aktif kısmi unique index (`uq_model_registry_one_active`);
+    `location_forecast_metrics` (PK date, location_id, horizon_hours, model_version). ORM karşılıkları.
+    LightGBM adaptörü `holdout=0` ile tüm veriyle fit eder (erken durdurma ayrımı küçük veride son %20'yi
+    eğitimden atıyordu).
+  - **5.1 eğitim verisi** — `src/services/training_data.py`: `traffic_measurements` (`tkm_segment`)
+    saatlik seri, Open-Meteo Archive hava (yerel → UTC, `SEGFC_TMP_DIR/weather_cache`, 21 gün sonra
+    budanır), Faz 2 takvimi; özellikler canlıdaki `make_prediction_row` ile aynı (rolling t-1..t-W, eksik
+    saat fe'nin mevsimsel ortalaması). Eğitim örneği: hedef + 6 lag ölçülmüş, iki rolling penceresi ≥ %75
+    ölçülmüş; interpolasyon yok (kurtarılmış 3 saatlik günler ve kopuk lag'ler örnek olmaz).
+    `train_model.py --source db` (varsayılan; `--version` verilmezse UTC zamanı, `--activate` olmadan
+    registry'de pasif) ve `--source csv` (eski yol).
+    Derin geçmiş: retrain turu `backfill_missing`'i `RETRAIN_HISTORY_START`'tan (2026-04-26) çağırır
+    (15m → bin deposu → yerel arşiv → B2 ≤ `RETRAIN_B2_DAYS_PER_RUN` gün); saatlik job'un 10 günlük penceresi
+    dışındaki günlerin `backfill:b2_tried` işareti 120 gün (`ArchiveB2Fetcher(old_day_ttl=…)`). Nisan–Temmuz
+    bin deposu Pi'ye kopyalanınca bu günler depodan okunur.
+  - **5.2 model deposu** — `src/services/model_store.py` (kökler MODELS_DIR → imajdaki `models_saved/`,
+    dosya adları, `save_version` 4 dosya: model + özellik durumu + iki `.sha256`), `model_loader.py`
+    (registry'deki aktif sürüm ya da aktif satır yoksa ilk kökteki en yeni dosya; cache dosya yoluna bağlı,
+    sürüm değişince restart'sız yeniden yükler), `prediction_service.py` / `worker.py` / `dependencies.py`
+    aktif sürümü `ModelRegistryRepository.active` ile okur. Compose: worker ve api'ye
+    `MODELS_DIR=/var/lib/traffic-archive/models`, api'de volume `:ro`.
+  - **5.3 job** — `src/services/backtest.py` (vektörize recursive backtest; `make_prediction_row`'la eşdeğerliği
+    testli; `decide`), `src/services/retrain.py` (tur: backfill → dedektör şampiyonlarını kaydet → yön kapısı →
+    lokasyon başına değerlendirme/terfi → sürüm budama → B2 yedeği → rapor), `src/services/model_worker.py`,
+    `job_manager.py` (`retrain_location_models` Pazar 02:00, `max_silence` 8 gün, zaman aşımı 1 sa;
+    `compute_forecast_metrics` her gün 05:15; ikisi de sona eklendi, eski adlar ve sıra aynı),
+    `src/data/repositories/model_registry_repository.py`, CLI'lar `src/scripts/retrain_models.py`
+    (`--dry-run --codes --report --no-backfill --notify`) ve `src/scripts/rollback_model.py`
+    (`--location --to --list`). Model yedeği: terfi eden sürümün 4 dosyası
+    `<ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/`'e geçici klasörden klasör kopyasıyla, listelemeden boyut +
+    B2 SHA-1 doğrulaması; başarısızsa terfi olur + warning, `backup_verified_at` boş sürümler her tur
+    yeniden denenir. Alarmlar: tur özeti info, lokasyon hatası / yedek sorunu warning olay, ilk başarısız tur
+    warning, 2 tur üst üste `retrain_failed` critical.
+  - **5.4 canlı doğruluk** — `src/services/forecast_metrics.py`: hedef saatin yerel günü, her (lokasyon,
+    hedef, ufuk) için en son degraded olmayan tahmin (`DISTINCT ON`), son 7 gün her gün yeniden yazılır,
+    bayat satır silinir; 7 günlük MAE > 1.25 × önceki 28 gün (n ≥ 72 / 168) → `forecast_mae:<KOD>` warning.
+    Günlük özete dünkü 1/6/24 sa MAE'leri ve son Kartal/Kumkapı takas kontrolü (`location_swap:last`).
+    Takas: `src/services/direction_profile.py` (`check_mapping_direction`'ın profil ölçütü, betik artık
+    bunu kullanır) + commit'lenen referans `src/services/reference/detector_profiles_2025.json`
+    (`--export-reference`). Retrain kapısı her turda dedektör profiline karşı; "takas şüphesi" çıkan çiftin
+    iki yönünde de terfi yok. `check_direction_swaps`: çiftin bir yönünün aktif modeli `tkm_segment` ile
+    eğitilmişse karar dedektör profilinden, değilse eskisi gibi 24 sa tahmininden.
+  - **5.5** — süre ve tepe bellek her turun özetinde; ilk koşu `docs/reports/faz5_ilk_egitim.md`.
+  - Belgeler: `docs/ops.md` "Lokasyon modelleri" (job'lar, haftalık tur, elle koşma, rollback, model
+    dosyalarını B2'den geri yükleme, canlı doğruluk SQL'i) + alarm tablosu (`retrain_failed`,
+    `forecast_mae:<KOD>`, `location_swap` güncel) + tek seferlik olaylar; `.env.example`; `CLAUDE.md`;
+    plan 7.8 (PR #13 notu: `ARCHIVE_DOWNLOAD_REMOTE` boş ya da native b2 ise monitor warning).
+- **Plandan sapmalar ve nedenleri:**
+  - Yalnız LightGBM (`DEFAULT_MODEL`) yeniden eğitilir; prod'da kullanılan tek tür. Başka tür seçiliyse
+    tur hata verir.
+  - Backtest penceresi 14 gün (5.3'ün 7 günü yerine eğitim verisi notu); skor = (MAE1 + MAE24) / 2, %2 eşiği
+    skora uygulanır; profil şartı iki ufukta ayrı ayrı "profilden düşük". Şampiyon skoru ≤ 0 ise terfi yok
+    (bölme koruması).
+  - Mevsim karşılaştırması genelleştirildi: (a) backtest öncesi son `RETRAIN_RECENT_DAYS` (90) gün — bugün
+    "yalnız Kasım+" ile aynı aralık, zamanla kayar; (b) `RETRAIN_HISTORY_START`'tan beri (Nisan–Temmuz dahil).
+    (b) (a)'dan fazla örnek getirmiyorsa denenmez; düşük skor seçilir (eşitlikte (a)). Sabit "Kasım+" tarihi
+    birkaç ay sonra anlamını yitirirdi.
+  - Mevsimsel profil tabanı (a) aralığının (yerel saat × haftanın günü) ortalaması; backtest'e sızmaz.
+  - Rolling tanımı canlıyla aynı (t-1..t-W, eksik saat mevsimsel ortalama). CSV yolunun `prepare_dataframe`'i
+    rolling'e o saati katıyor ve interpolasyon yapıyor (sızıntı); `--source csv`'ye dokunulmadı.
+  - Backtest ve eğitimde hava Open-Meteo Archive (gerçekleşen); canlıda tahmin. Backtest bu yüzden canlıdan
+    biraz iyimser.
+  - Degraded tahminler (güven 0.3) canlı metriklere girmez: gerçek ölçüme dayanmayan tahmin modeli ölçmez.
+  - Dedektör satırlarının `trained_at`'i 2025-12-01 (verinin sonu), kayıt anı değil: rollback listesi ve
+    sıralama eğitim zamanına göre.
+  - 5.3'ün "2 hafta üst üste başarısızlık critical"i: job haftalık, yani 2 ardışık başarısız tur.
+  - Retrain, `MODELS_DIR` imajdaki `models_saved/`'e çözülüyorsa çalışmaz (dev'de modeller git'e girmesin;
+    budama imajdaki dosyayı hiçbir zaman silmez).
+  - Sürüm adı UTC `YYYY.MM.DD.HHMM`.
+  - Takas kontrolünün kararı Faz 3b'deki gibi 24 sa tahmininden; yalnız yeniden eğitilmiş çiftte dedektör
+    profiline geçer (plan 5.4 notu).
+  - `pyproject.toml`: ruff `extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]` (ruff'ın FastAPI
+    için önerdiği ayar; değişen `dependencies.py`'deki B008'ler `main`'de de vardı) ve `dependencies.py`'deki
+    kullanılmayan `Path` import'u kaldırıldı.
+- **Yeni env değişkenleri:** `RETRAIN_ENABLED`, `RETRAIN_HISTORY_START`, `RETRAIN_MIN_HISTORY_DAYS`,
+  `RETRAIN_BACKTEST_DAYS`, `RETRAIN_RECENT_DAYS`, `RETRAIN_MIN_IMPROVEMENT`, `RETRAIN_MIN_SAMPLES`,
+  `RETRAIN_KEEP_VERSIONS`, `RETRAIN_B2_DAYS_PER_RUN` (hepsi varsayılanlı, `.env.example`'da açıklamalı).
+  `MODELS_DIR` prod'da compose'dan gelir.
+- **Migration'lar:** 0020 (guard'lı, idempotent; dev DB `alembic_version=0020`, `backup_verified_at`,
+  `location_forecast_metrics`, `uq_model_registry_one_active` doğrulandı).
+- **Test çıktısı:**
+  - `pytest tests/unit -q` → `406 passed` (`origin/main` 370; yeni: test_backtest 16, test_retrain 16,
+    job_heartbeat +1, location_worker +1, monitor_worker +1, metadata_backup +1).
+  - `pytest tests/integration -m integration` (`REDIS_PORT=6380`) → `29 passed` (yeni: test_retrain_integration 5
+    — registry tek aktif + bekleyen yedekler, tam tur (terfi, kayıt, yedek, 4 haftada budama), dry-run hiçbir
+    şey yazmaz, kısa geçmiş atlanır, metrikler en son degraded olmayan tahminden —, yeniden eğitilmiş çiftte
+    takas kararı dedektör profilinden 1).
+    Bulunan sorun: mevcut takas testi dev DB'deki aktif registry satırlarını görüyordu (gerçek dev koşusundan
+    sonra KUMKAPI tkm kaynaklı) ve düşüyordu; test ön koşulunu kendisi kuruyor.
+  - `ruff check --select F,E9,B` (`origin/main`a göre değişen/yeni 35 .py) → `All checks passed!`
+  - `python -m src.services.job_manager` → 22 job; eski 20 ad ve sıra aynı, sona `retrain_location_models`,
+    `compute_forecast_metrics`.
+- **Kabul kriterleri kanıtı:**
+  - *Şampiyon/challenger kararı doğru:* sahte modellerle `tests/unit/test_retrain.py` (belirgin iyi challenger
+    terfi eder, %2 eşiği, profilden kötü challenger asla, takas şüphesi engeller, (b) ek örnek ister, dedektör
+    şampiyonu bir kez kaydedilir, budama, yedek doğrulaması, alarm seviyeleri ve fail streak) ve
+    `test_backtest.py` (`test_decide` şampiyonsuz lokasyon dahil, canlı `make_prediction_row`'la eşdeğerlik,
+    pencere sınırları, örnek kuralı). Gerçek koşu
+    (dev, gerçek TKM verisi, 2026-12-18 10:58 UTC): 12 şampiyon kaydedildi, 3 terfi (CAGLAYAN %7.0, FSM_AVRUPA
+    %25.3, KUMKAPI %55.2), 9 şampiyon kaldı; tablo ve yorum `docs/reports/faz5_ilk_egitim.md`.
+  - *Yeni sürüm restart olmadan:* aynı process (pid 61299) içinde:
+    ```
+    [KUMKAPI] model yüklendi: …/lightgbm_KUMKAPI_2026.12.18.1058.lgbm.joblib
+    1) terfi sonrası → model_version 2026.12.18.1058, 1 sa 32.0 km/s
+       [ayrı process] rollback_model → KUMKAPI: 2026.12.18.1058 → 1.0.0 aktif.
+    [KUMKAPI] model sürümü değişti: lightgbm_KUMKAPI_2026.12.18.1058.lgbm.joblib → lightgbm_KUMKAPI_1.0.0.lgbm.joblib
+    2) rollback sonrası, aynı process → model_version 1.0.0, 1 sa 56.29 km/s
+       [ayrı process] rollback_model --to 2026.12.18.1058 → KUMKAPI: 1.0.0 → 2026.12.18.1058 aktif.
+    3) ileri alma sonrası, aynı process → model_version 2026.12.18.1058, 1 sa 32.0 km/s
+    ```
+  - *Rollback çalışıyor:* yukarıdaki iki adım + `test_rollback_target_selection` (bir önceki, `--to`, dosyası
+    olmayan sürüme dönmez).
+  - *Metrik tablosu doluyor:* `compute_metrics` → `{'from': '2026-12-11', 'to': '2026-12-17', 'rows': 6,
+    'removed': 0}` (dev'de tahmin seyrek; ör. `2026-12-16 D100_15TEMMUZ_AVRUPA 1 sa 1.0.0 n 2 MAE 0.53`),
+    günlük özet satırı "Tahmin hatası (2026-12-16, MAE km/s, 1/6/24 sa)".
+  - *Model dosyası geri yükleme:* `.sha256` eşleri `sha256sum -c` biçiminde (dev'de `shasum -a 256 -c` → OK).
+    B2'ye yükleme dev'de yapılmadı (B2'ye dokunulmaz): ilk Pi turunda `backup_verified_at` dolmalı.
+  - *Süre/bellek (5.5):* Mac'te 42.2 sn, tepe RSS ~400 MB; Pi değeri ilk turun Telegram özetinde.
+- **Canlıya alırken yapılacak tek seferlik işler:** (migration 0020 deploy'da otomatik)
+  1. Doğrula: `docker exec traffic_worker sh -c 'echo $MODELS_DIR'` ve aynısı `traffic_api` →
+     `/var/lib/traffic-archive/models`; `docker exec traffic_timescaledb psql -U <kullanıcı> -d <db> -c
+     "SELECT version_num FROM alembic_version"` → `0020`.
+  2. Dry-run (DB'ye/diske yazmaz): `docker exec traffic_worker python -m src.scripts.retrain_models --dry-run
+     --no-backfill`. Beklenen: lokasyon başına geçmiş gün sayısı; < 28 gün olan "atlandı".
+  3. İlk gerçek tur: `docker exec traffic_worker python -m src.scripts.retrain_models --notify` (ya da Pazar
+     02:00 UTC). Sonra `docker exec traffic_worker python -m src.scripts.rollback_model --location KUMKAPI --list`
+     ve `SELECT l.code, r.version, r.is_active, r.backup_verified_at FROM model_registry r JOIN
+     traffic_locations l ON l.id = r.location_id ORDER BY 1, r.trained_at` (terfi edenlerde
+     `backup_verified_at` dolu olmalı). Sonucu `docs/reports/faz5_ilk_egitim.md`'ye ekle.
+  4. Ertesi gün 05:15 UTC'den sonra `location_forecast_metrics` dolu olmalı (ops.md "Canlı doğruluk" SQL'i).
+  5. Nisan–Temmuz bin deposu (B2 kotası artınca, Mac'te `ingest-b2 --from 2026-04-26 --to 2026-07-31`, ops.md
+     "Bin deposunu Pi dışında üretip kopyalama"); kopyalamadan önce 2026-05-02 öncesi bir örnek günün
+     okunduğu doğrulanmalı (aşağıda risk).
+- **Açık kalan riskler:**
+  - 2026-05-02 öncesi arşiv yapısı `ingest-b2` ile bir örnek günde doğrulanmadı (b2s3 indirmesi kullanıcı
+    iznine bağlı). Kod `year=/month=/day=/hour=*/*.parquet` düzenini okur; farklıysa Nisan–Temmuz günleri
+    boş/eksik çıkar, `store-status --incomplete` gösterir, (b) varyantı o zaman ek örnek getirmez.
+  - Terfi şartı profilden kötü bir şampiyonu tutabiliyor: ilk koşuda 4 lokasyonda (CAGLAYAN_DONUS,
+    KARTAL_DONUS, FSM_AVRUPA_DONUS, KUMKAPI_DONUS) challenger şampiyondan çok iyi ama profilden iyi değil.
+    Kural plandaki gibi bırakıldı; seçenekler raporun "Açık soru" kısmında, karar kullanıcıda.
+  - Challenger bugün ~13 günlük (277 örnek) eğitimle değerlendiriliyor; geçmiş uzadıkça kararlar değişebilir.
+  - Backtest gerçekleşen havayla; canlı hava tahmininin hatası skorlara girmez.
+  - Worker içinde "tepe bellek" process'in o ana kadarki en yüksek RSS'i (yalnız eğitim değil).
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
