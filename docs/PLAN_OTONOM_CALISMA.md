@@ -443,6 +443,23 @@ canlı doğrulukları ölçülmüyor.
     (`location_swap:*`). Yeniden eğitimden sonra model eşlenen yönün kendi verisini öğreneceği için
     karşılaştırma eğitim verisinin (İBB dedektörü) profiline karşı yapılmalı; yeni modele karşı
     takas görünmez.
+  - *(Faz 3b review notu)* Modeller lokasyon başına (`models_saved/lightgbm/lightgbm_<KOD>_1.0.0`).
+    Repoda 12 lokasyonun hepsinin modeli var: 2025 İBB dedektör verisiyle eğitildi, git'te
+    a6db92c'den (2026-05-17) beri, `COPY . .` ile imaja giriyor. `generate_predictions` tüm aktif
+    lokasyonlar için koşuyor. Review'daki "8 yeni lokasyonun modeli yok, tahmini yok" bilgisi bununla
+    çelişiyor; Pi'de doğrulanmalı (`SELECT location_id, count(*) FROM predictions WHERE created_at >
+    now() - interval '1 day' GROUP BY 1`). 0019'dan önce bu 8 lokasyonun `tkm_segment` ölçümü yoktu:
+    tahminleri degraded'dı (seasonal), takas kontrolünün eşleşen satırı da yoktu (n=0). Kontrol
+    7 günde ≥ 72 saat ister, bu yüzden deploy'dan sonraki ~3 gün n < 72 ile pasif: alarm da resolve
+    da yok.
+  - Bugünkü modeller dedektörle eğitildiği için takas kontrolü şimdilik bağımsız bir referansa karşı
+    çalışıyor. Yeniden eğitim aynı eşlemenin TKM geçmişiyle yapılınca kontrol yalnız **sonradan**
+    olan takası yakalar; ilk eşlemenin yanlışlığını model öğrenir. İlk eşleme için bağımsız referans:
+    `src/scripts/check_mapping_direction.py`. Bu betik 2025 dedektör profilini güncel eşlemenin
+    profiliyle düz ve takaslı karşılaştırır (hafta içi saatlik şekil = sabah/akşam zirvesinin hangi
+    yönde olduğu, karşı yönle r/MAE). Rapor: `docs/reports/yon_dogrulama.md`; 2026-12-18 itibarıyla
+    takas şüphesi yok. 5.3'te yeni eşleme ya da yeniden eğitimden önce bu betik koşulsun; takas
+    şüphesi çıkan çiftte challenger terfi etmesin.
 - [ ] 5.5 Bellek/süre: 12 lokasyon × birkaç bin satır küçük; job worker içinde sırayla çalışabilir.
       Süreyi raporla.
 
@@ -2598,6 +2615,130 @@ korelasyon için geçerli hafta içi / hafta sonu günü; son hız = 17.12 14:07
      karşı yön zaten açı filtresine takılır.
   4. **Dev DB'de bırakılan veri:** 12 lokasyonun 2026-11-14 → 12-16 `tkm_segment` satırları ve
      yeniden hesaplanmış 15 Temmuz değerleri. Zararsız; testler 2020 tarihli ve rollback'li.
+
+#### Faz 3b — Review düzeltmeleri (2026-12-18)
+- **Branch / PR:** `faz-3b-duzeltme` (`main` @ `ce5a8ec`'den, PR #10 merge'ü sonrası) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/11
+  `faz-3b-esleme`'de merge edilmemiş commit yoktu; taşınacak bir şey çıkmadı.
+- **Yapılanlar — Engelleyici 1 (bin deposunda tam gün kısmi günle eziliyordu):**
+  1. `BinStore.day_hours(day)` yalnız `bin_start`'ı okur. `BinStore.merge_day(day, table)`:
+     - gün yoksa yazar;
+     - varsa (`segment_id`, `bin_start`) anahtarında left-anti join yapar; çakışmada mevcut satır kalır;
+     - birleşimi geçici dosya + rename ile atomik yazar;
+     - gün başına `fcntl` kilidi tutar (`date=…/.lock`).
+     `src/segment_forecast/store.py`. `hour_ranges()` saat kümesini "00–02, 05" biçiminde yazar.
+  2. `ingest_local` / `ingest_from_b2`'ye `merge=True` eklendi. Dört backfill fetcher'ı da artık
+     yalnız birleştiriyor: `LocalArchiveFetcher`, `ArchiveB2Fetcher`
+     (`src/services/location_worker.py`) ile `_CliLocalFetcher`, `_CliB2Fetcher`
+     (`src/scripts/backfill_location_measurements.py`). `ingest` / `ingest-b2` CLI'larının açık
+     `--overwrite`'ı aynı kaldı.
+  3. `DayFetcher.can_fetch(day, hours)`: `backfill_missing` günün bekleyen saatlerini geçiriyor.
+     - Yerel fetcher'lar yalnız bekleyen ∩ (yerel dosya saatleri − depo saatleri) boş değilse çalışır
+       (`local_hours_to_add`).
+     - Dört fetcher da `day_settled` kuralına uyar (gün bittikten 2 sa sonra; bugün yazılmaz).
+     - CLI artık bunu da yapıyor; `B2_SETTLE` / `_day_settled` tek `location_measurements.day_settled`
+       oldu.
+  4. `export_daily_segment_bins` (`src/services/segment_forecast_worker.py`), penceredeki (son 20 gün,
+     bugün hariç) her gün için `segment_traffic_15m`'deki saatleri depodaki saatlerle karşılaştırır.
+     - Eksik saat varsa (gün yoksa: hepsi) yalnız o saatleri 15m'den çeker ve `merge_day` ile yazar.
+     - Log satırı: `2026-12-17 ← 15m, 13 saat (00–12), N satır eklendi`.
+  5. `python -m src.segment_forecast.cli store-status --store <dir> [--from --to] [--incomplete]`:
+     gün, saat (`24/24` ya da `EKSİK 00–12`), satır ve özet satırı. `docs/ops.md` "Bin deposunun
+     durumu".
+- **Yapılanlar — Engelleyici 2 (kısmi TKM kesintisinde toplu ve kalıcı yeniden eşleme):**
+  1. **Kapsama kapısı:** son 24 saatte `speed_kmh`'si dolu DISTINCT segment / `segment_geometry`
+     satır sayısı < `LOCATION_GUARD_MIN_COVERAGE` (0.80) ise:
+     - hiçbir şey yazılmaz;
+     - alarm resolve edilmez;
+     - warning log düşülür ve `{"skipped": "kapsama %NN", "coverage": …}` döner.
+     Kapı geçilince çıktıda `coverage` yine var (`guard_mappings`, `location_guard.coverage_ratio`).
+  2. **Toplu sınır:** bir turda kırık lokasyon > `LOCATION_GUARD_MAX_REMAPS` (3) ise:
+     - hiçbiri yeniden eşlenmez;
+     - tek critical gider (`location_mapping:_bulk`): "N lokasyon aynı anda kayıp; muhtemelen
+       kaynak/geometri sorunu; eşlemeler değiştirilmedi: KOD [ids], …".
+     Sınırın altındaki turda bu anahtar resolve edilir. Sağlam lokasyonların anahtarları her
+     durumda resolve edilir.
+  3. `config/settings.py` `LocationGuardSettings`, `.env.example` (yorumlu).
+- **Yapılanlar — engelleyici olmayanlar:**
+  - `RemapPlan.describe()`: "Geçmiş saatler eski segmentle kaldı; gerekirse: python -m
+    src.scripts.recompute_location_history --codes <KOD> --dry-run".
+  - `docs/ops.md`: kapsama kapısı, toplu sınır, `location_mapping:_bulk` alarm satırı, "Bin deposu asla
+    kısalmaz" ve CLI'da da settle kuralı.
+  - 5.4 notu eklendi (yukarıda). **Not:** review'daki "8 yeni lokasyonun modeli yok, tahmini yok"
+    bilgisi repoyla çelişiyor: 12 modelin hepsi git'te ve imajda, `generate_predictions` tüm aktif
+    lokasyonlarda koşuyor. Not doğrulanmış bilgiyle yazıldı; Pi'de kontrol için SQL notta.
+  - `job_manager.py`: `export_daily_segment_bins` ve `sync_location_segments` **açıklamaları**
+    yeni davranışa göre güncellendi. Adlar ve zamanlamalar aynı.
+- **Ek iş — yön doğrulama raporu (salt okunur):**
+  - Betik: `src/scripts/check_mapping_direction.py`; rapor: `docs/reports/yon_dogrulama.md`.
+  - **Referans:** `datasets_for_preprocessing/locations/<kod>.csv` (gitignore'da, yalnız yerelde).
+    İBB dedektörü, 2025-01-01 → 2025-11-30; gidiş = `GIDISHIZ`, dönüş = `DONUSHIZ`, çiftin iki
+    yönü aynı dedektörden.
+  - **Güncel:** Mac'teki `segment_bins`, 2026-11-14 → 12-16, 0019 sonrası eşleme.
+  - **Saat kayması:** 0 (ort. r 0.81; −3: 0.48, +3: 0.30). 2025 verisi zaten TR saatinde.
+  - **Sonuç: takas şüphesi yok.**
+    - 15 Temmuz *uyumlu* (Δr +0.25, ΔMAE +9.4). Ayırt edici saatler 12–16 TR; 2025'te gidiş ~40,
+      dönüş ~70 km/s.
+    - Kartal *belirsiz*, ama takas yönünde değil (Δr +0.06, ΔMAE −0.4).
+    - Kumkapı *uyumlu*, ama yalnız gidiş tarafına dayanıyor; dönüş profilleri düz.
+    - Çağlayan, Kozyatağı ve FSM *uyumlu*.
+  - Kontrol olarak eski 15 Temmuz eşlemesi ([10444]/[444]) r'de takası gösteriyor (Δr −0.14).
+  - Eşleme değiştirilmedi, migration yazılmadı.
+- **Plandan sapmalar:**
+  1. **Madde 4'teki saat kümesi** `SELECT DISTINCT date_trunc('hour', bin_start)` ile değil,
+     `generate_series` saatleri üzerinde saat başına `EXISTS` ile alınıyor (`_HOURS_SQL`).
+     - Küme aynı: `test_export_hours_sql_matches_distinct_date_trunc` iki sorguyu dev DB'de
+       karşılaştırıyor.
+     - Neden: DISTINCT, 20 günlük ~25M satırı Pi'de tarar; EXISTS `bin_start` indeksinde ilk satırda
+       durur.
+  2. **`merge_day`'e gün kilidi eklendi** (istenmemişti). `backfill_location_measurements` (:25,
+     timeout 30 dk) ile 00:40 export'u aynı günü aynı anda birleştirebilir; docker exec ile koşan CLI
+     de öyle. Kilit olmasa biri diğerinin eklediğini okuma–yazma arasında kaybederdi.
+  3. **B2 fetcher'larında saat filtresi yok.** Yalnız birleştirir ve settle kuralına uyar. B2'deki
+     saatleri öğrenmek ayrı listeleme çağrısı demek; B2 varsayılan kapalı.
+  4. **Madde 11'deki bilgi düzeltildi** (yukarıda); karar sizde.
+- **Yeni env değişkenleri:** `LOCATION_GUARD_MIN_COVERAGE=0.80`, `LOCATION_GUARD_MAX_REMAPS=3`
+  (`.env.example`). `.env`'e dokunulmadı.
+- **Migration'lar:** yok.
+- **Test çıktısı:**
+  - `REDIS_PORT=6380 REDIS_PASSWORD= pytest tests/unit -q` → `295 passed, 1 warning in 11.93s`
+  - `pytest tests/integration -m integration -q` → `20 passed in 18.75s` (dev compose + 6380 Redis)
+  - `ruff check --select F,E9,B <değişen/yeni 18 .py>` → `All checks passed!`
+  - `python -m src.services.job_manager` → 19 job, adlar ve zamanlamalar `main`'dekiyle aynı.
+- **Kabul kriterleri kanıtı (review'un madde 6 ve 9 testleri):**
+
+  | İstenen | Test |
+  |---|---|
+  | Tam depo günü + kısmi yerel fetch → satır azalmıyor, saatler birleşim | `test_bin_store_merge.py::test_partial_local_fetch_into_full_store_day_unions_hours` (gerçek `ingest_local`), `::test_merge_day_keeps_existing_rows_and_never_shrinks`, `::test_local_fetch_completes_store_day_that_lost_hours` |
+  | CLI fetcher bugünü yazmıyor | `::test_cli_fetchers_never_write_today_or_unsettled_day`, `::test_day_settled_rule` |
+  | Export 13–23 saatli günü 15m'den 24 saate tamamlıyor | `::test_export_completes_partial_store_day_from_15m` (12-17 13–23 → 24; 12-18 yoktu → 24; yalnız eksik saatler çekiliyor) |
+  | Tam günde export no-op | `::test_export_full_day_is_noop_and_missing_day_is_written` |
+  | Yerel saatler depo saatlerinin alt kümesiyken fetch yok | `test_b2_download_breaker.py::test_local_fetcher_rules` (alt küme → hayır; 13–23 depo + yerel {2,20}: bekleyen {2,3} → evet, {3,4} → hayır, {20} → hayır) |
+  | store-status eksik saatleri işaretliyor | `test_bin_store_merge.py::test_store_status_marks_missing_hours`; Mac deposunda: `2026-11-14  13/24  636.589  EKSİK 00–10` (toplamanın başladığı gün), `özet: 33 gün … 32 tam, 1 eksik saatli, 0 yok` |
+  | Kapsama %50 → UPDATE yok, skipped, resolve yok | `test_location_guard.py::test_guard_skips_on_low_coverage_without_writing_or_resolving`; dev DB'de `test_guard_low_coverage_writes_nothing` |
+  | 4 kırık (hepsinin adayı var) → UPDATE yok, tek critical | `::test_guard_bulk_breakage_changes_nothing_and_fires_one_critical` |
+  | Sınırda (3) yeniden eşleme sürüyor, `_bulk` resolve | `::test_guard_at_limit_remaps_and_resolves_bulk_key` |
+  | Mevcut tekli remap testi geçiyor + recompute ipucu | `::test_guard_single_remap_warning_points_to_recompute`; entegrasyon `test_guard_*` (20 passed) |
+
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. Deploy sonrası depo durumu:
+     `docker exec traffic_worker python -m src.segment_forecast.cli store-status --incomplete`.
+     2026-12-17 ve 12-18 eksik görünmeli (12-17: 13–23, 12-18: 00–06).
+  2. İlk 00:40 UTC'den sonra worker logunda `export_daily_segment_bins: 2026-12-17 ← 15m, …` ve
+     `2026-12-18 ← 15m, …`. Ardından aynı `store-status --incomplete` iki gün için boş dönmeli
+     (24/24). 15m retention 21 gün; bu pencere içinde kendiliğinden düzelir.
+  3. İlk 05:00 UTC'den sonra `sync_location_segments: {… "coverage": 0.9x …}`. Kapsama 0.80 altında
+     görünürse `skipped` satırı gelir; bu, TKM kısmi veri veriyordur.
+  4. Takas kontrolünün n'i için 5.4 notundaki `predictions` sorgusu (8 lokasyonun tahmini var mı).
+- **Açık kalan riskler:**
+  1. **20 günden eski kısa günler kendiliğinden düzelmez** (15m retention 21 gün). Mac deposunda
+     2026-11-14 00–10 eksik; bu, toplamanın başladığı gün, veri hiç yok. Daha eski bir gün kısa
+     kalırsa yolu `ingest-b2 --overwrite` (`docs/ops.md`).
+  2. **Kapsama paydası `segment_geometry`.** Geometri tablosu TKM'nin şu an servis ettiğinden çok
+     büyürse (haftalık senkron) kapsama düşük görünüp guard sürekli atlayabilir. Log satırındaki
+     `coverage` ile izlenir; gerekirse eşik ayarlanır.
+  3. **Kartal ve Kumkapı'da temsil sorusu** (yön değil): [10325] gece ~100 km/s, dedektör 75–86.
+     [2095] akşam 27 km/s, dedektörün 2025'teki en düşüğü 52. Yön raporunda ayrıntı var; karar sizde.
 
 ### Faz 4a — Arşiv kurtarma, indirme yolu, koşullu silme, monitor
 - **Branch / PR:** `faz-4a-arsiv-kurtarma` (`main` @ `f95d224`'dan) ·

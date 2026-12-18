@@ -222,7 +222,7 @@ _JOBS = [
         timeout=1800,
     ),
     _job(
-        "Depoda olmayan son günlerin 15 dk özetlerini bin deposuna (parquet) yazar.",
+        "Son 20 günde depoda olmayan gün ya da saatleri 15 dk özetlerinden bin deposuna birleştirir (kısaltmaz).",
         "Her gece 00:40",
         export_daily_segment_bins,
         _DAILY,
@@ -247,7 +247,8 @@ _JOBS = [
     # ── Lokasyon eşlemesi koruması (Faz 3b, plan 3.3) ─────────────────────────
     _job(
         "Segmenti geometriden düşen/24 sa verisiz lokasyonu ±45°, ≤ 200 m içinde yeniden eşler (warning); "
-        "aday yoksa critical. Kartal/Kumkapı gidiş-dönüş takası şüphesi (24 sa ufku MAE).",
+        "aday yoksa critical. Kapsama < LOCATION_GUARD_MIN_COVERAGE ise atlar; MAX_REMAPS'ten fazla "
+        "kırıksa hiçbirini değiştirmez (critical). Kartal/Kumkapı gidiş-dönüş takası şüphesi (24 sa ufku MAE).",
         "Her gün 05:00 (pazartesi 04:00 geometri senkronundan sonra)",
         sync_location_segments,
         _DAILY,

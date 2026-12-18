@@ -14,6 +14,7 @@ from src.services.location_mapping import Candidate, bearing_diff
 MAX_DISTANCE_M = 200.0
 MAX_BEARING_DIFF = 45.0
 LIVE_WINDOW = timedelta(hours=24)
+RECOMPUTE_HINT = "python -m src.scripts.recompute_location_history --codes {code} --dry-run"
 
 # Faz 3b'de düşük güvenle eşlenen (gidiş, dönüş) çiftleri: yön takası canlı veriyle izlenir.
 SWAP_WATCH: tuple[tuple[str, str], ...] = (
@@ -76,7 +77,9 @@ class RemapPlan:
             f"{bearing_diff(c.bearing, self.mapping.bearing):.0f}°)"
             for s, c in self.replacements.items()
         ]
-        return f"{self.mapping.code} {old} → {list(self.new_ids)}: " + "; ".join(parts)
+        return (f"{self.mapping.code} {old} → {list(self.new_ids)}: " + "; ".join(parts)
+                + ". Geçmiş saatler eski segmentle kaldı; gerekirse: "
+                + RECOMPUTE_HINT.format(code=self.mapping.code))
 
 
 def plan_remap(
@@ -92,6 +95,16 @@ def plan_remap(
         taken.add(c.segment_id)
     new_ids = tuple(replacements[s].segment_id if s in replacements else s for s in m.segment_ids)
     return RemapPlan(m, lost, replacements, new_ids)
+
+
+def coverage_ratio(live_segments: int, geometry_segments: int) -> float:
+    """Son 24 saatte verisi gelen segment / geometrideki segment. Geometri boşsa 0 (karar verilemez)."""
+    return live_segments / geometry_segments if geometry_segments else 0.0
+
+
+def too_many_broken(n_broken: int, max_remaps: int) -> bool:
+    """Aynı turda çok sayıda lokasyonun kırılması tek tek kayıp değil, kaynak/geometri sorunudur."""
+    return n_broken > max_remaps
 
 
 @dataclass(frozen=True)

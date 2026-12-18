@@ -18,14 +18,17 @@ böylece eğitim ve canlı tahmin aynı ön işlemeyi görür.
 
 from __future__ import annotations
 
+import fcntl
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 logger = logging.getLogger(__name__)
@@ -83,6 +86,51 @@ class BinStore:
         tmp.replace(path)  # atomik
         return path
 
+    def day_hours(self, day: date) -> set[int]:
+        """Günde en az bir bin'i olan UTC saatleri (yalnız bin_start okunur)."""
+        path = self.day_path(day)
+        if not path.exists():
+            return set()
+        col = pq.read_table(path, columns=["bin_start"]).column("bin_start")
+        lo = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        inside = pc.and_(pc.greater_equal(col, pa.scalar(lo, col.type)),
+                         pc.less(col, pa.scalar(lo + timedelta(days=1), col.type)))
+        return {int(h) for h in pc.unique(pc.hour(pc.filter(col, inside))).to_pylist()}
+
+    def day_rows(self, day: date) -> int:
+        path = self.day_path(day)
+        return pq.ParquetFile(path).metadata.num_rows if path.exists() else 0
+
+    def merge_day(self, day: date, table: pa.Table) -> int:
+        """Yeni satırları günün mevcut satırlarıyla birleştirir; (segment_id, bin_start) çakışmasında
+        mevcut satır kalır, yani gün asla kısalmaz. Eklenen satır sayısını döner."""
+        new = normalize_bins_table(table)
+        with self._day_lock(day):
+            path = self.day_path(day)
+            if not path.exists():
+                self.write_day(day, new)
+                return new.num_rows
+            old = normalize_bins_table(pq.read_table(path))
+            keys = ["segment_id", "bin_start"]
+            added = new.join(old.select(keys), keys=keys, join_type="left anti")
+            if added.num_rows == 0:
+                return 0
+            merged = pa.concat_tables([old, normalize_bins_table(added)])
+            self.write_day(day, merged.sort_by([("bin_start", "ascending"), ("segment_id", "ascending")]))
+            return added.num_rows
+
+    @contextmanager
+    def _day_lock(self, day: date):
+        # Worker job'ları ve docker exec ile koşan CLI aynı günü birleştirirse okuma-yazma arası kaybolmasın.
+        lock = self.day_path(day).parent / ".lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock, "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
     def read_range(
         self,
         start: pd.Timestamp,
@@ -111,6 +159,19 @@ class BinStore:
         if segment_ids is not None and filters is None:
             mask &= df["segment_id"].isin(segment_ids)
         return df.loc[mask].reset_index(drop=True)
+
+
+def hour_ranges(hours) -> str:
+    """[0, 1, 2, 5] → "00–02, 05"."""
+    hours = sorted(hours)
+    out, i = [], 0
+    while i < len(hours):
+        j = i
+        while j + 1 < len(hours) and hours[j + 1] == hours[j] + 1:
+            j += 1
+        out.append(f"{hours[i]:02d}" if i == j else f"{hours[i]:02d}–{hours[j]:02d}")
+        i = j + 1
+    return ", ".join(out)
 
 
 def _utc(ts) -> pd.Timestamp:

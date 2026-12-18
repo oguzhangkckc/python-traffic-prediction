@@ -21,21 +21,25 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from config.settings import get_settings
-from src.services.location_measurements import backfill_missing, floor_hour
+from src.services.location_measurements import backfill_missing, day_settled, floor_hour, local_hours_to_add
 
 logger = logging.getLogger(__name__)
 
 
 class _CliLocalFetcher:
-    def __init__(self, settings, store) -> None:
+    """Job'daki LocalArchiveFetcher kuralları (Redis işareti hariç): oturmuş gün, yalnız depoya yeni
+    saat ekleyebiliyorsa, birleştirerek."""
+
+    def __init__(self, settings, store, now: datetime) -> None:
         self._archive = settings.archive
         self._seg = settings.segment_forecast
         self._store = store
+        self._now = now
 
-    async def can_fetch(self, day: date) -> bool:
-        from src.segment_forecast.ingest import day_files
-
-        return bool(await asyncio.to_thread(day_files, Path(self._archive.local_dir), day))
+    async def can_fetch(self, day: date, hours: set[int]) -> bool:
+        if not day_settled(day, self._now):
+            return False
+        return bool(hours & await asyncio.to_thread(local_hours_to_add, self._archive.local_dir, self._store, day))
 
     async def fetch(self, day: date) -> None:
         from src.segment_forecast.ingest import ingest_local
@@ -44,8 +48,8 @@ class _CliLocalFetcher:
         try:
             stats = await asyncio.to_thread(
                 ingest_local, Path(self._archive.local_dir), self._store, day, day,
-                self._seg.bin_minutes, True, self._seg.duckdb_threads,
-                memory_limit=self._seg.duckdb_memory_limit, spill_dir=spill,
+                self._seg.bin_minutes, False, self._seg.duckdb_threads,
+                memory_limit=self._seg.duckdb_memory_limit, spill_dir=spill, merge=True,
             )
             logger.info("Yerel arşiv %s: %s", day, stats)
         finally:
@@ -53,15 +57,16 @@ class _CliLocalFetcher:
 
 
 class _CliB2Fetcher:
-    def __init__(self, settings, store) -> None:
+    def __init__(self, settings, store, now: datetime) -> None:
         self._archive = settings.archive
         self._seg = settings.segment_forecast
         self._store = store
+        self._now = now
 
-    async def can_fetch(self, day: date) -> bool:
+    async def can_fetch(self, day: date, hours: set[int]) -> bool:
         from src.infrastructure.rclone import download_remote
 
-        return bool(self._archive.enabled and download_remote(self._archive))
+        return bool(self._archive.enabled and download_remote(self._archive) and day_settled(day, self._now))
 
     async def fetch(self, day: date) -> None:
         from src.segment_forecast.ingest import ingest_from_b2
@@ -70,8 +75,8 @@ class _CliB2Fetcher:
         try:
             stats = await asyncio.to_thread(
                 ingest_from_b2, self._archive, self._store, day, day, base,
-                self._seg.bin_minutes, True, self._seg.duckdb_threads,
-                memory_limit=self._seg.duckdb_memory_limit,
+                self._seg.bin_minutes, False, self._seg.duckdb_threads,
+                memory_limit=self._seg.duckdb_memory_limit, merge=True,
             )
             logger.info("B2 %s: %s", day, stats)
         finally:
@@ -87,14 +92,12 @@ async def run(start: date, end: date, b2_days: int) -> dict:
     from src.segment_forecast.store import BinStore
 
     settings = get_settings()
+    now = datetime.now(timezone.utc)
     lo = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
-    hi = min(
-        datetime(end.year, end.month, end.day, tzinfo=timezone.utc) + timedelta(days=1),
-        floor_hour(datetime.now(timezone.utc)),
-    )
+    hi = min(datetime(end.year, end.month, end.day, tzinfo=timezone.utc) + timedelta(days=1), floor_hour(now))
     store = BinStore(settings.segment_forecast.bins_dir)
-    b2 = _CliB2Fetcher(settings, store) if b2_days > 0 else None
-    local = _CliLocalFetcher(settings, store)
+    b2 = _CliB2Fetcher(settings, store, now) if b2_days > 0 else None
+    local = _CliLocalFetcher(settings, store, now)
     try:
         report = await backfill_missing(
             AsyncSessionLocal, lo, hi, store, b2, b2_budget=b2_days, local=local, local_budget=(hi - lo).days + 1,
