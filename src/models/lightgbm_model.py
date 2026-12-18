@@ -48,12 +48,19 @@ class LightGBMTrafficModel(ITrafficModel):
     def version(self) -> str:
         return self._version
 
-    def train(self, features: "pd.DataFrame", target: "pd.Series") -> None:
+    def train(self, features: "pd.DataFrame", target: "pd.Series", holdout: float = 0.2) -> None:
+        """holdout: sondaki bu oran fit'e girmez, yalnız metrik için ayrılır; 0 → tüm veriyle fit."""
         from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_score
         from sklearn.model_selection import train_test_split
 
+        if holdout <= 0:
+            self._model.fit(features, target)
+            self._is_trained = True
+            self._metrics = {}
+            return
+
         X_train, X_val, y_train, y_val = train_test_split(
-            features, target, test_size=0.2, shuffle=False
+            features, target, test_size=holdout, shuffle=False
         )
 
         self._model.fit(
