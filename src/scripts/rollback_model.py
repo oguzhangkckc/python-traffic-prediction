@@ -1,5 +1,6 @@
 """Lokasyon modelini başka bir sürüme döndürür (model_registry.is_active). Çalışan worker/API bir sonraki
-tahminde aktif sürümü yeniden çözer ve dosyası değiştiyse yükler; restart gerekmez.
+tahminde aktif sürümü yeniden çözer ve dosyası değiştiyse yükler; restart gerekmez. Sürüm bir LightGBM modeli
+ya da mevsimsel profil (metrics.kind = profile) olabilir; ikisi aynı ailede, aynı şekilde geri alınır.
 
 Kullanım (prod'da worker container'ında):
   python -m src.scripts.rollback_model --location KUMKAPI --list
@@ -53,12 +54,13 @@ async def run(code: str, to: str | None, list_only: bool) -> int:
                 return 2
             repo = ModelRegistryRepository(session, model_name)
             versions = await repo.versions(loc_id)
-            available = {v.version for v in versions if find_version(roots, model_name, code, v.version)}
+            available = {v.version for v in versions if find_version(roots, model_name, code, v.version, v.kind)}
             if list_only or not versions:
                 print(f"{code} ({model_name}; kökler: {', '.join(str(r) for r in roots)})")
                 for v in versions:
                     trained = f"{v.trained_at:%Y-%m-%d %H:%M} UTC" if v.trained_at else "-"
-                    print(f"  {'*' if v.is_active else ' '} {v.version:<18} {v.source or '-':<14} eğitim {trained}"
+                    print(f"  {'*' if v.is_active else ' '} {v.version:<18} {v.kind or model_name:<9} "
+                          f"{v.source or '-':<14} eğitim {trained}"
                           f" · dosya {'var' if v.version in available else 'YOK'}"
                           f" · B2 {'doğrulandı' if v.backup_verified_at else '-'}")
                 if not versions:
@@ -74,7 +76,8 @@ async def run(code: str, to: str | None, list_only: bool) -> int:
                 print(f"etkinleştirilemedi: {target}", file=sys.stderr)
                 return 1
             await session.commit()
-        print(f"{code}: {old or '-'} → {target} aktif. Sonraki tahmin turunda (her saat :07) kullanılır.")
+        kind = next((v.kind or model_name for v in versions if v.version == target), model_name)
+        print(f"{code}: {old or '-'} → {target} ({kind}) aktif. Sonraki tahmin turunda (her saat :07) kullanılır.")
         return 0
     finally:
         await engine.dispose()

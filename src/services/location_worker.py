@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -41,6 +42,10 @@ B2_TRIED_TTL = timedelta(days=BACKFILL_DAYS + 2)
 B2_RETRY_AFTER_ERROR = timedelta(hours=6)
 B2_TRIED_KEY = "backfill:b2_tried:{day}"
 B2_IN_PROGRESS = "in_progress"
+# Derin geçmişte (yeniden eğitim) indirmeden önce günün saat dosyaları listelenir; azsa gün indirilmez
+DEEP_MIN_HOUR_FILES = 20
+DEEP_LISTINGS_PER_RUN = 120
+_HOUR_FILE = re.compile(r"^hour=(\d{2})/segment_traffic_[^/]+\.parquet$")
 # ARQ'da kayıtlı adı (job_manager.UnifiedWorkerSettings.functions); test eşleşmeyi doğrular
 STARTUP_CATCHUP_JOB = "location_startup_catchup"
 
@@ -108,7 +113,9 @@ class LocalArchiveFetcher:
 class ArchiveB2Fetcher:
     """Bir günün ham arşivini indirme remote'undan indirip bin deposuna özetler. Her gün en fazla bir
     kez denenir (Redis işareti); hata olursa B2_RETRY_AFTER_ERROR sonra tekrar. Devre kesici açıkken
-    hiç denenmez."""
+    hiç denenmez. Derin günde (old_day_ttl verilmiş, saatlik pencerenin dışında) önce saat dosyaları
+    --fast-list ile listelenir (gün başına tek Class C); < DEEP_MIN_HOUR_FILES ise gün indirilmez, işaret
+    old_day_ttl kadar kalır, missing_days'e yazılır."""
 
     def __init__(
         self, redis: Any, archive_settings: Any, seg_settings: Any, store: Any, now: datetime,
@@ -121,13 +128,29 @@ class ArchiveB2Fetcher:
         self._now = now
         self._breaker = breaker
         self._old_day_ttl = old_day_ttl
+        self._listings = 0
+        self.missing_days: list[dict[str, Any]] = []
+
+    def _is_deep(self, day: date) -> bool:
+        return self._old_day_ttl is not None and day < self._now.date() - B2_TRIED_TTL
 
     def _tried_ttl(self, day: date) -> timedelta:
         # Saatlik job'un penceresi dışındaki gün (yeniden eğitimin derin geçmişi): B2'de olmayan gün her
         # turda bütçeyi yemesin; indirilen gün zaten bin deposunda kalır.
-        if self._old_day_ttl is not None and day < self._now.date() - B2_TRIED_TTL:
+        if self._is_deep(day):
             return self._old_day_ttl
         return B2_TRIED_TTL
+
+    async def _hour_files(self, day: date) -> int | None:
+        """B2'deki saat dosyası sayısı; listeleme hatasında None (indirme yine denenir)."""
+        from src.infrastructure.rclone import list_paths
+
+        try:
+            paths = await asyncio.to_thread(list_paths, self._archive, self._day_dir(day))
+        except Exception as exc:
+            logger.warning("backfill: %s B2 listelemesi başarısız, indirme denenecek: %s", day, exc)
+            return None
+        return len({m.group(1) for p in paths if (m := _HOUR_FILE.match(p))})
 
     async def can_fetch(self, day: date, hours: set[int]) -> bool:
         from src.infrastructure.rclone import download_remote
@@ -138,7 +161,23 @@ class ArchiveB2Fetcher:
             return False
         if self._breaker is not None and await self._breaker.is_open():
             return False
-        return not await self._redis.exists(B2_TRIED_KEY.format(day=day.isoformat()))
+        key = B2_TRIED_KEY.format(day=day.isoformat())
+        if await self._redis.exists(key):
+            return False
+        if not self._is_deep(day):
+            return True
+        if self._listings >= DEEP_LISTINGS_PER_RUN:
+            return False
+        self._listings += 1
+        found = await self._hour_files(day)
+        if found is None or found >= DEEP_MIN_HOUR_FILES:
+            return True
+        await self._redis.set(key, json.dumps({"listed_hours": found, "skipped": "B2'de eksik gün"}),
+                              ex=int(self._tried_ttl(day).total_seconds()))
+        self.missing_days.append({"day": day.isoformat(), "hours": found})
+        logger.warning("backfill: %s B2'de eksik gün (%d saat dosyası < %d), indirilmedi",
+                       day, found, DEEP_MIN_HOUR_FILES)
+        return False
 
     def _day_dir(self, day: date) -> str:
         from src.infrastructure.rclone import download_remote

@@ -1,4 +1,5 @@
-"""Faz 5: eğitim verisi örnek kuralı, backtest'in canlıyla eşdeğerliği ve terfi kuralı."""
+"""Faz 5/5b: eğitim verisi örnek kuralı, tam gün kuralı, backtest'in canlıyla eşdeğerliği (model ve profil),
+en iyi tahminci kuralı."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import pandas as pd
 import pytest
 
 from src.data.preprocessors.holiday_calendar import is_holiday
+from src.models.profile_model import ProfileTrafficModel
 from src.services import backtest as bt
 from src.services import training_data as td
 
@@ -181,37 +183,119 @@ def test_prune_weather_cache(tmp_path):
     assert not old.exists() and new.exists()
 
 
+def test_full_days_only_drops_local_days_under_twenty_hours():
+    idx = pd.date_range("2026-11-01 21:00", periods=24 * 3, freq="h", tz="UTC")   # yerel 00:00'dan 3 gün
+    s = pd.Series(50.0, index=idx).drop(idx[24:29])                                 # ikinci gün 19 saat
+    s = pd.concat([s, pd.Series(40.0, index=pd.date_range("2026-11-10 09:00", periods=3, freq="h", tz="UTC"))])
+    out = td.full_days_only(s)
+    assert out.notna().sum() == 48 and out[idx[29:48]].isna().all()
+    assert out["2026-11-10"].isna().all()                                           # kurtarılmış 3 saatlik gün
+    grid = td.hourly_grid(s.index.min(), s.index.max() + td.HOUR)
+    assert td.full_days_only(s.reindex(grid)).notna().sum() == 48                 # ızgarada da aynı
+    s20 = pd.Series(50.0, index=idx[:24]).drop(idx[:4])
+    assert td.full_days_only(s20).notna().sum() == 20
+
+
 S = bt.Scores
 
 
-@pytest.mark.parametrize("challenger,champion,profile,suspect,promote", [
-    (S(5.0, 9.0, 300, 300), S(6.0, 10.0, 300, 300), S(8.0, 9.5, 300, 300), False, True),
-    # şampiyondan %1.3 iyi: yetmez
-    (S(5.9, 9.9, 300, 300), S(6.0, 10.0, 300, 300), S(8.0, 12.0, 300, 300), False, False),
-    # tam %2 iyi: yeter
-    (S(5.88, 9.8, 300, 300), S(6.0, 10.0, 300, 300), S(8.0, 12.0, 300, 300), False, True),
-    # 24 sa'te profilden kötü
-    (S(4.0, 12.5, 300, 300), S(6.0, 14.0, 300, 300), S(8.0, 12.0, 300, 300), False, False),
-    # takas şüphesi: her şeye rağmen terfi yok
-    (S(1.0, 2.0, 300, 300), S(6.0, 10.0, 300, 300), S(8.0, 12.0, 300, 300), True, False),
-    # şampiyon değerlendirilemedi: profilden iyiyse terfi
-    (S(5.0, 9.0, 300, 300), None, S(8.0, 9.5, 300, 300), False, True),
-    (S(float("nan"), float("nan"), 0, 0), None, S(8.0, 9.5, 300, 300), False, False),
+def _s(score: float) -> bt.Scores:
+    return S(score, score, 300, 300)
+
+
+NAN = S(float("nan"), float("nan"), 0, 0)
+
+
+@pytest.mark.parametrize("champion,challenger,profile,kwargs,winner,why", [
+    # Pi 2026-12-18, CAGLAYAN_DONUS: profil challenger'dan yalnız %1.4 iyi; yine de kötü şampiyonu geçer
+    (_s(11.33), _s(8.72), _s(8.60), {}, bt.PROFILE, "profil şampiyondan %24.1 iyi"),
+    (_s(7.77), _s(3.645), _s(3.765), {}, bt.CHALLENGER, "profilden %3.2 iyi"),
+    (_s(10.0), _s(9.9), _s(12.0), {}, None, "challenger (9.90 (9.90/9.90)) şampiyondan yeterince iyi değil"),
+    (_s(10.0), _s(12.0), _s(9.9), {}, None, "profil (9.90 (9.90/9.90)) şampiyondan yeterince iyi değil"),
+    (_s(9.0), _s(7.0), _s(7.07), {}, bt.PROFILE, "profilden yalnız %1.0 iyi < %2 → profil"),
+    (_s(8.0), _s(7.0), _s(7.1), {}, bt.PROFILE, "profilden yalnız %1.4 iyi"),
+    (_s(8.0), _s(7.0), _s(7.5), {}, bt.CHALLENGER, "challenger şampiyondan %12.5 iyi"),
+    (_s(8.0), _s(7.5), _s(7.0), {}, bt.PROFILE, "profil şampiyondan"),
+    # tam %2: yeter (challenger–profil ve yeni aday–şampiyon)
+    (S(6.0, 10.0, 300, 300), S(5.88, 9.8, 300, 300), _s(12.0), {}, bt.CHALLENGER, "şampiyondan %2.0 iyi"),
+    (_s(20.0), S(5.88, 9.8, 300, 300), S(6.0, 10.0, 300, 300), {}, bt.CHALLENGER, "profilden %2.0 iyi"),
+    (_s(7.0), _s(7.0), _s(9.0), {}, None, "şampiyon en iyi"),                      # eşitlikte şampiyon
+    (_s(6.0), _s(7.0), _s(9.0), {}, None, "şampiyon en iyi"),
+    (_s(9.0), _s(1.0), _s(2.0), {"swap_suspect": True}, None, "takas"),
+    (_s(9.0), _s(1.0), _s(2.0), {"leak_free": False}, None, "sızıntısız"),
+    (None, _s(7.0), _s(7.1), {}, bt.PROFILE, "şampiyon ölçülemedi; profil alınır"),
+    (NAN, _s(7.0), _s(9.0), {}, bt.CHALLENGER, "şampiyon ölçülemedi; challenger alınır"),
+    (None, None, _s(7.0), {}, bt.PROFILE, "şampiyon ölçülemedi"),
+    (_s(8.0), None, _s(7.0), {}, bt.PROFILE, "tek ölçülebilir yeni aday"),
+    (_s(8.0), _s(7.0), NAN, {}, bt.CHALLENGER, "tek ölçülebilir yeni aday"),
+    (_s(8.0), NAN, None, {}, None, "ölçülebilir yeni aday yok"),
+    (NAN, NAN, NAN, {}, None, "ölçülebilir hedef yok"),
 ])
-def test_decide(challenger, champion, profile, suspect, promote):
-    d = bt.decide(challenger, champion, profile, 0.02, suspect)
-    assert d.promote is promote, d.reason
+def test_decide_best(champion, challenger, profile, kwargs, winner, why):
+    d = bt.decide_best({bt.CHAMPION: champion, bt.CHALLENGER: challenger, bt.PROFILE: profile}, 0.02, **kwargs)
+    assert d.winner == winner and d.promote is (winner is not None), d.reason
+    assert why in d.reason
 
 
-def test_profile_forecast_uses_target_hour():
-    idx = pd.date_range("2026-11-01", periods=24 * 20, freq="h", tz="UTC")
-    local_hour = idx.tz_convert("Europe/Istanbul").hour
-    y = pd.Series(50.0 + local_hour, index=idx, dtype=float)
-    cal = td.Calendar.of(idx)
-    w = bt.backtest_window(y, idx[24 * 10], idx[24 * 18])
-    s = bt.score(bt.profile_forecast(td.fit_state(y), cal, w), w)
-    assert s.mae1 == pytest.approx(0.0) and s.mae24 == pytest.approx(0.0)
-    assert s.n1 == w.size - 1 and s.n24 == w.size - 24   # hedefi pencere dışında kalanlar sayılmaz
+def _weekly(start: str, days: int) -> pd.Series:
+    """Yerel saat × gün deseni: profilin öğreneceği tablo belli."""
+    idx = pd.date_range(start, periods=days * 24, freq="h", tz="UTC")
+    local = idx.tz_convert("Europe/Istanbul")
+    return pd.Series(40.0 + local.hour + 3.0 * local.dayofweek, index=idx)
+
+
+def test_profile_model_table_treats_holidays_as_sunday():
+    y = _weekly("2026-10-05 21:00", 28)                     # yerel 2026-10-06 → 11-02, 29 Ekim tatil
+    holiday_day = y.index.tz_convert("Europe/Istanbul").date == date(2026, 10, 29)
+    y[holiday_day] = 10.0
+    cal = td.Calendar.of(y.index)
+    model = ProfileTrafficModel("v")
+    model.train(cal.features, y, holdout=0)
+    table = model.table
+    assert table[8, 3] == pytest.approx(40 + 8 + 9)         # Perşembe: tatil günü Perşembe ortalamasına girmez
+    sundays = 4
+    assert table[8, 6] == pytest.approx((sundays * (40 + 8 + 18) + 10.0) / (sundays + 1))
+    hol = cal.features[holiday_day]
+    assert model.predict(hol.iloc[[8]]) == [pytest.approx(table[8, 6])]
+
+
+def test_profile_model_live_path_equals_backtest_and_roundtrips(tmp_path):
+    measured = _weekly("2026-10-01", 36)
+    measured = measured + np.random.default_rng(5).normal(0, 3, len(measured))
+    grid = td.hourly_grid(measured.index.min(), pd.Timestamp("2026-11-05", tz="UTC") + bt.STEPS * td.HOUR)
+    y = measured.reindex(grid)
+    cal = td.Calendar.of(grid)
+    train = (grid < pd.Timestamp("2026-10-24", tz="UTC")) & y.notna().to_numpy()
+    model = ProfileTrafficModel("2026.12.27.0200")
+    model.train(cal.features[train], y[train], holdout=0)
+    fe = td.fit_state(y[train])
+    weather = pd.DataFrame({"RAIN_MM": 2.0, "SNOWFALL_CM": 0.0}, index=grid)
+    window = bt.backtest_window(y, pd.Timestamp("2026-10-25", tz="UTC"), pd.Timestamp("2026-11-05", tz="UTC"))
+    fast = bt.recursive_forecast(model, fe, y, weather, cal, window)
+    starts = grid[window.positions]
+    for i in (0, window.size // 2, starts.get_loc(pd.Timestamp("2026-10-28 20:00", tz="UTC"))):
+        slow = _live_forecast(model, fe, measured, weather, starts[i])
+        np.testing.assert_allclose(fast[i], slow, rtol=0, atol=1e-9)
+    # hedef saatin (yerel saat, etkin gün) hücresi; 29 Ekim (tatil) adımları Pazar
+    i = starts.get_loc(pd.Timestamp("2026-10-28 20:00", tz="UTC"))       # yerel 28 Ekim 23:00
+    assert fast[i, 1] == pytest.approx(model.table[0, 6]) and fast[i, 10] == pytest.approx(model.table[9, 6])
+
+    model.info = {"train_from": "2026-10-01T00:00:00+00:00", "train_to": "2026-10-24T00:00:00+00:00"}
+    model.save(str(tmp_path / "p.profile.joblib"))
+    loaded = ProfileTrafficModel("2026.12.27.0200")
+    loaded.load(str(tmp_path / "p.profile.joblib"))
+    np.testing.assert_array_equal(loaded.table, model.table)
+    assert loaded.info == model.info and loaded.name == "profile" and loaded.get_metrics() == {}
+
+
+def test_window_subset_keeps_actuals_aligned():
+    idx = pd.date_range("2026-11-01", periods=400, freq="h", tz="UTC")
+    y = pd.Series(np.arange(400, dtype=float), index=idx)
+    w = bt.backtest_window(y, idx[190], idx[300])
+    keep = idx[w.positions] >= idx[250]
+    sub = w.subset(keep)
+    assert sub.size == 50 and idx[sub.positions[0]] == idx[250]
+    assert sub.actual[1][0] == 251 and np.isnan(sub.actual[24][-1])
 
 
 def test_seasonal_table_missing_keys_fall_back_to_global_mean():

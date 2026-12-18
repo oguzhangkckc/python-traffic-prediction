@@ -1,16 +1,21 @@
-"""Haftalık lokasyon modeli yeniden eğitimi (Faz 5.3); job: model_worker.retrain_location_models,
+"""Haftalık lokasyon modeli yeniden eğitimi (Faz 5.3, 5b); job: model_worker.retrain_location_models,
 elle: python -m src.scripts.retrain_models.
 
   1. Derin geçmişin eksik saatleri backfill_missing ile (15m → bin deposu → yerel arşiv → B2; B2 tur başına
-     RETRAIN_B2_DAYS_PER_RUN gün, saatlik backfill'le aynı backfill:b2_tried:<gün> işareti)
+     RETRAIN_B2_DAYS_PER_RUN gün, saatlik backfill'le aynı backfill:b2_tried:<gün> işareti). Derin günde
+     önce saat klasörleri listelenir; < 20 saat dosyası olan gün indirilmez ("B2'de eksik gün")
   2. model_registry'de satırı olmayan lokasyonun imajdaki 1.0.0 modeli şampiyon olarak kaydedilir
      (metrics.source = detector-2025); aktif satır yoksa aktif olur
-  3. Yön kapısı: 2025 dedektör profiline karşı takas şüphesi olan çiftte challenger terfi etmez
-  4. Lokasyon başına: < RETRAIN_MIN_HISTORY_DAYS gün geçmiş → atla. (a) yakın dönem (backtest öncesi
-     RETRAIN_RECENT_DAYS gün) ve (b) tüm geçmiş varyantları son RETRAIN_BACKTEST_DAYS günde şampiyon ve
-     mevsimsel profille karşılaştırılır (backtest.py). Terfi: seçilen varyant backtest penceresi dahil
-     yeniden eğitilir, MODELS_DIR'e yazılır, registry'de aktif olur (çalışan process'ler restart'sız alır)
-  5. Sürüm sınırı (detector-2025 satırı sayılmaz, dosyası imajda);
+  3. Yön kapısı: 2025 dedektör profiline karşı takas şüphesi olan çiftte yeni aday terfi etmez
+  4. Lokasyon başına: < RETRAIN_MIN_HISTORY_DAYS gün geçmiş → atla. Adaylar: şampiyon, challenger ((a) yakın
+     dönem RETRAIN_RECENT_DAYS gün, (b) tüm geçmiş) ve mevsimsel profil (ProfileTrafficModel); son
+     RETRAIN_BACKTEST_DAYS günde aynı canlı özyinelemeyle skorlanır. Karar, şampiyonun eğitimde görmediği
+     başlangıç saatlerinde (metrics.train_to sonrası; < RETRAIN_MIN_DECISION_DAYS → karar yok). Yeni aday
+     challenger ile profilin iyisi (aralarında RETRAIN_MIN_IMPROVEMENT'tan az fark varsa profil);
+     şampiyondan ≥ RETRAIN_MIN_IMPROVEMENT iyiyse canlıya alınır (backtest.decide_best): backtest penceresi
+     dahil yeniden eğitilir, MODELS_DIR'e yazılır, registry'de aktif olur (restart'sız)
+  5. Günde < 20 ölçülü saati olan günler eğitimden, fit_state'ten ve profilden çıkarılır (full_days_only)
+  6. Sürüm sınırı (detector-2025 satırı sayılmaz, dosyası imajda);
      B2 yedeği <ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/
 """
 
@@ -30,16 +35,19 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
+from src.models.profile_model import ProfileTrafficModel
 from src.services import backtest as bt
 from src.services.model_store import (
     BUNDLED_DIR,
     DETECTOR_TRAINED_AT,
     DETECTOR_VERSION,
+    KIND_PROFILE,
     SOURCE_DETECTOR,
     SOURCE_TKM,
     ActiveModel,
     backup_remote_dir,
     find_version,
+    is_profile_artifact,
     model_roots,
     new_version,
     remove_version_files,
@@ -54,6 +62,7 @@ from src.services.training_data import (
     archive_weather,
     build_features,
     fit_state,
+    full_days_only,
     history_days,
     hourly_grid,
     load_series,
@@ -93,18 +102,50 @@ class LocationRow:
 
 
 @dataclass
+class Champion:
+    """Değerlendirilen şampiyon: yüklenen dosyanın modeli + özellik durumu. train_to: eğitim verisinin (hariç)
+    sonu; None → TKM görmemiş (detector-2025), tüm pencerede değerlendirilir."""
+    model: Any
+    fe: Any
+    train_to: pd.Timestamp | None = None
+    kind: str | None = None
+
+
+@dataclass
+class Final:
+    model: Any
+    fe: Any
+    kind: str | None          # None: ailenin modeli; KIND_PROFILE
+    train_from: pd.Timestamp
+    samples: int
+
+
+@dataclass
 class Evaluation:
     history_days: int
     end: str
     origins: int
-    variants: dict[str, dict[str, Any]]
-    champion: dict[str, Any] | None
-    profile: dict[str, Any]
-    chosen: str | None
+    variants: dict[str, dict[str, Any]]      # "scores": karar alt kümesinde
+    champion: dict[str, Any] | None          # karar alt kümesinde
+    profile: dict[str, Any] | None           # karar alt kümesinde
+    chosen: str | None                       # en iyi challenger varyantı
     promote: bool
     reason: str
     weather_missing: int
     final_samples: int = 0
+    winner: str | None = None                # challenger | profile
+    champion_kind: str | None = None
+    eval_from: str | None = None             # karar alt kümesinin ilk başlangıç saati (≥ şampiyonun train_to'su)
+    decision_days: float = 0.0
+    decision_origins: int = 0
+    leak_free: bool = True
+    full: dict[str, dict[str, Any]] = field(default_factory=dict)   # tam pencere: champion / profile / a / b
+
+
+def _pair(scores: dict[str, Any] | None) -> str | None:
+    if not scores or not np.isfinite(scores.get("mae1", np.nan)):
+        return None
+    return f"{scores['mae1']:.1f}/{scores['mae24']:.1f}"
 
 
 @dataclass
@@ -121,16 +162,26 @@ class LocationResult:
 
     def line(self) -> str:
         ev = self.evaluation or {}
-        champ, chosen = ev.get("champion"), (ev.get("variants") or {}).get(ev.get("chosen") or "", {})
-        cand = chosen.get("scores")
-        parts = [f"{self.code}: {self.status}"]
-        if cand:
-            parts.append(f"challenger({ev.get('chosen')}) {cand['mae1']:.1f}/{cand['mae24']:.1f}")
-        if champ:
-            parts.append(f"şampiyon {champ['mae1']:.1f}/{champ['mae24']:.1f}")
-        prof = ev.get("profile")
-        if prof and np.isfinite(prof.get("mae1", np.nan)):
-            parts.append(f"profil {prof['mae1']:.1f}/{prof['mae24']:.1f}")
+        variants = ev.get("variants") or {}
+        winner = ev.get("winner")
+        head = f"{self.code}: {self.status}"
+        if winner and self.status in (PROMOTED, WOULD_PROMOTE):
+            head += " → " + ("profil" if winner == bt.PROFILE else f"model({ev.get('chosen')})")
+        parts = [head]
+        champ_label = "şampiyon[profil]" if ev.get("champion_kind") == KIND_PROFILE else "şampiyon"
+        shown = [(f"challenger({ev.get('chosen')})", (variants.get(ev.get("chosen") or "") or {}).get("scores")),
+                 (champ_label, ev.get("champion")), ("profil", ev.get("profile"))]
+        parts += [f"{label} {pair}" for label, sc in shown if (pair := _pair(sc))]
+        full = ev.get("full") or {}
+        if ev.get("decision_origins", 0) < ev.get("origins", 0):
+            parts.append(f"karar {ev.get('decision_days', 0):.1f} gün ({str(ev.get('eval_from'))[:16]} sonrası)")
+            whole = [(f"challenger({ev.get('chosen')})", full.get(ev.get("chosen") or "")),
+                     (champ_label, full.get(bt.CHAMPION)), ("profil", full.get(bt.PROFILE))]
+            pairs = [f"{label} {pair}" for label, sc in whole if (pair := _pair(sc))]
+            if pairs:
+                parts.append("tam pencere: " + ", ".join(pairs))
+        if self.backup:
+            parts.append(f"B2 yedeği {self.backup}")
         text_ = " · ".join(parts)
         return f"{text_} — {self.detail}" if self.detail else text_
 
@@ -171,11 +222,32 @@ class RetrainReport:
                 f"atlandı {counts[SKIPPED]}, hata {counts[ERROR]} · {self.seconds / 60:.1f} dk, "
                 f"tepe bellek {self.peak_rss_mb:.0f} MB")
         lines = [head] + [r.line() for r in self.results]
+        backfill = self.backfill_line()
+        if backfill:
+            lines.append(backfill)
         if self.direction_error:
             lines.append(f"Yön kapısı çalışmadı: {self.direction_error}")
         if self.error:
             lines.append(f"Hata: {self.error}")
         return "\n".join(lines)
+
+    def backfill_line(self) -> str | None:
+        b = self.backfill
+        if not b:
+            return None
+        if b.get("error"):
+            return f"Derin geçmiş: hata — {b['error']}"
+        filled = sum((b.get("filled") or {}).values())
+        text_ = (f"Derin geçmiş: {filled} saat dolduruldu, eksik {b.get('missing_after', 0)} saat; "
+                 f"B2'den indirilen gün {', '.join(b.get('b2_days') or []) or 'yok'}")
+        missing = b.get("b2_missing_days") or []
+        if missing:
+            from src.services.location_worker import DEEP_MIN_HOUR_FILES
+
+            days = sorted(m["day"] for m in missing)
+            text_ += (f"; B2'de eksik gün {len(days)} ({days[0]} → {days[-1]}, "
+                      f"< {DEEP_MIN_HOUR_FILES} saat dosyası, {int(DEEP_B2_TRIED_TTL.days)} gün denenmez)")
+        return text_
 
 
 def peak_rss_mb() -> float:
@@ -187,29 +259,63 @@ def _variant_days(index: pd.DatetimeIndex) -> int:
     return int(pd.Index(local_index(index).date).nunique()) if len(index) else 0
 
 
+def champion_train_to(version: str | None, row: Any) -> pd.Timestamp | None:
+    """Şampiyonun eğitim verisinin (hariç) sonu; detector-2025 → None. Registry'de train_to yoksa sürüm adı
+    (eğitim anı, YYYY.MM.DD.HHMM UTC) üst sınır sayılır."""
+    if version is None or version == DETECTOR_VERSION or (row is not None and row.source == SOURCE_DETECTOR):
+        return None
+    if row is not None and row.train_to:
+        ts = pd.Timestamp(row.train_to)
+        return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    try:
+        return pd.Timestamp(datetime.strptime(version, "%Y.%m.%d.%H%M").replace(tzinfo=timezone.utc))
+    except ValueError:
+        return None
+
+
 def evaluate_location(
     speed: pd.Series, weather_for: Callable[[pd.DatetimeIndex], tuple[pd.DataFrame, int]],
-    champion: tuple[Any, Any] | None, cfg: Any, end: pd.Timestamp, make_model: Callable[[], Any],
+    champion: Champion | None, cfg: Any, end: pd.Timestamp, make_model: Callable[[], Any],
     swap_suspect: bool = False, train_final: bool = True,
-) -> tuple[Evaluation, tuple[Any, Any] | None]:
-    """Senkron, CPU: varyantlar + şampiyon + profil backtest'i, terfi kararı, gerekirse son eğitim.
-    speed: ölçülen saatler (UTC); end: backtest penceresinin sonu (son ölçümün ertesi saati ya da şimdi)."""
-    start = speed.index.min().floor("h")
+    make_profile: Callable[[], Any] = ProfileTrafficModel,
+) -> tuple[Evaluation, Final | None]:
+    """Senkron, CPU: şampiyon, challenger varyantları ve profil backtest'i, karar, gerekirse son eğitim.
+    speed: ölçülen saatler (UTC); end: backtest penceresinin sonu (son ölçümün ertesi saati ya da şimdi).
+    Eğitim tarafı (örnek, lag/rolling girdisi, fit_state, profil) yalnız tam günlerden (full_days_only);
+    backtest geçmişi ve hedefleri canlı gibi tüm ölçümlerden."""
+    full_days = full_days_only(speed).dropna()
+    first = speed.index.min().floor("h")
+    train_start = full_days.index.min() if len(full_days) else first
+    bt_lo = end - pd.Timedelta(days=cfg.backtest_days)
+    start = max(first, min(train_start, bt_lo - bt.HISTORY * HOUR))
     grid = hourly_grid(start, end + bt.STEPS * HOUR)
     y = speed.reindex(grid)
+    y_train = full_days.reindex(grid)
     calendar = Calendar.of(grid)
     weather, weather_missing = weather_for(grid)
-    bt_lo = end - pd.Timedelta(days=cfg.backtest_days)
     window = bt.backtest_window(y, bt_lo, end)
 
-    a_lo = max(start, bt_lo - pd.Timedelta(days=cfg.recent_days))
-    candidates = [("a", a_lo)] + ([("b", start)] if start < a_lo else [])
+    eval_from = bt_lo
+    if champion is not None and champion.train_to is not None:
+        eval_from = max(bt_lo, champion.train_to)
+    keep = grid[window.positions] >= eval_from
+    decision_window = window.subset(keep)
+    decision_days = max(0.0, (end - eval_from) / pd.Timedelta(days=1))
+    full: dict[str, dict[str, Any]] = {}
+
+    def scored(key: str, model: Any, fe: Any) -> bt.Scores:
+        forecast = bt.recursive_forecast(model, fe, y, weather, calendar, window)
+        full[key] = bt.score(forecast, window).as_dict()
+        return bt.score(forecast[keep], decision_window)
+
+    a_lo = max(train_start, bt_lo - pd.Timedelta(days=cfg.recent_days))
+    candidates = [("a", a_lo)] + ([("b", train_start)] if train_start < a_lo else [])
     variants: dict[str, dict[str, Any]] = {}
     trained: dict[str, tuple[pd.Timestamp, bt.Scores]] = {}
     first_samples = None
     for name, lo in candidates:
-        fe = fit_state(y[(y.index >= lo) & (y.index < bt_lo)])
-        X, target = build_features(y, weather, calendar, fe).samples(lo, bt_lo)
+        fe = fit_state(y_train[(grid >= lo) & (grid < bt_lo)])
+        X, target = build_features(y_train, weather, calendar, fe).samples(lo, bt_lo)
         info: dict[str, Any] = {"train_from": lo.isoformat(), "samples": len(X), "days": _variant_days(X.index)}
         variants[name] = info
         if len(X) < cfg.min_samples:
@@ -221,37 +327,60 @@ def evaluate_location(
         first_samples = len(X) if first_samples is None else first_samples
         model = make_model()
         model.train(X, target, holdout=0)
-        scores = bt.score(bt.recursive_forecast(model, fe, y, weather, calendar, window), window)
+        scores = scored(name, model, fe)
         info["scores"] = scores.as_dict()
         trained[name] = (lo, scores)
 
-    profile_fe = fit_state(y[(y.index >= a_lo) & (y.index < bt_lo)])
-    profile = bt.score(bt.profile_forecast(profile_fe, calendar, window), window)
-    champ_scores = None
-    if champion is not None:
-        champ_scores = bt.score(bt.recursive_forecast(champion[0], champion[1], y, weather, calendar, window), window)
+    profile_scores = None
+    profile_rows = (grid >= a_lo) & (grid < bt_lo) & y_train.notna().to_numpy()
+    if profile_rows.sum() >= cfg.min_samples:
+        profile = make_profile()
+        profile.train(calendar.features[profile_rows], y_train[profile_rows], holdout=0)
+        profile_scores = scored(bt.PROFILE, profile, fit_state(y_train[profile_rows]))
+    champ_scores = scored(bt.CHAMPION, champion.model, champion.fe) if champion is not None else None
 
     evaluation = Evaluation(
         history_days=history_days(speed), end=end.isoformat(), origins=window.size, variants=variants,
-        champion=champ_scores.as_dict() if champ_scores else None, profile=profile.as_dict(), chosen=None,
-        promote=False, reason="", weather_missing=weather_missing,
+        champion=champ_scores.as_dict() if champ_scores else None,
+        profile=profile_scores.as_dict() if profile_scores else None, chosen=None, promote=False, reason="",
+        weather_missing=weather_missing, champion_kind=champion.kind if champion else None,
+        eval_from=eval_from.isoformat(), decision_days=round(decision_days, 2),
+        decision_origins=decision_window.size, full=full,
     )
-    if not trained:
-        evaluation.reason = "eğitilebilir varyant yok"
+    evaluation.leak_free = champion is None or decision_days >= cfg.min_decision_days
+    if trained:
+        evaluation.chosen = min(trained, key=lambda k: (
+            trained[k][1].score if np.isfinite(trained[k][1].score) else np.inf, k))
+    if not trained and profile_scores is None:
+        evaluation.reason = "eğitilebilir aday yok"
         return evaluation, None
-    chosen = min(trained, key=lambda k: (trained[k][1].score if np.isfinite(trained[k][1].score) else np.inf, k))
-    decision = bt.decide(trained[chosen][1], champ_scores, profile, cfg.min_improvement, swap_suspect)
-    evaluation.chosen, evaluation.promote, evaluation.reason = chosen, decision.promote, decision.reason
+    decision = bt.decide_best(
+        {bt.CHAMPION: champ_scores, bt.CHALLENGER: trained[evaluation.chosen][1] if evaluation.chosen else None,
+         bt.PROFILE: profile_scores},
+        cfg.min_improvement, swap_suspect=swap_suspect, leak_free=evaluation.leak_free)
+    evaluation.winner, evaluation.promote, evaluation.reason = decision.winner, decision.promote, decision.reason
+    if not evaluation.leak_free and not swap_suspect and champion is not None and champion.train_to is not None:
+        evaluation.reason += (f" (eğitimi {champion.train_to:%Y-%m-%d %H:%M} UTC'ye kadar; sızıntısız aralık "
+                              f"{decision_days:.1f} gün < {cfg.min_decision_days:g})")
     if not (decision.promote and train_final):
         return evaluation, None
 
-    lo = trained[chosen][0]
-    fe = fit_state(y[(y.index >= lo) & (y.index < end)])
-    X, target = build_features(y, weather, calendar, fe).samples(lo, end)
+    if decision.winner == bt.PROFILE:
+        rows = (grid >= a_lo) & (grid < end) & y_train.notna().to_numpy()
+        model = make_profile()
+        model.train(calendar.features[rows], y_train[rows], holdout=0)
+        model.info = {"train_from": a_lo.isoformat(), "train_to": end.isoformat(),
+                      "days": _variant_days(grid[rows]), "hours": int(rows.sum())}
+        evaluation.final_samples = int(rows.sum())
+        return evaluation, Final(model, fit_state(y_train[rows]), KIND_PROFILE, a_lo, evaluation.final_samples)
+
+    lo = trained[evaluation.chosen][0]
+    fe = fit_state(y_train[(grid >= lo) & (grid < end)])
+    X, target = build_features(y_train, weather, calendar, fe).samples(lo, end)
     model = make_model()
     model.train(X, target, holdout=0)
     evaluation.final_samples = len(X)
-    return evaluation, (model, fe)
+    return evaluation, Final(model, fe, None, lo, len(X))
 
 
 async def load_locations(session: Any, codes: list[str] | None = None) -> list[LocationRow]:
@@ -289,8 +418,13 @@ async def prune_versions(repo: Any, loc: LocationRow, models_dir: Path, model_na
     return removed
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 async def backup_one(repo: Any, loc_id: int, code: str, version: str, models_dir: Path, model_name: str,
-                     archive: Any, backup: BackupFn, now: datetime) -> str:
+                     archive: Any, backup: BackupFn, clock: Callable[[], datetime] = _utcnow) -> str:
+    """backup_verified_at: listelemenin yüklemeyi doğruladığı an (turun başlangıcı değil)."""
     files = version_files(models_dir, model_name, code, version)
     if not files:
         return "dosya yok"
@@ -302,7 +436,7 @@ async def backup_one(repo: Any, loc_id: int, code: str, version: str, models_dir
         return f"başarısız: {type(exc).__name__}: {str(exc)[:200]}"
     if mismatched:
         return f"doğrulanamadı: {', '.join(mismatched)}"
-    await repo.mark_backup_verified(loc_id, version, now)
+    await repo.mark_backup_verified(loc_id, version, clock())
     return "doğrulandı"
 
 
@@ -355,7 +489,7 @@ async def run_backfill(session_factory: Any, settings: Any, redis: Any, now: dat
     lo = datetime.combine(settings.retrain.history_start, datetime.min.time(), tzinfo=timezone.utc)
     report = await backfill_missing(session_factory, lo, floor_hour(now), store, b2,
                                     settings.retrain.b2_days_per_run, local=local, local_budget=LOCAL_DAYS_PER_RUN)
-    return report.as_dict()
+    return {**report.as_dict(), "b2_missing_days": b2.missing_days}
 
 
 async def run_retrain(
@@ -410,8 +544,7 @@ async def run_retrain(
             logger.info("retrain: %s", result.line())
 
         if not dry_run:
-            await _after_promotions(session_factory, settings, report, model_name, models_dir, cfg, now,
-                                    backup)
+            await _after_promotions(session_factory, settings, report, model_name, models_dir, cfg, backup)
     except Exception as exc:
         logger.exception("retrain_location_models başarısız")
         report.error = f"{type(exc).__name__}: {exc}"
@@ -432,7 +565,9 @@ async def _retrain_one(
     try:
         async with session_factory() as session:
             speed = await load_series(session, loc.id, lo, hi)
-            active = await ModelRegistryRepository(session, model_name).active(loc.id)
+            repo = ModelRegistryRepository(session, model_name)
+            active = await repo.active(loc.id)
+            registry = {v.version: v for v in await repo.versions(loc.id)}
         result.history_days = history_days(speed)
         if result.history_days < cfg.min_history_days:
             result.status = SKIPPED
@@ -441,10 +576,14 @@ async def _retrain_one(
 
         champion = None
         try:
-            champion = load_champion(loc.code, active)
+            champ_model, champ_fe = load_champion(loc.code, active)
             path = resolve_artifact(model_roots(models_dir), model_name, loc.code, active)
-            result.champion_version = (version_of(path.name, model_name, loc.code) if path else None) or (
-                active.version if active else None)
+            file_version = (version_of(path.name, model_name, loc.code)
+                            or version_of(path.name, model_name, loc.code, KIND_PROFILE)) if path else None
+            result.champion_version = file_version or (active.version if active else None)
+            row = registry.get(result.champion_version or "")
+            kind = row.kind if row else (KIND_PROFILE if path and is_profile_artifact(path) else None)
+            champion = Champion(champ_model, champ_fe, champion_train_to(result.champion_version, row), kind)
         except FileNotFoundError:
             logger.warning("retrain: %s için şampiyon model dosyası yok", loc.code)
 
@@ -456,6 +595,7 @@ async def _retrain_one(
 
         evaluation, final = await asyncio.to_thread(
             evaluate_location, speed, weather_for, champion, cfg, end, make, swap_suspect, not dry_run,
+            lambda: ProfileTrafficModel(version),
         )
         result.evaluation = asdict(evaluation)
         result.detail = evaluation.reason
@@ -468,14 +608,19 @@ async def _retrain_one(
         if final is None:
             raise RuntimeError("terfi kararı var ama son eğitim yapılmadı")
 
-        model, fe = final
-        await asyncio.to_thread(save_version, model, fe, models_dir, loc.code, version)
-        chosen = evaluation.variants[evaluation.chosen or ""]
+        await asyncio.to_thread(save_version, final.model, final.fe, models_dir, loc.code, version, model_name,
+                                final.kind)
+        is_profile = final.kind == KIND_PROFILE
+        key = bt.PROFILE if is_profile else evaluation.chosen or ""
         metrics = {
-            "source": SOURCE_TKM, "variant": evaluation.chosen, "train_from": chosen["train_from"],
-            "train_to": evaluation.end, "train_samples": evaluation.final_samples,
-            "backtest": chosen.get("scores"), "champion": evaluation.champion,
-            "champion_version": result.champion_version, "profile": evaluation.profile,
+            "source": SOURCE_TKM, "kind": final.kind or model_name,
+            "variant": None if is_profile else evaluation.chosen, "train_from": final.train_from.isoformat(),
+            "train_to": evaluation.end, "train_samples": final.samples,
+            "backtest": evaluation.profile if is_profile else evaluation.variants[key].get("scores"),
+            "backtest_full": evaluation.full.get(key), "champion": evaluation.champion,
+            "champion_full": evaluation.full.get(bt.CHAMPION), "champion_version": result.champion_version,
+            "champion_kind": evaluation.champion_kind, "profile": evaluation.profile,
+            "eval_from": evaluation.eval_from, "decision_days": evaluation.decision_days,
             "history_days": evaluation.history_days, "weather_missing_hours": evaluation.weather_missing,
         }
         async with session_factory() as session:
@@ -496,7 +641,7 @@ async def _retrain_one(
 
 
 async def _after_promotions(session_factory: Any, settings: Any, report: RetrainReport, model_name: str,
-                            models_dir: Path, cfg: Any, now: datetime, backup: BackupFn | None) -> None:
+                            models_dir: Path, cfg: Any, backup: BackupFn | None) -> None:
     from src.data.repositories.model_registry_repository import ModelRegistryRepository
     from src.services.model_store import backup_version
 
@@ -516,7 +661,7 @@ async def _after_promotions(session_factory: Any, settings: Any, report: Retrain
             return
         for loc_id, code, version in await repo.pending_backups():
             status = await backup_one(repo, loc_id, code, version, models_dir, model_name, settings.archive,
-                                      backup, now)
+                                      backup)
             await session.commit()
             if code in promoted and promoted[code].new_version == version:
                 promoted[code].backup = status

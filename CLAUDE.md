@@ -40,23 +40,29 @@ src/
     random_forest_model.py # RandomForest adapter
     ensemble_model.py     # Weighted ensemble (LGB 50% + XGB 30% + RF 20%)
     model_factory.py      # Registry pattern: ModelFactory.create("lightgbm")
+    profile_model.py      # Mevsimsel profil (yerel saat × gün tablosu, tatil/arife → Pazar); retrain üretir, factory'de yok
   services/         # Business logic orchestration
     prediction_service.py  # Main prediction pipeline (recursive multi-horizon forecasting). Lag'ler yalnız
                            #   traffic_measurements'tan; tahminler lag olarak geri beslenmez. Son gerçek ölçüm
                            #   PREDICTION_MAX_DATA_AGE_HOURS'tan eskiyse degraded (seasonal fallback, güven 0.3).
                            #   Model sürümü model_registry'deki aktif satırdan (yoksa MODELS_DIR → imaj)
     model_store.py         # Model dosyaları: kökler MODELS_DIR → imajdaki models_saved/ (2025 dedektör 1.0.0, asla
-                           #   silinmez), save_version (model + özellik + 2 .sha256), B2 yedeği models/<KOD>/<sürüm>/
+                           #   silinmez), save_version (model + özellik + 2 .sha256), B2 yedeği models/<KOD>/<sürüm>/;
+                           #   profil sürümü aynı ailede .profile.joblib (registry metrics.kind = profile)
     model_loader.py        # Lokasyon başına model yükleyici; cache dosya yoluna bağlı, sürüm değişince (terfi /
-                           #   rollback) restart'sız yeniden yükler
+                           #   rollback) restart'sız yeniden yükler; profil türünde ProfileTrafficModel döner
     training_data.py       # Faz 5 eğitim verisi: tkm_segment serisi + Open-Meteo Archive hava + takvim; özellikler
-                           #   canlıyla aynı; örnek = hedef + 6 lag ölçülmüş, rolling ≥ %75 ölçülmüş (interpolasyon yok)
-    backtest.py            # Vektörize recursive backtest (canlı make_prediction_row'la eşdeğer), mevsimsel profil,
-                           #   decide (terfi kuralı)
-    retrain.py             # Haftalık tur: derin backfill → dedektör şampiyonları → yön kapısı → lokasyon başına
-                           #   şampiyon/challenger(a: son 90 gün, b: 2026-04-26'dan beri)/profil → terfi → budama → B2
+                           #   canlıyla aynı; örnek = hedef + 6 lag ölçülmüş, rolling ≥ %75 ölçülmüş (interpolasyon yok);
+                           #   < 20 ölçülü saatli yerel gün eğitimden/fit_state'ten/profilden çıkar (full_days_only)
+    backtest.py            # Vektörize recursive backtest (canlı make_prediction_row'la eşdeğer), Window.subset,
+                           #   decide_best (yeni aday = challenger/profilin iyisi, %2'den yakınsa profil; şampiyondan
+                           #   ≥ RETRAIN_MIN_IMPROVEMENT iyiyse terfi)
+    retrain.py             # Haftalık tur: derin backfill (derin günde önce B2 listelemesi, < 20 saat → "B2'de eksik
+                           #   gün") → dedektör şampiyonları → yön kapısı → lokasyon başına şampiyon/challenger(a: son
+                           #   90 gün, b: 2026-04-26'dan beri)/profil; karar şampiyonun train_to'su sonrasında
+                           #   (< RETRAIN_MIN_DECISION_DAYS = 6 gün → karar yok) → terfi (model ya da profil) → budama → B2
     model_worker.py        # retrain_location_models (Pazar 02:00) + compute_forecast_metrics (05:15) job'ları
-    forecast_metrics.py    # location_forecast_metrics (1/6/24 sa MAE, degraded hariç) + forecast_mae:<KOD> alarmı
+    forecast_metrics.py    # location_forecast_metrics (1/6/24 sa MAE, degraded hariç, model_name) + forecast_mae:<KOD>
     direction_profile.py   # 2025 dedektör profiline karşı yön takası ölçütü (retrain kapısı, yeniden eğitilmiş çiftin
                            #   günlük takas kontrolü); referans reference/detector_profiles_2025.json (commit'li)
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
@@ -123,7 +129,7 @@ src/
                                       #   (düz/takaslı r+MAE) → docs/reports/yon_dogrulama.md;
                                       #   --export-reference: referans profil JSON'unu yazar
     retrain_models.py               # retrain turunun elle hali (--dry-run --codes --report --no-backfill --notify)
-    rollback_model.py               # Aktif model sürümünü değiştir (--location --to --list)
+    rollback_model.py               # Aktif model sürümünü değiştir (--location --to --list; model ya da profil)
     archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
                     #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
                     #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
@@ -138,7 +144,7 @@ config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, Tk
                     #                    SegmentForecast, Retrain)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0020)
+migrations/         # Alembic migrations (0001→0021)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -363,6 +369,10 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
       (restart'sız), haftalık şampiyon/challenger/profil backtest'i (14 gün, 1+24 sa) + yön kapısı, B2 model
       yedeği, rollback CLI, location_forecast_metrics + forecast_mae alarmı (migration 0020); ilk koşu
       docs/reports/faz5_ilk_egitim.md
+- [x] Faz 5b — en iyi tahminci: mevsimsel profil sunulabilir model türü (ProfileTrafficModel, tatil/arife → Pazar),
+      şampiyon yalnız train_to sonrasında değerlendirilir, yeni aday (challenger/profil, yakınsa profil) şampiyondan
+      ≥ %2 iyi olmalı, parça günler
+      eğitimden çıkar, derin B2 günü indirmeden önce listelenir, metriklerde model_name (migration 0021)
 - [ ] Faz 6–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
 
 ## STATUS: Future

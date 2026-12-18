@@ -520,12 +520,16 @@ yedeğin `manifest.json`'unda ve job logunda (`backup_schema_metadata: {... "byt
 
 | Job | Zaman (UTC) | Ne yapar |
 |---|---|---|
-| `retrain_location_models` | Pazar 02:00 (zaman aşımı 1 sa) | Şampiyon/challenger yeniden eğitimi; özet Telegram'a. `RETRAIN_ENABLED=false` ile durur |
+| `retrain_location_models` | Pazar 02:00 (zaman aşımı 1 sa) | Şampiyon / challenger / mevsimsel profil arasından en iyi tahminci; özet Telegram'a. `RETRAIN_ENABLED=false` ile durur |
 | `compute_forecast_metrics` | her gün 05:15 | Son 7 yerel günün 1/6/24 sa tahminlerini gerçekleşen `tkm_segment` ölçümüyle karşılaştırır → `location_forecast_metrics`; `forecast_mae:<KOD>` alarmı |
 
 **Dosyalar ve registry.** Prod'da modeller kalıcı volume'de: `MODELS_DIR=/var/lib/traffic-archive/models`
 (worker yazar, api salt okunur bağlar; compose sabitler). Düzen
 `<MODELS_DIR>/lightgbm/lightgbm_<KOD>_<sürüm>.lgbm.joblib` + `_features.joblib` + iki `.sha256` eşi.
+Mevsimsel profil sürümü (Faz 5b) aynı klasörde, aynı ailede: `lightgbm_<KOD>_<sürüm>.profile.joblib`
+(yerel saat × haftanın günü ortalama tablosu + eğitim aralığı) + `_features.joblib`; registry'de
+`metrics.kind = "profile"` (model sürümlerinde `"lightgbm"`, Faz 5 sürümlerinde alan yok = model).
+Profil tahmini lag'leri ve havayı yok sayar; resmi tatil ve arife günleri Pazar sayılır.
 Sürüm adı eğitim anının UTC saati: `YYYY.MM.DD.HHMM`. İmajdaki `models_saved/` 2025 dedektör modellerini
 (1.0.0) taşır ve hiç silinmez. Aktif sürüm `model_registry.is_active` (lokasyon başına tek aktif satır;
 `uq_model_registry_one_active`). Worker ve api her tahminde aktif sürümü okur; dosya değiştiyse modeli
@@ -538,35 +542,69 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
    sırasıyla `segment_traffic_15m` → bin deposu (sınırsız) → yerel arşiv (2 gün) → B2 (tur başına
    `RETRAIN_B2_DAYS_PER_RUN`, varsayılan 2 gün; `0` B2'yi kapatır). Saatlik backfill'le aynı
    `backfill:b2_tried:<gün>` işareti; saatlik job'un 10 günlük penceresi dışındaki gün 120 gün yeniden
-   denenmez. Nisan–Temmuz geçmişi için bin deposunu Pi dışında üretip kopyalamak (yukarıda "Bin
+   denenmez. Bu derin günlerde indirmeden önce günün saat dosyaları `rclone lsf -R --fast-list` ile
+   listelenir (gün başına tek Class C çağrısı, tur başına en çok 120 gün): 20'den az
+   `hour=HH/segment_traffic_*.parquet` varsa gün indirilmez, bütçeden düşmez, işareti 120 gün kalır ve
+   özette "B2'de eksik gün" olarak yazılır (2026-08-11 → 2026-11-13 kayıp penceresi böyle atlanır,
+   bütçe Nisan–Temmuz'a kalır). Listeleme hatasında gün yine indirilmeye çalışılır. Nisan–Temmuz geçmişi için bin deposunu Pi dışında üretip kopyalamak (yukarıda "Bin
    deposunu Pi dışında üretip kopyalama") B2 kotasını yemez; ilk turda bin deposundan yazılır.
 2. Registry'de satırı olmayan lokasyonun imajdaki 1.0.0 modeli şampiyon olarak kaydedilir
    (`metrics.source = detector-2025`, `trained_at` = 2025 verisinin sonu); aktif satır yoksa aktif olur.
 3. Yön kapısı: son 28 günün `tkm_segment` ölçümlerinin hafta içi profili, 2025 dedektör profiline
    (`src/services/reference/detector_profiles_2025.json`) karşı düz ve takaslı karşılaştırılır
-   (`check_mapping_direction` ile aynı ölçüt). Takas şüphesi olan çiftte challenger terfi etmez.
+   (`check_mapping_direction` ile aynı ölçüt). Takas şüphesi olan çiftte yeni aday (profil dahil) terfi etmez.
 4. Lokasyon başına: en az 20 saati ölçülmüş yerel gün sayısı < `RETRAIN_MIN_HISTORY_DAYS` (28) →
-   "atlandı (geçmiş X/28 gün)". Backtest penceresi son `RETRAIN_BACKTEST_DAYS` (14) gün; canlıdaki gibi
-   özyinelemeli 1 sa ve 24 sa MAE (başlangıç saati c, son gerçek ölçüm c-1, hava arşivden). İki challenger:
-   **(a)** backtest öncesi son `RETRAIN_RECENT_DAYS` (90) gün, **(b)** `RETRAIN_HISTORY_START`'tan beri
-   tüm geçmiş (yalnız (a)'dan fazla örnek getiriyorsa). Skoru (1 sa + 24 sa MAE ortalaması) düşük olan
-   seçilir. Eğitim örneği kuralı: hedef saat ölçülmüş, altı lag'in hepsi var, iki rolling penceresinde
-   saatlerin ≥ %75'i ölçülmüş. İnterpolasyon yok; rolling'deki eksik saat canlıdaki gibi mevsimsel
-   ortalamayla girer. Kurtarılmış kısa günler ve kopuk lag'li saatler bu yüzden örnek olmaz.
-5. **Terfi:** challenger skoru şampiyonunkinden ≥ `RETRAIN_MIN_IMPROVEMENT` (%2) iyi **ve** 1 sa ile 24 sa
-   MAE'si mevsimsel profilden (backtest öncesi (a) dilimindeki yerel saat × gün ortalaması) düşük **ve**
-   yön kapısı temiz. Terfi eden varyant backtest penceresi dahil tüm diliminde yeniden eğitilir,
-   `MODELS_DIR`'e yazılır, registry'de aktif olur.
+   "atlandı (geçmiş X/28 gün)". **Tam gün kuralı:** 20'den az ölçülü saati olan yerel günler (kurtarılmış
+   3 saatlik günler dahil) eğitim örneklerinden, lag/rolling girdisinden, `fit_state`'ten ve profilden
+   tamamen çıkarılır; ölçüm tablosunda kalırlar, backtest geçmişi ve hedefleri (canlı gibi) onları kullanır.
+   Backtest penceresi son `RETRAIN_BACKTEST_DAYS` (14) gün; canlıdaki gibi özyinelemeli 1 sa ve 24 sa MAE
+   (başlangıç saati c, son gerçek ölçüm c-1, hava arşivden). Adaylar:
+   - **şampiyon**: registry'deki aktif sürüm (model ya da profil);
+   - **challenger**: **(a)** backtest öncesi son `RETRAIN_RECENT_DAYS` (90) gün, **(b)**
+     `RETRAIN_HISTORY_START`'tan beri tüm geçmiş (yalnız (a)'dan fazla örnek getiriyorsa); skoru düşük olan;
+   - **profil**: (a) dilimindeki ölçülen saatlerin yerel saat × gün ortalaması (tatil/arife → Pazar). Canlıda
+     sunulacak aynı sınıf (`ProfileTrafficModel`) aynı özyinelemeden geçer: ölçülen = sunulan.
+
+   Eğitim örneği kuralı: hedef saat ölçülmüş, altı lag'in hepsi var, iki rolling penceresinde saatlerin
+   ≥ %75'i ölçülmüş. İnterpolasyon yok; rolling'deki eksik saat canlıdaki gibi mevsimsel ortalamayla girer.
+
+   **Sızıntısız değerlendirme:** TKM ile eğitilmiş şampiyon (`metrics.train_to`, eğitim verisinin hariç
+   sonu) pencerenin bir kısmını eğitimde görmüştür. Karar yalnız `train_to`'dan sonraki başlangıç
+   saatlerinde verilir; challenger ve profil de aynı saat alt kümesinde skorlanır. Alt küme
+   `RETRAIN_MIN_DECISION_DAYS` (varsayılan 6) günden kısaysa o hafta karar yok ("şampiyon sızıntısız
+   değerlendirilemedi (… 5.9 gün < 6)"), şampiyon kalır. detector-2025 şampiyonu TKM görmediği için tüm
+   pencere. Rapor ve özet tam pencere skorlarını da gösterir. Haftalık turda bir önceki turun terfisi tam
+   7.0 gün alır; eşik 7 değil 6, çünkü son ölçülen saat bir saat erken kalınca 6.96 gün olur ve 7'lik eşik o
+   lokasyonun kararını bir hafta öteler. Hafta içinde elle koşulan bir turun terfisi de ertesi Pazar 6 günü
+   doldurmayabilir, o lokasyon bir hafta bekler.
+5. **Karar (en iyi tahminci):** skor = 1 sa ve 24 sa MAE ortalaması.
+   - **Yeni aday:** challenger ile profilden skoru ölçülebilen düşük olanı. Challenger profilden en az
+     `RETRAIN_MIN_IMPROVEMENT` (%2) iyi değilse profil seçilir: aynı isabette daha basit, kendi tahminini
+     geri beslemeyen model.
+   - **Şampiyonla karşılaştırma:** yeni aday şampiyondan en az %2 iyiyse terfi eder, değilse şampiyon kalır
+     (model ↔ profil her hafta gidip gelmesin). Şampiyon ölçülemiyorsa yeni aday alınır.
+   - Örnek (Pi, 2026-12-18, CAGLAYAN_DONUS): profil 8.60, challenger 8.72, şampiyon 11.33. Yeni aday
+     profil olur ve şampiyondan %24 iyi olduğu için terfi eder. (İlk 5b kuralı kazananın profil dahil her
+     adaydan %2 iyi olmasını istiyordu; profil challenger'dan yalnız %1.4 iyi olduğu için 11.33'lük
+     şampiyon kalıyordu.)
+   - Yön kapısı şüphesinde ya da sızıntısız aralık `RETRAIN_MIN_DECISION_DAYS`'ten kısayken terfi yok.
+   - Terfi eden challenger varyantı ya da profil backtest penceresi dahil yeniden eğitilir (profil: (a)
+     diliminin başından sona), `MODELS_DIR`'e yazılır, registry'de aktif olur. `prediction_service`
+     değişmeden ikisini de 1–24 sa'te sunar.
 6. Sürüm sınırı: lokasyon başına en yeni `RETRAIN_KEEP_VERSIONS` (3) TKM sürümü + aktif sürüm kalır;
    eskilerin registry satırı ve volume'deki dosyaları silinir (B2 yedeği kalır). detector-2025 satırı
    sayılmaz, silinmez.
-7. B2 yedeği: terfi eden sürümün 4 dosyası `<ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/`'e klasör
-   kopyasıyla yüklenir, listelemeden boyut + B2 SHA-1 ile doğrulanır (tek nesneye dokunulmaz, BTK).
-   Doğrulanınca `model_registry.backup_verified_at` dolar. Başarısızsa terfi yine olur, warning gider
+7. B2 yedeği: terfi eden sürümün 4 dosyası (model ya da `.profile.joblib` + özellik durumu + eşleri)
+   `<ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/`'e klasör kopyasıyla yüklenir, listelemeden boyut + B2
+   SHA-1 ile doğrulanır (tek nesneye dokunulmaz, BTK). Doğrulanınca `model_registry.backup_verified_at`
+   doğrulamanın gerçek anıyla dolar (turun başlangıcı değil). Başarısızsa terfi yine olur, warning gider
    ve her tur `backup_verified_at` boş TKM sürümleri yeniden denenir. `ARCHIVE_ENABLED=false` iken atlanır.
 
-Özet Telegram'da (lokasyon başına karar, challenger/şampiyon/profil MAE'leri, süre, tepe bellek); tam
-rapor Redis `retrain:last_report` (60 gün). Tur başarısızsa (genel hata ya da tüm lokasyonlar hata)
+Özet Telegram'da: lokasyon başına karar ve canlıya giren tür (`terfi → profil` / `terfi → model(a)`),
+karar alt kümesindeki challenger / şampiyon (`şampiyon[profil]`) / profil 1–24 sa MAE'leri, alt küme
+kısıtlıysa "karar N gün (… sonrası)" ve tam pencere skorları, B2 yedeği durumu, derin geçmiş satırı
+(doldurulan saat, B2'den indirilen günler, "B2'de eksik gün"), süre, tepe bellek. Tam rapor Redis
+`retrain:last_report` (60 gün). Tur başarısızsa (genel hata ya da tüm lokasyonlar hata)
 warning, 2 tur üst üste `retrain_failed` critical (`retrain:fail_streak`).
 
 **Elle koşma** (worker container'ında; önce dry-run: DB'ye, model dizinine ve B2'ye yazmaz (yalnız hava önbelleği, SEGFC_TMP_DIR), karar ve MAE'leri raporlar):
@@ -576,15 +614,17 @@ docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.retr
 # tek lokasyon: --codes KUMKAPI,KUMKAPI_DONUS     tek lokasyonu elle eğitip pasif kaydetmek: python -m src.scripts.train_model --location KUMKAPI
 ```
 
-**Rollback** (registry'de aktif sürümü değiştirir; bir sonraki tahmin turunda, her saat :07, kullanılır):
+**Rollback** (registry'de aktif sürümü değiştirir; bir sonraki tahmin turunda, her saat :07, kullanılır).
+`--list` her sürümün türünü (`lightgbm` / `profile`) gösterir; profil sürümüne dönmek ya da profilden modele
+dönmek aynı komuttur:
 ```bash
 docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.rollback_model --location KUMKAPI --list
 docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.rollback_model --location KUMKAPI          # aktiften bir önceki
 docker compose -f docker-compose.prod.yml exec worker python -m src.scripts.rollback_model --location KUMKAPI --to 1.0.0
 ```
 Dosyası olmayan sürüme dönülmez ("dosyası MODELS_DIR'de ve imajda yok"): önce aşağıdaki gibi B2'den geri
-yükle. Rollback'ten sonraki Pazar turu, challenger yine kuralları geçerse yeni bir sürümü terfi ettirebilir;
-kalıcı durdurmak için `RETRAIN_ENABLED=false`.
+yükle. Rollback'ten sonraki Pazar turu, bir aday (challenger ya da profil) yine kuralları geçerse yeni bir
+sürümü terfi ettirebilir; kalıcı durdurmak için `RETRAIN_ENABLED=false`.
 
 **Model dosyalarını geri yükleme** (yeni disk / volume kaybı; önce "Tablo yedeği" ile `model_registry`):
 ```bash
@@ -599,13 +639,14 @@ docker compose -f docker-compose.prod.yml run --rm worker sh -c 'cd /var/lib/tra
 B2'de hangi sürümler var: `rclone lsf -R b2s3:traffic-archive/models/`. Dosyası geri gelmeyen aktif
 sürüm için `rollback_model --to 1.0.0` (imajdaki model) yeter; restart gerekmez.
 
-**Canlı doğruluk.** `location_forecast_metrics(date, location_id, horizon_hours, model_version, n, mae_kmh)`:
+**Canlı doğruluk.** `location_forecast_metrics(date, location_id, horizon_hours, model_version, model_name, n,
+mae_kmh)`; `model_name` tahmini üreten tür (`lightgbm` / `profile`, migration 0021; eski satırlarda boş):
 gün = hedef saatin yerel günü; her (lokasyon, hedef saat, ufuk) için en son üretilmiş, degraded olmayan
 (güven > 0.3) tahmin. Job son 7 günü her gün yeniden yazar (geç gelen backfill ölçümleri de girer).
-Günlük özet dünkü 1/6/24 sa MAE'lerini ve son Kartal/Kumkapı yön takası kontrolünü (canlı 24 sa MAE g/d,
+Günlük özet dünkü 1/6/24 sa MAE'lerini (satır sonunda tür) ve son Kartal/Kumkapı yön takası kontrolünü (canlı 24 sa MAE g/d,
 takaslı MAE, dedektör profili Δr ve kararın dayanağı) yazar.
 ```sql
-SELECT f.date, l.code, f.horizon_hours, f.model_version, f.n, round(f.mae_kmh::numeric, 2)
+SELECT f.date, l.code, f.horizon_hours, f.model_version, f.model_name, f.n, round(f.mae_kmh::numeric, 2)
 FROM location_forecast_metrics f JOIN traffic_locations l ON l.id = f.location_id
 WHERE f.date > current_date - 14 ORDER BY 1 DESC, 2, 3;
 ```

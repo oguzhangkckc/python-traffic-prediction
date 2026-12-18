@@ -198,6 +198,7 @@ async def main_db(model_name: str, version: str | None, location_code: str, regi
         cache_dir = Path(settings.segment_forecast.tmp_dir) / "weather_cache"
         today = pd.Timestamp(hi).tz_convert("Europe/Istanbul").date()
         weather, missing = td.weather_frame(loc.lat, loc.lon, grid, today, cache_dir)
+        y = td.full_days_only(y)
         fe = td.fit_state(y)
         X, target = td.build_features(y, weather, td.Calendar.of(grid), fe).samples(grid[0], end)
         logger.info(f"{location_code}: {td.history_days(speed)} gün geçmiş, {len(X)} örnek "
@@ -210,7 +211,7 @@ async def main_db(model_name: str, version: str | None, location_code: str, regi
         files = save_version(model, fe, settings.app.models_dir, location_code, version)
         logger.info(f"Model kaydedildi: {files[0]}")
         if register_db:
-            metrics = {"source": SOURCE_TKM, "manual": True, "train_from": str(X.index.min()),
+            metrics = {"source": SOURCE_TKM, "kind": model_name, "manual": True, "train_from": str(X.index.min()),
                        "train_to": str(end), "train_samples": len(X), "history_days": td.history_days(speed)}
             async with AsyncSessionLocal() as session:
                 repo = ModelRegistryRepository(session, model_name)

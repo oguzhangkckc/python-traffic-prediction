@@ -79,6 +79,7 @@
 | 3 | Canlı veriyi lokasyon tahminine bağlama | Bugün 12 lokasyon tahmini canlı veriyi hiç görmüyor | 1, 2 |
 | 4a / 4b | Arşiv güvenliği (4a: kurtarma, indirme yolu, koşullu silme; 4b: restore drill, şema yedeği) | B2 bozulursa 10 günde veri sessizce siliniyor | 1 |
 | 5 | Lokasyon modellerinin otomatik yeniden eğitimi | Modeller 2025 verisiyle bir kez eğitilmiş, hiç güncellenmiyor | 2, 3 |
+| 5b | En iyi tahminci (şampiyon / challenger / profil), sızıntısız değerlendirme | Faz 5'in ilk Pi turu: in-sample şampiyon, parça günlere duyarlı karar | 5 |
 | 6 | Tüm segmentler için tahmin (hazır modülü canlıya alma) | Ürünün asıl değeri; 12 nokta yerine ~12K segment | 1, 3 |
 | 7 | Operasyon sertleştirme (token süreleri, sürüm pinleri, güvenlik) | Yıllık elle işleri kaldırır | 1 |
 | 8 | 7 günlük müdahalesiz çalışma testi | Bitiş kriteri | hepsi |
@@ -490,6 +491,72 @@ canlı doğrulukları ölçülmüyor.
 **Kabul kriterleri:** dev'de backfill edilmiş veriyle job champion/challenger kararını doğru veriyor
 (sahte modellerle birim testi + gerçek koşu logu); yeni sürüm restart olmadan kullanılıyor;
 rollback çalışıyor; metrik tablosu doluyor.
+
+---
+
+## Faz 5b — En iyi tahminci ve sızıntısız değerlendirme
+
+Faz 5'in açık sorusuna karar (seçenek 3) ve Pi'deki ilk gerçek turun (2026-12-18) bulguları. 27 Aralık 02:00
+UTC turundan önce canlıda olmalı. Numaralar kullanıcının talimatındaki gibi (4 yok).
+
+- [x] 5b.1 **Şampiyon sızıntısı:** TKM ile eğitilmiş şampiyon (`metrics.train_to`) backtest penceresinin bir
+      kısmını eğitimde görmüştür. Karar yalnız `train_to`'dan sonraki başlangıç saatlerinde; challenger ve
+      profil aynı alt kümede karşılaştırılır, rapor tam pencere skorlarını da gösterir. Alt küme
+      < `RETRAIN_MIN_DECISION_DAYS` (6; ilk hali sabit 7, PR #15 review'unda ayara çevrildi) → o hafta karar
+      yok ("şampiyon sızıntısız değerlendirilemedi"), şampiyon kalır. detector-2025 şampiyonu TKM görmediği
+      için tüm pencere. Test: `train_to` pencerenin ortasındaysa yalnız sonrası sayılır; 6.0 gün karar verir,
+      5.9 gün vermez.
+- [x] 5b.2 **En iyi tahminci:** adaylar {şampiyon, challenger, mevsimsel profil}.
+  - Profil sunulabilir model türü: artefakt (yerel saat × haftanın günü) ortalama tablosu + eğitim aralığı;
+    aynı `model_registry` ailesinde, lokasyon başına tek aktif satır korunarak (`metrics.kind = "profile"`).
+    `model_loader` onu `ITrafficModel` olarak döndürür (lag'leri yok sayar); `prediction_service`
+    değişmeden 1–24 sa tahmin üretir.
+  - Resmi tatil ve arife günleri Pazar profili (takvim modülü); backtest'teki profil aynı kuralla: ölçülen =
+    sunulan.
+  - Karar 5b.6'daki kuralla. Yön takası şüphesinde yeni aday (profil dahil) terfi etmez. Profil şampiyonu da
+    5b.1 kuralıyla değerlendirilir.
+  - B2 yedeği, rollback CLI, günlük metrik tablosu ve Telegram özeti profil türünü de gösterir.
+- [x] 5b.3 **Derin geçmiş:** B2'den gün indirmeden önce o günün saat klasörleri listelenir (Class C);
+      20'den az saat dosyası olan gün indirilmez, `DEEP_B2_TRIED_TTL` ile işaretlenir, rapora "B2'de eksik
+      gün" yazılır (backfill önce 2026-08-11 → 2026-11-13 kayıp penceresine takılıyordu).
+- [x] 5b.5 **Parça günler:** günde 20'den az ölçülü saati olan günler (kurtarılmış 3 saatlik günler dahil)
+      eğitim örneklerinden, `fit_state`'ten ve profil hesabından tamamen çıkarılır; ölçümlerde kalabilir.
+      Test: parça gün eklemek kararı ve skorları değiştirmez.
+- [x] 5b.6 Karar kuralı (PR #15 review'unda düzeltildi):
+  1. Yeni aday = {challenger, profil} içinde skoru ölçülebilen en düşük olan. İkisi birbirinden
+     `RETRAIN_MIN_IMPROVEMENT`'tan daha yakınsa profil seçilir.
+  2. Şampiyon ölçülebiliyorsa yeni aday skoru ≤ (1 − `RETRAIN_MIN_IMPROVEMENT`) × şampiyon skoru ise geçer,
+     değilse şampiyon kalır. Şampiyon ölçülemiyorsa yeni aday alınır.
+  3. Takas şüphesi ve sızıntısız değerlendirme kuralları aynen kalır.
+
+  İlk hali "kazanan profil dahil her adaydan %2 iyi olmalı" idi. Challenger ile profil yakınken kötü şampiyonu
+  canlıda bırakıyordu (Pi 2026-12-18, CAGLAYAN_DONUS: profil 8.60, challenger 8.72, şampiyon 11.33).
+- [x] 5b.7 `backup_verified_at` doğrulamanın gerçek anını yazar (turun başlangıcını değil).
+
+**Kabul kriterleri:** `tests/unit` + entegrasyon + ruff (F, E9, B) temiz; ops.md, plan ve rapor güncel.
+
+---
+
+## Faz 5c — Profilden sapma modeli (fikir, henüz kod yok)
+
+Kullanıcının 2026-12-18 notu (PR #15 review'u). Veri büyüyünce ele alınacak: Nisan–Temmuz bin deposu eğitim
+verisine girdiğinde. Başlamadan önce kullanıcıyla kapsam netleşir.
+
+- [ ] 5c.1 **Hedef:** LightGBM doğrudan hızı değil, profilden sapmayı (hız − mevsimsel profil) öğrenir. Sunulan
+      tahmin = profil + tahmin edilen sapma.
+- [ ] 5c.2 **Ufka göre davranış:** kısa ufukta güncel sapmayı kullanır (son ölçülen saatlerin profilden farkı);
+      uzun ufukta sapma söner, tahmin profile döner.
+- [ ] 5c.3 **Değerlendirme:** backtest'te dördüncü aday olarak denenir: {şampiyon, challenger, profil, sapma
+      modeli}. Aynı pencere, aynı sızıntısız değerlendirme ve aynı karar kuralı (`decide_best`).
+
+Başlarken netleşecek sorular:
+- Profil, sapma modelinin eğitim aralığından hesaplanmalı ki backtest'te hedef saatleri görmesin.
+- Sunulan artefakt model ile profil tablosunu birlikte taşır. Bu, registry'de yeni bir `kind` ve
+  `model_loader`'da yeni bir dal demektir.
+- Uzun ufukta profile dönüş nasıl sağlanacak: model bunu ufuk özelliğiyle kendisi mi öğrenecek, yoksa
+  ufka göre açık bir sönüm mü uygulanacak?
+- `decide_best`'te yeni aday seçimi nasıl olacak? Örneğin sapma modeli de "profilden %2 iyi değilse profil"
+  kuralına tabi olabilir.
 
 ---
 
@@ -3389,4 +3456,222 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
   - Challenger bugün ~13 günlük (277 örnek) eğitimle değerlendiriliyor; geçmiş uzadıkça kararlar değişebilir.
   - Backtest gerçekleşen havayla; canlı hava tahmininin hatası skorlara girmez.
   - Worker içinde "tepe bellek" process'in o ana kadarki en yüksek RSS'i (yalnız eğitim değil).
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 5b — En iyi tahminci ve sızıntısız değerlendirme
+- **Branch / PR:** `faz-5b-en-iyi-tahminci` (`main` @ `1c34789`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/15
+- **Kapsam:** kullanıcının 2026-12-18 talimatının 1, 2, 3 maddeleri ve Pi'deki ilk tur ekinin 5, 6, 7 maddeleri.
+  Ayrıca 2026-04-27 arşiv yapısının tek saatlik, salt okunur kontrolü (`docs/reports/faz5_ilk_egitim.md`).
+- **Yapılanlar:**
+  - **5b.1 sızıntı** — `retrain.evaluate_location`:
+    - Tahminler tam pencerede bir kez üretilir. Skor iki kez alınır: tam pencere ve karar alt kümesi
+      (`Window.subset`, başlangıç saati ≥ `eval_from`).
+    - `eval_from = max(backtest başı, şampiyonun train_to'su)`.
+    - Şampiyonun `train_to`'su yüklenen sürümün registry satırından (`champion_train_to`) gelir.
+    - `Evaluation` yeni alanlar alır: `eval_from`, `decision_days`, `decision_origins`, `leak_free` ve
+      `full` (tam pencere skorları).
+    - Eşik `RETRAIN_MIN_DECISION_DAYS` (`RetrainSettings.min_decision_days`, varsayılan 6). Review'dan önce
+      `retrain.py`'de sabit `MIN_DECISION_DAYS = 7` idi.
+  - **5b.2 profil:**
+    - `src/models/profile_model.py` (`ProfileTrafficModel`): 24 × 7 tablo; saat ve gün `hour_sin/cos` ile
+      `dow_sin/cos`'tan, tatil `TATİL`'den çözülür.
+    - Eğitim ve tahmin aynı eşlemeyi kullanır; tatil ya da arife → Pazar. Boş hücre genel ortalamayla dolar.
+    - joblib ile kaydedilir: tablo, genel ortalama, sürüm ve `info` (train_from, train_to, gün, saat).
+    - `model_store`:
+      - `KIND_PROFILE`, `.profile.joblib` uzantısı; `artifact_name` / `find_version` / `save_version` türe göre.
+      - `version_files` türden bağımsız: yedek ve budama profil dosyalarını da kapsar.
+      - `features_path_for` profili tanır.
+      - `version_of` türsüz çağrıldığında profil dosyasını görmez; böylece en yeni dosyaya düşüş profil seçmez.
+      - `ActiveModel` `kind` ve `train_to` alanlarını alır.
+    - `ModelRegistryRepository`: `RegistryVersion.kind` / `train_to` / `as_active`; `register` artefakt yolunu
+      türe göre yazar.
+    - `model_loader` profil uzantısında `ProfileTrafficModel` döndürür.
+    - `backtest.decide_best` eski `decide` ve `profile_forecast`'ın yerini aldı; profil artık
+      `recursive_forecast`'tan geçiyor.
+    - `_retrain_one` terfi eden türü `save_version(..., family, kind)` ile yazar. `metrics` şu alanları taşır:
+      `kind`, `backtest`, `backtest_full`, `champion_full`, `champion_kind`, `eval_from`, `decision_days`.
+    - Rollback CLI'ı türü listeler ve dosyayı türüyle arar.
+    - Migration 0021 `location_forecast_metrics` tablosuna `model_name` kolonunu ekler; günlük özet satırının
+      sonunda tür görünür.
+    - Telegram satırları:
+      - `terfi → profil` / `terfi → model(a)`, `şampiyon[profil]`;
+      - "karar N gün (… sonrası)" ve tam pencere skorları;
+      - `B2 yedeği …` ve derin geçmiş satırı.
+  - **5b.3 derin geçmiş:**
+    - `rclone.list_paths`: `lsf -R --files-only --fast-list`, hash'siz.
+    - `ArchiveB2Fetcher.can_fetch` derin günde (`old_day_ttl` verilmiş ve saatlik pencerenin dışında)
+      günün klasörünü indirme remote'unda listeler ve `hour=HH/segment_traffic_*.parquet` sayısına bakar.
+      - 20'den azsa: işaret `{"listed_hours", "skipped"}` ile 120 gün konur, `missing_days`'e yazılır,
+        bütçeden düşmez.
+      - Tur başına en çok 120 listeleme yapılır.
+      - Listeleme hatasında indirme yine denenir.
+    - `run_backfill` raporu `b2_missing_days` alanını taşır; özette "B2'de eksik gün N (ilk → son)".
+  - **5b.5 parça günler** — `training_data.full_days_only`:
+    - Eğitim örneği, lag/rolling girdisi, `fit_state` ve profil maskelenmiş seriden hesaplanır.
+    - Backtest geçmişi ve hedefleri canlıdaki gibi maskesiz seriden alınır.
+    - Eğitim aralığı ilk tam günün ilk saatinden başlar. Önceki parça günler ne (b) varyantını ne de ızgarayı
+      kaydırır.
+    - `train_model --source db` de aynı kuralı uygular.
+  - **5b.6** — `decide_best` kuralları (PR #15 review'undan sonraki hali):
+    - `_new_candidate`: challenger, profilden en az `min_improvement` iyiyse yeni aday, değilse profil.
+      Biri ölçülemiyorsa diğeri.
+    - Yeni aday şampiyondan en az `min_improvement` iyiyse terfi eder. Eşitlikte ya da yeni aday daha kötüyse
+      şampiyon kalır ("şampiyon en iyi"); aradaki fark %2'den azsa "şampiyondan yeterince iyi değil".
+    - Şampiyon ölçülemiyorsa yeni aday farksız alınır. Ölçülebilir yeni aday yoksa şampiyon kalır.
+    - Takas şüphesi ve sızıntısız alt küme olmaması → karar yok.
+    - Gerekçe metni yeni adayın neden seçildiğini de yazar, ör. "challenger 7.00 (…) profilden yalnız
+      %1.0 iyi < %2 → profil".
+  - **5b.7** — `backup_one(..., clock)` doğrulamadan hemen sonraki anı yazar; `_after_promotions` artık `now`
+    almıyor.
+  - Sağlamlık: `ModelRegistryRepository.register` NaN/Infinity skorları `null` yazar. Postgres jsonb `NaN`'ı
+    reddeder (`invalid input syntax for type json`, dev'de doğrulandı); yeni `*_full` alanlarında
+    ölçülemeyen bir skor terfi kaydını düşürürdü.
+  - Belgeler:
+    - `docs/ops.md` "Lokasyon modelleri": profil dosyası ve türü, tam gün kuralı, sızıntısız değerlendirme,
+      karar kuralı, derin B2 listelemesi, yedek zamanı, özet, rollback ve `model_name`.
+    - `docs/reports/faz5_ilk_egitim.md`: karar, Pi turu, arşiv kontrolü.
+    - `CLAUDE.md`.
+- **Plandan sapmalar ve nedenleri:**
+  - **Registry'de profilin yeri:** profil satırı registry'de aile adıyla (`name = DEFAULT_MODEL`, `lightgbm`)
+    durur; türü `metrics.kind` taşır, dosyası `lightgbm/lightgbm_<KOD>_<sürüm>.profile.joblib`.
+    Nedeni: `uq_model_registry_one_active (name, location_id)` ayrı bir `name` ile iki aktif satıra izin verirdi.
+    Faz 5 satırlarında `kind` yok, bunlar model sayılır.
+  - **Profil ModelFactory'de değil:** `train_model --model` seçenekleri değişmedi. Profil yalnız retrain'de
+    üretilir; elle eğitilmez ama rollback'le seçilebilir.
+  - **Tatil günleri eğitimde de Pazar hücresine gider:** Pazar hücresi = Pazarlar ∪ tatil/arife günleri.
+    Tatil Perşembesi Perşembe ortalamasını bozmaz. Yarım gün (`is_half_day`) ve Ramazan ayrı ele alınmaz;
+    `is_holiday` ne diyorsa o.
+  - **Profilin eğitim aralığı:**
+    - Backtest'te (a) diliminin ölçülen tam gün saatleri; terfide (a) başından pencere sonuna.
+    - `RETRAIN_MIN_SAMPLES` (168) saatten azsa profil aday olmaz.
+    - Özellik durumu (`_features.joblib`) de yazılır; profil kullanmaz, düzen aynı kalsın diye var.
+  - **Şampiyonun `train_to`'su bilinmiyorsa:** önce registry'deki `train_to`'ya bakılır. Yoksa sürüm adı
+    (eğitim anı, `YYYY.MM.DD.HHMM`) üst sınır sayılır. detector-2025 ya da ayrıştırılamayan ad → tüm pencere.
+  - **Sızıntısız aralık eşiği:** gün sayısı = `(son − max(backtest başı, train_to)) / 1 gün`. Haftalık turda
+    bir önceki terfi tam 7.0 gün eder. İlk uygulama talimattaki 7'yi sabit tuttu: son ölçülen saat bir saat
+    erken kalınca 6.96 gün olur, o lokasyonda bir hafta karar çıkmazdı. Review'da eşik
+    `RETRAIN_MIN_DECISION_DAYS` ayarına çevrildi, varsayılan 6.
+  - **Şampiyon yok ya da ölçülemiyor:** yeni aday farksız alınır, çünkü kalacak bir şampiyon yok.
+  - **Madde 6, review'da değişti:** ilk uygulama talimatı harfiyen izliyordu ("kazanan profil dahil her
+    adaydan %2 iyi"). Pi turunda bu kural kötü şampiyonu tuttu. Review'daki kural uygulandı: %2 farkı
+    challenger ile profil arasında yeni adayı seçmek için, ayrıca yeni adayla şampiyon arasında aranır.
+  - **Varyant seçimi:** (a) ile (b) arasındaki seçim de karar alt kümesindeki skorla yapılır.
+  - **B2 listelemesi:**
+    - İndirme remote'unda yapılır (prod'da `b2s3`, S3 ListObjects).
+    - `lsjson --hash` yerine `lsf --fast-list` kullanılır: --fast-list'siz listeleme klasör başına ayrı
+      Class C çağrısı yapar (gün başına ~25 yerine 1).
+    - Yalnız retrain'in derin günlerinde; saatlik backfill'de listeleme yok.
+    - `manifest.json` ve `.sha256` sayılmaz.
+  - **`model_name` kolonu PK'ya girmedi:** bir sürüm tek türdür, satırda `max(model_name)` yazılır. Eski
+    satırlar boş kalır; job son 7 günü her gün yeniden yazdığı için kendiliğinden dolar.
+- **Yeni env değişkenleri:** `RETRAIN_MIN_DECISION_DAYS=6` (review'da; `.env.example`'da açıklamalı, sır yok).
+  `.env.example`'daki `RETRAIN_MIN_IMPROVEMENT` açıklaması da yeni karar kuralına göre düzeltildi.
+- **Migration'lar:**
+  - 0021: `location_forecast_metrics.model_name VARCHAR(50)`, guard'lı; downgrade yalnız kolonu düşürür.
+  - Dev DB `0020 → 0021`, `src.scripts.migrate` "Şema güncel."
+- **Test çıktısı:**
+  - `pytest tests/unit -q` → `436 passed` (review düzeltmelerinden önce 424). `main`'de 406; tek uyarı
+    kütüphaneden: starlette testclient.
+    Yeni ya da değişen testler:
+    - `test_backtest`:
+      - `test_full_days_only_drops_local_days_under_twenty_hours`;
+      - `test_decide_best` (21 durum). Review'un dört durumu: (a) profil 8.60 / challenger 8.72 / şampiyon
+        11.33 → profil; (b) challenger 3.645 / profil 3.765 / şampiyon 7.77 → challenger (fark %3.2);
+        (c) yeni aday (challenger ya da profil) şampiyondan %1 iyi → şampiyon kalır; (d) challenger profilden
+        %1 iyi → profil. Ayrıca eşitlik, iki yerde tam %2, takas, sızıntı, şampiyonsuz, tek ölçülebilir
+        aday, ölçülebilir yeni aday yok, hiç ölçüm yok;
+      - `test_profile_model_table_treats_holidays_as_sunday`;
+      - `test_profile_model_live_path_equals_backtest_and_roundtrips` (canlı `make_prediction_row` ile
+        backtest'in profil tahmini 1e-9 içinde eşit, 29 Ekim adımları Pazar hücresinden);
+      - `test_window_subset_keeps_actuals_aligned`.
+    - `test_retrain`:
+      - `test_champion_scored_only_after_its_train_to` (train_to pencerenin ortasında: 9.0 gün, şampiyon
+        yalnız sonrasında 6.0 MAE; tam pencere < 4; challenger ile profil aynı n);
+      - `test_decision_needs_min_decision_days_of_leak_free_window` (6.0 gün karar verir; 5.9 ve 5.0 gün
+        vermez, gerekçede "… 5.9 gün < 6)") ve `test_min_decision_days_defaults_to_six`;
+      - `test_profile_chosen_over_close_challenger_and_replaces_bad_champion` (challenger profilden %1 iyi,
+        şampiyon 2× kötü → profil terfi eder, son model profil türünde; ilk haliyle şampiyon kalıyordu);
+      - `test_profile_promoted_when_best_by_margin`;
+      - `test_partial_days_change_neither_decision_nor_scores` (gap günlerine 3 saatlik kurtarılmış saatler ve
+        ilk tam günden önce 99 km/s'lik parça günler: `asdict(Evaluation)` ve son modelin ağırlıkları bire bir
+        aynı; maskesiz `fit_state` farklı);
+      - `test_champion_train_to_from_registry_or_version_name`;
+      - `test_loader_returns_profile_kind_and_newest_fallback_ignores_profiles`;
+      - yedek zamanı ve profil yedeği; özet satırları.
+    - `test_location_worker` (+2): derin gün listelemesi (3 ve 19 saat → atla; 24 → indir; hata → indir;
+      saatlik pencerede listeleme yok) ve tur başına sınır.
+    - `test_rclone` (+1): `list_paths` `--fast-list` ile ve hash'siz.
+  - `pytest tests/integration -m integration` (`REDIS_PORT=6380`) → `30 passed`:
+    - Tam tur artık her hafta yeni veri ekliyor; şampiyon önceki turun modeli, karar 7.0 gün.
+    - Yeni `test_profile_promoted_served_by_loader_and_judged_leak_free_next_week`: profil terfi eder,
+      artefakt yolu `.profile.joblib`, B2'ye 4 profil dosyası gider, gerçek `model_loader`
+      `ProfileTrafficModel` döndürür; ertesi hafta `şampiyon[profil]` 7.0 günde değerlendirilir.
+    - Metrik testi `model_name = profile` ve özet satırında türü doğruluyor.
+  - `ruff check --select F,E9,B` (`origin/main`'e göre değişen ya da yeni 20 .py) → `All checks passed!`
+  - `python -m src.services.job_manager` → 22 job, adlar ve sıra aynı.
+- **Kabul kriterleri kanıtı:**
+  - **Sızıntı ve tam gün testleri** yukarıda.
+  - **Dev'de gerçek LightGBM'le dry-run** (2026-12-18 12:09 UTC, `--no-backfill`):
+    - Kapsam: 12 lokasyon, dev verisi 2026-11-14 → 12-16; 0.6 dk, tepe bellek 343 MB.
+    - 7 "terfi ederdi → profil", 5 "şampiyon kaldı".
+    - Dev'de Faz 5 koşusunun terfi ettirdiği 3 şampiyon (CAGLAYAN, FSM_AVRUPA, KUMKAPI) bu pencerenin
+      tamamını eğitimde görmüştü. Hepsi "şampiyon sızıntısız değerlendirilemedi (… 0.0 gün < 7)" ile kaldı.
+    - Tam pencere skorları sızıntının büyüklüğünü gösteriyor:
+      | Lokasyon | Şampiyon (in-sample) | Challenger | Profil |
+      |---|---|---|---|
+      | FSM_AVRUPA | 0.9/3.0 | 7.4/7.9 | 7.9/7.9 |
+      | KUMKAPI | 0.6/1.4 | 3.7/3.8 | 3.9/3.7 |
+      | CAGLAYAN | 1.5/4.8 | 11.2/11.9 | 11.3/11.4 |
+    - Dedektör şampiyonlu 9 lokasyondan 7'sinde profil terfi ederdi, ör. KUMKAPI_DONUS: profil 1.13/1.15,
+      challenger 1.65/1.42, şampiyon 4.61/4.56. D100_15TEMMUZ_AVRUPA_DONUS ve D100_KOZYATAGI_DONUS'ta şampiyon
+      en iyiydi.
+    - Review düzeltmesinden sonra aynı rapordaki skorlar yeni `decide_best`'ten geçirildi (skorlar karar
+      kuralından bağımsız): 12 kararın 12'si aynı. Bu veride challenger ile profilin %2 içinde olduğu ve
+      ikisinin de şampiyonu geçtiği bir lokasyon yok.
+    - Aynı veride Faz 5 koşusu (10:55 UTC) da profili 12 lokasyonun 9'unda challenger'dan iyi ölçmüştü.
+      Profil öne çıkışı yeni kuralın yarattığı bir şey değil; eski kural profili sunamıyordu.
+  - **Tam gün kuralının dev'deki etkisi:**
+    - Yerel 11-14 (10 saat) ve son yerel gün (3 saat) eğitimden düştü.
+    - (a) örnekleri 277 → 267 (KUMKAPI 265 → 217: birkaç parça günü var).
+    - Challenger skorları ±0.5 km/s oynadı.
+- **Canlıya alırken yapılacak tek seferlik işler:** migration 0021 deploy'da otomatik.
+  1. `SELECT version_num FROM alembic_version` → `0021`; `\d location_forecast_metrics` → `model_name`.
+  2. Dry-run: `docker exec traffic_worker python -m src.scripts.retrain_models --dry-run --no-backfill --report
+     /var/lib/traffic-archive/tmp/retrain_dry_5b.json`. Beklenen:
+     - CAGLAYAN ve FSM_AVRUPA (18 Aralık terfileri, `train_to` ≈ 18 Aralık): bugün "şampiyon sızıntısız
+       değerlendirilemedi (… gün < 6)".
+     - Diğerlerinde "terfi ederdi → profil" ya da "→ model(a)" ya da "şampiyon kaldı".
+     - Dry-run DB'ye, model dizinine ve B2'ye yazmaz.
+  3. Gerçek tur 27 Aralık 02:00 UTC'de kendiliğinden koşar.
+     - 20 Aralık turu eski kodla koşarsa o turun terfileri 27 Aralık'ta tam ~7 günle değerlendirilir. 18 Aralık
+       terfileri 20'sinde yenilenmediyse ~8.6 günle değerlendirilir.
+     - Telegram özetinde "Derin geçmiş: … B2'de eksik gün N (2026-08-11 → 2026-11-13 …)" görünmeli.
+  4. Tur sonrası:
+     - `SELECT l.code, r.version, r.is_active, r.metrics->>'kind', r.metrics->>'train_to', r.backup_verified_at,
+       r.artifact_path FROM model_registry r JOIN traffic_locations l ON l.id = r.location_id ORDER BY 1,
+       r.trained_at`.
+     - Profil terfilerinde `kind = profile` ve `.profile.joblib` görünmeli. `backup_verified_at` yükleme
+       doğrulamasının anı olmalı, turun başlangıcı değil.
+     - `rollback_model --location <KOD> --list` tür sütununu göstermeli.
+     - B2'de profil sürümü: `rclone lsf -R b2s3:traffic-archive/models/<KOD>/<sürüm>/`.
+  5. Ertesi gün 05:15 UTC'den sonra:
+     - `SELECT date, location_id, horizon_hours, model_version, model_name, n FROM location_forecast_metrics
+       WHERE date > current_date - 3` → `model_name` dolu olmalı.
+     - Günlük özet satırının sonunda tür görünmeli.
+- **Açık kalan riskler:**
+  - **İlk sızıntısız turda çok sayıda profil terfisi beklenir:** dev'de 9 lokasyonun 7'si.
+    - Profil canlıda son ölçümü kullanmaz: 1 sa tahmini 24 sa kadar kaba.
+    - Dev'de LightGBM ~12 günlük (~270 örnek) eğitimle çoğu lokasyonda 1 sa'te bile profilin gerisinde. Bu, 1200 ağaç ×
+      derinlik 8 ile küçük veride aşırı uyum gibi görünüyor.
+    - Geçmiş uzadıkça (Nisan–Temmuz bin deposu, haftalar) model ancak profilden de %2 iyi olunca geri gelir.
+    - Küçük veri için hiperparametre ayarı bu fazda yapılmadı.
+  - **Hafta aralığı tam 7.0 gün:** eşik 6 olduğu için son ölçümdeki birkaç saatlik kayma kararı ertelemez.
+    Hafta içinde elle koşulan bir turun terfisi ertesi Pazar 6 günü doldurmayabilir; o lokasyon bir hafta
+    bekler.
+  - **20 Aralık turu eski kodla koşar:** in-sample şampiyonla karar verir. 27 Aralık turu bunu düzeltir.
+  - **B2 listesi yalnız dosya sayısına bakar:** ≥ 20 saat dosyası olan ama bozuk gün yine indirilir; bu durumu
+    `ingest` raporlar.
+  - **Profil hava ve son ölçüm görmez:** yağışlı ya da olağandışı günlerde model daha iyi olabilir. Karar
+    14 günlük ortalamaya bakar.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

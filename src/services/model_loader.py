@@ -3,7 +3,8 @@ Per-location model + feature engineer yükleyici.
 
 Dosya düzeni ve kök sırası (MODELS_DIR → imajdaki models_saved/) src/services/model_store.py'de.
 Hangi sürüm: çağıran registry'deki aktif sürümü (ActiveModel) verirse o; vermezse ya da aktif satır yoksa
-ilk kökteki en yeni dosya (prod'da registry boşken imajdaki 1.0.0).
+ilk kökteki en yeni dosya (prod'da registry boşken imajdaki 1.0.0). Aktif sürüm profil türündeyse
+(metrics.kind = profile) ProfileTrafficModel döner; PredictionService ikisini aynı arayüzle kullanır.
 
 Process cache'i lokasyon başına çözülen dosya yolunu tutar; her çağrıda yol yeniden çözülür ve değiştiyse
 (terfi, rollback) model yeniden yüklenir — restart gerekmez.
@@ -18,9 +19,12 @@ from config.settings import get_settings
 from src.core.interfaces import ITrafficModel
 from src.data.preprocessors.feature_engineer import TrafficFeatureEngineer
 from src.models.model_factory import ModelFactory
+from src.models.profile_model import ProfileTrafficModel
 from src.services.model_store import (
+    KIND_PROFILE,
     ActiveModel,
     features_path_for,
+    is_profile_artifact,
     model_roots,
     resolve_artifact,
     version_of,
@@ -47,7 +51,11 @@ def load_model_for_location(
     if cached is not None and cached[0] == path:
         return cached[1], cached[2]
 
-    model = ModelFactory.create(model_name, version=version_of(path.name, model_name, location_code) or "1.0.0")
+    if is_profile_artifact(path):
+        model: ITrafficModel = ProfileTrafficModel(
+            version=version_of(path.name, model_name, location_code, KIND_PROFILE) or "1.0.0")
+    else:
+        model = ModelFactory.create(model_name, version=version_of(path.name, model_name, location_code) or "1.0.0")
     model.load(str(path))
     fe = TrafficFeatureEngineer()
     fe_path = features_path_for(path, model_name)

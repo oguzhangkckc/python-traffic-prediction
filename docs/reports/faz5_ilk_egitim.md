@@ -109,18 +109,40 @@ Yeni sürüm `2026.12.18.1058`: CAGLAYAN, FSM_AVRUPA, KUMKAPI. Diğer 9 lokasyon
   - Eğitim `asyncio.to_thread` ile çalışıyor, diğer job'ları (5 dk TKM toplama) bloklamaz.
 - **Ölçüm notu:** worker içinde "tepe bellek" satırı process'in o ana kadarki en yüksek RSS'idir, yalnız eğitimin değil. Gerçek değerler Pi'deki ilk koşunun Telegram özetinde ("… dk, tepe bellek … MB").
 
-## Açık soru (karar sizde)
+## Açık soru — karar (2026-12-18)
 
-Plan "hem mevcut modelden hem mevsimsel profilden daha iyi olmadan devreye girmez" diyor; kod bunu uyguluyor. Sonuçta 4 lokasyonda profilden kötü ama challenger'dan da kötü bir şampiyon canlıda kalıyor. Seçenekler:
+Plan "hem mevcut modelden hem mevsimsel profilden daha iyi olmadan devreye girmez" diyordu ve Faz 5 kodu bunu uyguluyordu. Bu kuralla 4 lokasyonda canlıda kalan şampiyon, profilden de challenger'dan da kötüydü. Üç seçenek sunuldu:
 
-1. **Olduğu gibi bırak.** Geçmiş uzadıkça challenger profili geçer ve terfi eder.
-2. **Şampiyon profilden kötüyse** challenger'ı yalnız şampiyondan ≥ %2 iyiyse terfi ettir.
-3. **Üçünün en iyisi profilse** canlı tahmini profil versin (yeni bir model türü; daha büyük değişiklik).
+1. Olduğu gibi bırak.
+2. Şampiyon profilden kötüyse challenger yalnız şampiyondan ≥ %2 iyi olsun.
+3. Üçünün en iyisi profilse canlı tahmini profil versin.
 
-Bu PR'da 1 uygulandı; değişiklik sizin kararınızla ayrı bir commit olur.
+**Karar: seçenek 3.** Faz 5b'de uygulandı (plan "Faz 5b", rapor "Faz Raporları → Faz 5b"). Değişenler:
+- Profil, sunulabilir bir model türü (`metrics.kind = profile`) oldu.
+- Yeni aday challenger ile profilin iyisi; aralarındaki fark %2'den azsa profil. Yeni aday şampiyondan en az
+  %2 iyiyse canlıya geçer. İlk haliyle kural kazananın profil dahil her adaydan %2 iyi olmasını istiyordu,
+  bu PR #15 review'unda düzeltildi.
+- TKM ile eğitilmiş şampiyon yalnız eğitimde görmediği saatlerde değerlendiriliyor.
+- Günde 20'den az ölçülü saati olan günler eğitimden çıkarılıyor.
 
-## Bekleyen doğrulama
+## Pi'deki ilk gerçek tur (2026-12-18, kullanıcının aktardığı)
 
-- **2026-05-02 öncesi arşiv yapısı:** `ingest-b2`'nin bu günleri okuduğu bir örnek günle (2026-04-27, bir saat) doğrulanmadı. Bu, `b2s3` ile salt okunur indirme gerektiriyor ve izniniz bekleniyor.
-  - Kod günleri `year=/month=/day=/hour=*/*.parquet` düzeninden okuyor (`src/segment_forecast/ingest.py`).
-  - Eski yapı farklıysa Nisan–Temmuz ingest'i hata verir ya da boş gün üretir. `store-status` bunu gösterir.
+- **Dry-run (`--no-backfill`):** 3 terfi dedi: KUMKAPI, CAGLAYAN_DONUS, FSM_AVRUPA.
+- **Gerçek tur:** 2 terfi yaptı: CAGLAYAN %12.0, FSM_AVRUPA %20.9.
+  - Dry-run listesindeki CAGLAYAN_DONUS ile gerçek turdaki CAGLAYAN aktarıldığı gibi yazıldı.
+- **İki tur arasındaki fark:** gerçek turun backfill'i yerel kurtarma kopyalarından 2026-11-12 ve 11-13'ü bin deposuna ve ölçümlere ekledi. Bu günlerde yalnız 11–13 UTC vardı (günde 3 saat).
+  - LightGBM `random_state=42` ile deterministik; iki tur arasındaki tek fark bu 6 saat.
+  - KUMKAPI challenger'ı 3.2/3.4'ten 3.5/3.8'e geriledi ve 24 sa'te profilin (3.8/3.7) gerisinde kaldı.
+  - 13 günlük eğitimle karar gürültü seviyesinde.
+- **Faz 5b'nin bu farka çözümü:** günde < 20 ölçülü saatli günler eğitimden, `fit_state`'ten ve profilden tamamen çıkarılıyor. `tests/unit/test_retrain.py::test_partial_days_change_neither_decision_nor_scores` bu tür günler eklenince değerlendirmenin bire bir aynı kaldığını doğruluyor.
+- **Yedek zamanı:** `backup_verified_at` turun başlangıcını yazıyordu: 11:35:24 yazıldı, oysa yükleme 11:36:11'de doğrulanmıştı. Faz 5b'den sonra doğrulamanın gerçek anı yazılıyor.
+
+## Eski arşiv yapısı doğrulaması (2026-12-18, izinle tek saat)
+
+- **Listeleme:** `b2s3:traffic-archive/segment_traffic/year=2026/month=04/day=27/` altında hour=00..23 klasörleri var. Her klasörde `manifest.json`, `segment_traffic_2026-04-27_HH.parquet` ve `.parquet.sha256` bulunuyor; düzen yeni günlerle aynı.
+- **İndirme:** yalnız `hour=08/segment_traffic_2026-04-27_08.parquet` (2.863.452 bayt), salt okunur, scratchpad'e.
+  - Şema bugünküyle aynı: `collected_at timestamp[us, UTC]`, `segment_id int32`, `data_date timestamp`, `speed_kmh float`, `congestion_class int16`, `data_type string`, `data_time string`.
+  - 774.241 satır, 08:00:00 → 08:59:01, 13.852 segment.
+- **Ingest:** `python -m src.segment_forecast.cli ingest --archive-root … --from 2026-04-27 --to 2026-04-27` 53.185 bin satırı üretti (4 bin, 13.841 segment).
+  - `store-status` sonucu: "2026-04-27 1/24 53.185 EKSİK 00–07, 09–23" (yalnız bir saat indirildiği için beklenen).
+- **Sonuç:** `ingest` / `ingest-b2` Nisan arşivini okuyor; Nisan–Temmuz bin deposunu üretmenin önünde yapı engeli yok. Başka indirme yapılmadı.

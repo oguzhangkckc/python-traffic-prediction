@@ -7,13 +7,14 @@ NULL'da çakışma saymadığından yazma ON CONFLICT yerine güncelle-yoksa-ekl
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
 
-from src.services.model_store import SOURCE_TKM, ActiveModel, relative_artifact
+from src.services.model_store import KIND_PROFILE, SOURCE_TKM, ActiveModel, relative_artifact
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,19 @@ class RegistryVersion:
     @property
     def source(self) -> str | None:
         return self.metrics.get("source")
+
+    @property
+    def kind(self) -> str | None:
+        """None: ailenin modeli (Faz 5 sürümleri metrics.kind yazmaz); "profile": mevsimsel profil."""
+        kind = self.metrics.get("kind")
+        return KIND_PROFILE if kind == KIND_PROFILE else None
+
+    @property
+    def train_to(self) -> str | None:
+        return self.metrics.get("train_to")
+
+    def as_active(self) -> ActiveModel:
+        return ActiveModel(self.version, self.source, self.kind, self.train_to)
 
 
 _KEY = "name = :name AND location_id = :loc AND version = :version AND horizon_hours IS NULL"
@@ -67,6 +81,17 @@ _PENDING_SQL = text("""
 """)
 
 
+def _finite(value: Any) -> Any:
+    """jsonb NaN/Infinity kabul etmez: ölçülemeyen skor null yazılır."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
+
+
 def _metrics(raw: Any) -> dict[str, Any]:
     if isinstance(raw, str):
         return json.loads(raw)
@@ -83,7 +108,8 @@ class ModelRegistryRepository:
 
     async def active_by_location(self) -> dict[int, ActiveModel]:
         rows = (await self._session.execute(_ACTIVE_SQL, {"name": self._name})).all()
-        return {r.location_id: ActiveModel(r.version, _metrics(r.metrics).get("source")) for r in rows}
+        return {r.location_id: RegistryVersion(r.version, True, None, metrics=_metrics(r.metrics)).as_active()
+                for r in rows}
 
     async def versions(self, location_id: int) -> list[RegistryVersion]:
         rows = (await self._session.execute(_VERSIONS_SQL, {"name": self._name, "loc": location_id})).all()
@@ -94,9 +120,11 @@ class ModelRegistryRepository:
         self, location_id: int, code: str, version: str, metrics: dict[str, Any], trained_at: datetime | None = None,
     ) -> None:
         """Sürümü pasif olarak kaydeder; varsa metrikleri günceller (aktifliğe dokunmaz)."""
+        kind = KIND_PROFILE if metrics.get("kind") == KIND_PROFILE else None
         params = {
             "name": self._name, "loc": location_id, "version": version, "trained_at": trained_at,
-            "metrics": json.dumps(metrics, default=str), "artifact": relative_artifact(self._name, code, version),
+            "metrics": json.dumps(_finite(metrics), default=str),
+            "artifact": relative_artifact(self._name, code, version, kind),
         }
         result = await self._session.execute(_UPDATE_SQL, params)
         if not result.rowcount:

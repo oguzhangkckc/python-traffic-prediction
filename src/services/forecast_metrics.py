@@ -3,6 +3,7 @@
 Gün = hedef saatin yerel (Europe/Istanbul) günü. Her (lokasyon, hedef saat, ufuk) için en son üretilmiş,
 degraded olmayan tahmin (confidence > DEGRADED_CONFIDENCE) alınır. Job son METRIC_DAYS günü her gün yeniden
 yazar (geç gelen backfill ölçümleri de girer); PK (date, location_id, horizon_hours, model_version).
+model_name tahmini üreten modelin adı (lightgbm | profile; Faz 5b, migration 0021).
 """
 
 from __future__ import annotations
@@ -27,12 +28,13 @@ MIN_BASELINE_N = 168
 ALERT_KEY = "forecast_mae:{code}"
 
 _UPSERT_SQL = text("""
-    INSERT INTO location_forecast_metrics (date, location_id, horizon_hours, model_version, n, mae_kmh, computed_at)
+    INSERT INTO location_forecast_metrics (date, location_id, horizon_hours, model_version, model_name, n, mae_kmh,
+                                           computed_at)
     SELECT (p.target_time AT TIME ZONE 'Europe/Istanbul')::date, p.location_id, p.horizon_hours, p.model_version,
-           count(*), avg(abs(p.predicted_speed - m.average_speed)), now()
+           max(p.model_name), count(*), avg(abs(p.predicted_speed - m.average_speed)), now()
     FROM (
         SELECT DISTINCT ON (location_id, target_time, horizon_hours)
-               location_id, target_time, horizon_hours, predicted_speed,
+               location_id, target_time, horizon_hours, predicted_speed, model_name,
                COALESCE(model_version, '?') AS model_version
         FROM predictions
         WHERE horizon_hours = ANY(:horizons) AND predicted_speed IS NOT NULL
@@ -45,7 +47,8 @@ _UPSERT_SQL = text("""
          AND m.average_speed IS NOT NULL
     GROUP BY 1, 2, 3, 4
     ON CONFLICT (date, location_id, horizon_hours, model_version)
-    DO UPDATE SET n = EXCLUDED.n, mae_kmh = EXCLUDED.mae_kmh, computed_at = EXCLUDED.computed_at
+    DO UPDATE SET n = EXCLUDED.n, mae_kmh = EXCLUDED.mae_kmh, model_name = EXCLUDED.model_name,
+                  computed_at = EXCLUDED.computed_at
 """)
 
 _STALE_SQL = text("""
@@ -69,7 +72,8 @@ _WINDOW_SQL = text("""
 
 _DAY_SQL = text("""
     SELECT l.code, f.horizon_hours, sum(f.n) AS n, sum(f.mae_kmh * f.n) / NULLIF(sum(f.n), 0) AS mae,
-           string_agg(DISTINCT f.model_version, ',') AS versions
+           string_agg(DISTINCT f.model_version, ',') AS versions,
+           string_agg(DISTINCT f.model_name, ',') AS kinds
     FROM location_forecast_metrics f JOIN traffic_locations l ON l.id = f.location_id
     WHERE f.date = :day
     GROUP BY l.code, f.horizon_hours
@@ -147,11 +151,14 @@ async def summary_lines(session: Any, day: date) -> list[str]:
     if not rows:
         return [f"Tahmin hatası ({day}): ölçülebilir tahmin yok"]
     by_code: dict[str, dict[int, tuple[float, int]]] = {}
+    kinds: dict[str, set[str]] = {}
     for r in rows:
         by_code.setdefault(r.code, {})[int(r.horizon_hours)] = (float(r.mae), int(r.n))
+        kinds.setdefault(r.code, set()).update(k for k in (r.kinds or "").split(",") if k)
     lines = [f"Tahmin hatası ({day}, MAE km/s, {'/'.join(str(h) for h in HORIZONS)} sa):"]
     for code in sorted(by_code):
         vals = by_code[code]
         cells = "/".join(f"{vals[h][0]:.1f}" if h in vals else "-" for h in HORIZONS)
-        lines.append(f"  • {code} {cells} (n {max(n for _, n in vals.values())})")
+        kind = f", {'+'.join(sorted(kinds[code]))}" if kinds.get(code) else ""
+        lines.append(f"  • {code} {cells} (n {max(n for _, n in vals.values())}{kind})")
     return lines

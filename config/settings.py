@@ -290,6 +290,8 @@ class RetrainSettings(BaseSettings):
     # (a) varyantı: backtest öncesi bu kadar gün; (b): history_start'tan beri tüm geçmiş
     recent_days: int = Field(default=90, ge=7)
     min_improvement: float = Field(default=0.02, ge=0.0, lt=1.0)
+    # Haftalık tur önceki terfiye tam 7.0 gün bırakır; eşik 7 olsa bir saatlik kayma kararı bir hafta öteler
+    min_decision_days: float = Field(default=6.0, gt=0)
     min_samples: int = Field(default=168, ge=24)
     keep_versions: int = Field(default=3, ge=1)
     b2_days_per_run: int = Field(default=2, ge=0)

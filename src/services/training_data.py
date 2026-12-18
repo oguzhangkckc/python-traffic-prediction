@@ -5,7 +5,8 @@ lag'ler t-L saatin ölçümü; rolling W = t-1..t-W ortalaması, penceredeki eks
 (canlıdaki _get_history_value gibi). Eksik saat doldurulmaz, interpolasyon yok.
 
 Örnek kuralı: hedef saatin ölçümü var, altı lag'in hepsi var, iki rolling penceresinde de saatlerin
-≥ %75'i gerçek ölçüm. Kurtarılan, birkaç saatlik günler (lag'leri kopuk) böylece kendiliğinden düşer.
+≥ %75'i gerçek ölçüm. Bundan önce full_days_only < MIN_DAY_HOURS ölçülü saatli günleri (kurtarılmış
+birkaç saatlik günler) tamamen çıkarır: ne örnek, ne lag/rolling girdisi, ne seasonal_mean olurlar.
 """
 
 from __future__ import annotations
@@ -61,6 +62,16 @@ def history_days(speed: pd.Series) -> int:
         return 0
     counts = pd.Series(1, index=local_index(speed.dropna().index)).groupby(lambda t: t.date()).sum()
     return int((counts >= MIN_DAY_HOURS).sum())
+
+
+def full_days_only(speed: pd.Series) -> pd.Series:
+    """< MIN_DAY_HOURS saati ölçülmüş yerel günlerin saatleri NaN. Eğitim örnekleri, lag/rolling girdisi,
+    fit_state ve profil bununla hesaplanır; backtest geçmişi ve hedefleri (canlı gibi) maskesiz seriden."""
+    if speed.empty:
+        return speed
+    days = np.asarray(local_index(speed.index).date)
+    counts = pd.Series(speed.notna().to_numpy(int)).groupby(days).transform("sum").to_numpy()
+    return speed.where(counts >= MIN_DAY_HOURS)
 
 
 def hourly_grid(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:

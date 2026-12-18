@@ -75,6 +75,62 @@ async def test_deep_history_days_marked_longer_for_retrain(fake_redis, tmp_path,
     assert fake_redis.ttl[lw.B2_TRIED_KEY.format(day="2026-07-01")] == 120 * 86400
 
 
+def _hour_files(hours, extra=()):
+    return [f"hour={h:02d}/segment_traffic_2026-08-20_{h:02d}.parquet" for h in hours] + [
+        f"hour={h:02d}/manifest.json" for h in hours] + list(extra)
+
+
+async def test_deep_day_listed_before_download_and_skipped_when_b2_has_under_twenty_hours(
+        fake_redis, tmp_path, monkeypatch):
+    archive, seg = _settings(tmp_path)
+    listed: list[str] = []
+    listings = {
+        "day=20": _hour_files([11, 12, 13], extra=["hour=14/segment_traffic_2026-08-20_14.parquet.sha256"]),
+        "day=21": _hour_files(range(24)),
+        "day=22": _hour_files(range(19)),
+    }
+
+    def fake_list(settings, remote_dir, **kwargs):
+        listed.append(remote_dir)
+        day = remote_dir.rsplit("/", 1)[1]
+        if day == "day=23":
+            raise RuntimeError("listeleme kotası")
+        return listings[day]
+
+    monkeypatch.setattr("src.infrastructure.rclone.list_paths", fake_list)
+    deep = timedelta(days=120)
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=None, now=NOW, old_day_ttl=deep)
+
+    assert not await fetcher.can_fetch(date(2026, 8, 20), {0})
+    key = lw.B2_TRIED_KEY.format(day="2026-08-20")
+    assert fake_redis.ttl[key] == int(deep.total_seconds())
+    assert '"listed_hours": 3' in fake_redis.data[key]
+    assert listed == ["b2:traffic-archive/segment_traffic/year=2026/month=08/day=20"]
+    assert not await fetcher.can_fetch(date(2026, 8, 20), {0}) and len(listed) == 1   # işaretli: yeniden listelenmez
+
+    assert await fetcher.can_fetch(date(2026, 8, 21), {0})                              # 24 saat: indirilebilir
+    assert not await fetcher.can_fetch(date(2026, 8, 22), {0})                          # 19 saat
+    assert await fetcher.can_fetch(date(2026, 8, 23), {0})                              # listeleme hatası: dene
+    assert fetcher.missing_days == [{"day": "2026-08-20", "hours": 3}, {"day": "2026-08-22", "hours": 19}]
+    assert lw.B2_TRIED_KEY.format(day="2026-08-21") not in fake_redis.data
+
+    # saatlik backfill'in penceresi (ve old_day_ttl'siz fetcher): listeleme yok
+    assert await fetcher.can_fetch(date(2026, 12, 13), {0})
+    hourly = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=None, now=NOW)
+    assert await hourly.can_fetch(date(2026, 8, 25), {0})
+    assert len(listed) == 4
+
+
+async def test_deep_listing_is_capped_per_run(fake_redis, tmp_path, monkeypatch):
+    archive, seg = _settings(tmp_path)
+    monkeypatch.setattr("src.infrastructure.rclone.list_paths", lambda *a, **k: [])
+    monkeypatch.setattr(lw, "DEEP_LISTINGS_PER_RUN", 2)
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=None, now=NOW, old_day_ttl=timedelta(days=120))
+    results = [await fetcher.can_fetch(date(2026, 8, d), {0}) for d in (1, 2, 3)]
+    assert results == [False, False, False] and len(fetcher.missing_days) == 2
+    assert lw.B2_TRIED_KEY.format(day="2026-08-03") not in fake_redis.data          # sonraki turda listelenir
+
+
 async def test_fetch_error_is_retried_later_and_does_not_raise(fake_redis, tmp_path, monkeypatch):
     archive, seg = _settings(tmp_path)
 
