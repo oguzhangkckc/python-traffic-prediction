@@ -17,6 +17,9 @@ Segment tahmini komut satırı aracı.
   # 4) Depodaki son veriden çevrimdışı tahmin
   python -m src.segment_forecast.cli predict --out predictions.parquet
 
+  # Bin deposunun durumu: gün başına saat/satır sayısı, eksik saatli günler işaretli
+  python -m src.segment_forecast.cli store-status [--from 2026-11-14] [--to 2026-12-18] [--incomplete]
+
   # Deneme: sentetik arşiv üret
   python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 500
 """
@@ -73,6 +76,46 @@ def cmd_ingest_b2(a) -> None:
     stats = ingest_from_b2(st.archive, store, _date(a.start), end, a.tmp_dir, s.bin_minutes, a.overwrite,
                            a.threads or s.duckdb_threads, memory_limit=a.memory_limit or s.duckdb_memory_limit)
     print(json.dumps(stats, indent=2, default=str))
+
+
+def store_status_lines(store, start: date, end: date, today: date, incomplete_only: bool = False) -> list[str]:
+    from src.segment_forecast.store import hour_ranges
+
+    lines = [f"{'gün':<12}{'saat':>7}{'satır':>12}  durum"]
+    counts = {"tam": 0, "eksik": 0, "yok": 0}
+    day = start
+    while day <= end:
+        hours = store.day_hours(day)
+        if not hours:
+            state, kind = "YOK" if not store.has_day(day) else "BOŞ", "yok"
+        elif len(hours) == 24:
+            state, kind = "", "tam"
+        else:
+            state, kind = "EKSİK " + hour_ranges(set(range(24)) - hours), "eksik"
+        if day == today and state:
+            state += " (bugün)"
+        counts[kind] += 1
+        if not (incomplete_only and kind == "tam"):
+            rows = f"{store.day_rows(day):,}".replace(",", ".") if hours else "-"
+            lines.append(f"{day.isoformat():<12}{(f'{len(hours)}/24' if hours else '-'):>7}{rows:>12}  {state}".rstrip())
+        day += timedelta(days=1)
+    total = sum(counts.values())
+    lines.append(f"özet: {total} gün ({start} → {end}): {counts['tam']} tam, {counts['eksik']} eksik saatli, "
+                 f"{counts['yok']} yok")
+    return lines
+
+
+def cmd_store_status(a) -> None:
+    from src.segment_forecast.store import BinStore
+
+    store = BinStore(a.store or _settings().segment_forecast.bins_dir)
+    days = store.days()
+    if not days and not (a.start and a.to):
+        print(f"Depo boş: {store.root}")
+        return
+    start = _date(a.start) if a.start else days[0]
+    end = _date(a.to) if a.to else days[-1]
+    print("\n".join(store_status_lines(store, start, end, datetime.now(timezone.utc).date(), a.incomplete)))
 
 
 def cmd_export_geometry(a) -> None:
@@ -173,6 +216,13 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--threads", type=int, default=None, help="DuckDB; varsayılan SEGFC_DUCKDB_THREADS")
     sp.add_argument("--memory-limit", default=None, help="DuckDB, örn. 1.5GB; varsayılan SEGFC_DUCKDB_MEMORY_LIMIT")
     sp.set_defaults(fn=cmd_ingest_b2)
+
+    sp = sub.add_parser("store-status", help="bin deposu: gün başına saat/satır, eksik saatli günler")
+    sp.add_argument("--store", default=None)
+    sp.add_argument("--from", dest="start", default=None, help="varsayılan deponun ilk günü")
+    sp.add_argument("--to", default=None, help="dahil; varsayılan deponun son günü")
+    sp.add_argument("--incomplete", action="store_true", help="yalnız eksik saatli / olmayan günler")
+    sp.set_defaults(fn=cmd_store_status)
 
     sp = sub.add_parser("export-geometry", help="segment_geometry tablosunu JSON'a yaz")
     sp.add_argument("--out", required=True)

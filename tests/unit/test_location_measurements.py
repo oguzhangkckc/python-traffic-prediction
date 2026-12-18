@@ -160,8 +160,10 @@ class FakeB2:
         self.archive = archive
         self.allowed = allowed
         self.fetched: list[date] = []
+        self.asked: list[tuple[date, set[int]]] = []
 
-    async def can_fetch(self, day: date) -> bool:
+    async def can_fetch(self, day: date, hours: set[int]) -> bool:
+        self.asked.append((day, hours))
         return self.allowed
 
     async def fetch(self, day: date) -> None:
@@ -213,6 +215,7 @@ async def test_backfill_uses_sources_in_order_and_one_b2_day_per_run():
     assert report.missing_before == 72
     assert report.filled == {"segment_traffic_15m": 24, "bin_store": 12, "local_archive": 0, "b2": 12}
     assert b2.fetched == [d2]                       # en yeni eksik gün önce, tek B2 günü
+    assert b2.asked == [(d2, set(range(12, 24)))]   # fetcher yalnız hâlâ eksik saatleri görür
     assert report.missing_after == 24               # d1 bir sonraki çalıştırmaya kaldı
 
     report = await lm.backfill_missing(db.factory, lo, hi, store, b2, b2_budget=1)

@@ -265,6 +265,17 @@ class MonitorSettings(BaseSettings):
     healthcheck_ping_url: str | None = Field(default=None, alias="HEALTHCHECK_PING_URL")
 
 
+class LocationGuardSettings(BaseSettings):
+    """sync_location_segments (eşleme koruması) eşikleri."""
+
+    model_config = SettingsConfigDict(env_prefix="LOCATION_GUARD_", env_file=".env", extra="ignore")
+
+    # Son 24 saatte verisi gelen segment / segment_geometry altında TKM kısmi sayılır; hiçbir şey yazılmaz
+    min_coverage: float = Field(default=0.80, ge=0.0, le=1.0)
+    # Bir turda bundan fazla lokasyon kırıksa kaynak/geometri sorunu sayılır; yeniden eşleme yapılmaz
+    max_remaps: int = Field(default=3, ge=0)
+
+
 class Settings:
     """
     Tek nokta config erişimi — tüm alt konfigürasyonları birleştirir.
@@ -283,6 +294,7 @@ class Settings:
         self.segment_forecast = SegmentForecastSettings()
         self.notify = NotifySettings()
         self.monitor = MonitorSettings()
+        self.location_guard = LocationGuardSettings()
 
 
 @lru_cache

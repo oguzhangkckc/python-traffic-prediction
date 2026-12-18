@@ -133,12 +133,17 @@ def ingest_local(
     *,
     memory_limit: str | None = None,
     spill_dir: str | Path | None = None,
+    merge: bool = False,
 ) -> dict:
-    """Yerel arşiv kopyasından [start_day, end_day] (UTC günleri, dahil) aralığını özetle."""
+    """Yerel arşiv kopyasından [start_day, end_day] (UTC günleri, dahil) aralığını özetle.
+
+    merge=True: depoda olan gün yeni satırlarla birleştirilir (BinStore.merge_day; mevcut satır kalır).
+    Kısmi bir kaynağın tam günü kısaltmaması için backfill fetcher'ları bunu kullanır."""
     archive_root = Path(archive_root)
-    stats = {"days_written": 0, "days_skipped": 0, "days_missing": 0, "rows": 0, "missing_hours": {}}
+    stats = {"days_written": 0, "days_skipped": 0, "days_missing": 0, "rows": 0, "rows_added": 0,
+             "missing_hours": {}}
     for day in _iter_days(start_day, end_day):
-        if store.has_day(day) and not overwrite:
+        if store.has_day(day) and not (overwrite or merge):
             stats["days_skipped"] += 1
             continue
         files = day_files(archive_root, day)
@@ -151,7 +156,11 @@ def ingest_local(
         if missing:
             stats["missing_hours"][day.isoformat()] = missing
         table = aggregate_files(files, bin_minutes, threads, memory_limit=memory_limit, spill_dir=spill_dir)
-        store.write_day(day, table)
+        if merge:
+            stats["rows_added"] += store.merge_day(day, table)
+        else:
+            store.write_day(day, table)
+            stats["rows_added"] += table.num_rows
         stats["days_written"] += 1
         stats["rows"] += table.num_rows
         logger.info(
@@ -204,22 +213,25 @@ def ingest_from_b2(
     threads: int | None = None,
     *,
     memory_limit: str | None = None,
+    merge: bool = False,
 ) -> dict:
-    """Her günü B2'den geçici klasöre indir, özetle, ham dosyaları sil (disk dostu)."""
-    stats = {"days_written": 0, "days_skipped": 0, "days_missing": 0, "rows": 0, "missing_hours": {}}
+    """Her günü B2'den geçici klasöre indir, özetle, ham dosyaları sil (disk dostu).
+    merge: ingest_local'daki gibi."""
+    stats = {"days_written": 0, "days_skipped": 0, "days_missing": 0, "rows": 0, "rows_added": 0,
+             "missing_hours": {}}
     base_tmp = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir()) / "segfc_ingest"
     for day in _iter_days(start_day, end_day):
-        if store.has_day(day) and not overwrite:
+        if store.has_day(day) and not (overwrite or merge):
             stats["days_skipped"] += 1
             continue
         work = base_tmp / day.isoformat()
         try:
             rclone_copy_days(archive_settings, work, [day])
             s = ingest_local(
-                work, store, day, day, bin_minutes, overwrite=True, threads=threads,
-                memory_limit=memory_limit, spill_dir=work / "duckdb_spill",
+                work, store, day, day, bin_minutes, overwrite=not merge, threads=threads,
+                memory_limit=memory_limit, spill_dir=work / "duckdb_spill", merge=merge,
             )
-            for k in ("days_written", "days_missing", "rows"):
+            for k in ("days_written", "days_missing", "rows", "rows_added"):
                 stats[k] += s[k]
             stats["missing_hours"].update(s["missing_hours"])
         finally:

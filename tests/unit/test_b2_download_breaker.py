@@ -6,6 +6,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+
+from src.segment_forecast.store import BinStore
 from src.services import location_worker as lw
 from src.services.b2_download_breaker import FAILURES_KEY, OPEN_FOR, OPEN_UNTIL_KEY, DownloadBreaker
 
@@ -77,15 +82,15 @@ async def test_b2_fetcher_trips_breaker_then_skips_every_day(fake_redis, tmp_pat
     breaker = DownloadBreaker(fake_redis, NOW, events)
     fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=object(), now=NOW, breaker=breaker)
     for day in (date(2026, 12, 13), date(2026, 12, 12)):
-        assert await fetcher.can_fetch(day)
+        assert await fetcher.can_fetch(day, {0})
         await fetcher.fetch(day)
     assert calls == ["b2s3:traffic-archive"] * 2
     assert len(events.sent) == 1
 
-    assert not await fetcher.can_fetch(date(2026, 12, 11))
+    assert not await fetcher.can_fetch(date(2026, 12, 11), {0})
     next_hour = lw.ArchiveB2Fetcher(fake_redis, archive, seg, object(), NOW + timedelta(hours=1),
                                     breaker=DownloadBreaker(fake_redis, NOW + timedelta(hours=1), events))
-    assert not await next_hour.can_fetch(date(2026, 12, 10))
+    assert not await next_hour.can_fetch(date(2026, 12, 10), {0})
 
 
 async def test_b2_fetcher_success_resets_breaker(fake_redis, tmp_path, monkeypatch):
@@ -106,35 +111,55 @@ def _local_parquet(tmp_path: Path, day: date, hour: int) -> Path:
     return path
 
 
+def _store_with_hours(tmp_path: Path, day: date, hours) -> BinStore:
+    store = BinStore(tmp_path / "bins")
+    times = [pd.Timestamp(datetime(day.year, day.month, day.day, h, tzinfo=UTC)) for h in hours]
+    store.write_day(day, pa.Table.from_pandas(pd.DataFrame({
+        "bin_start": times, "segment_id": np.int32(1), "speed_kmh": np.float32(50.0),
+    }), preserve_index=False))
+    return store
+
+
 async def test_local_fetcher_rules(fake_redis, tmp_path):
     archive, seg = _settings(tmp_path)
-    fetcher = lw.LocalArchiveFetcher(fake_redis, archive, seg, store=None, now=NOW)
     day = date(2026, 12, 14)
-    assert not await fetcher.can_fetch(day)  # yerel dosya yok
+    store = _store_with_hours(tmp_path, day, range(24))
+    fetcher = lw.LocalArchiveFetcher(fake_redis, archive, seg, store=store, now=NOW)
+    assert not await fetcher.can_fetch(day, {11})  # yerel dosya yok
     _local_parquet(tmp_path, day, 11)
-    assert await fetcher.can_fetch(day)
+    # yerel saatler depo saatlerinin alt kümesi: yerel kopya bir şey ekleyemez, fetch yok
+    assert not await fetcher.can_fetch(day, {11})
+
+    partial = date(2026, 12, 13)
+    store_partial = _store_with_hours(tmp_path, partial, range(13, 24))
+    fetcher = lw.LocalArchiveFetcher(fake_redis, archive, seg, store=store_partial, now=NOW)
+    for h in (2, 20):
+        _local_parquet(tmp_path, partial, h)
+    assert await fetcher.can_fetch(partial, {2, 3})
+    assert not await fetcher.can_fetch(partial, {3, 4})   # 02 yerelde var ama eksik değil
+    assert not await fetcher.can_fetch(partial, {20})     # 20 zaten depoda
 
     today = date(2026, 12, 16)
     _local_parquet(tmp_path, today, 0)
-    assert not await fetcher.can_fetch(today)  # gün bitmedi
+    assert not await fetcher.can_fetch(today, {0})  # gün bitmedi
 
-    await fake_redis.set(lw.LOCAL_TRIED_KEY.format(day=day.isoformat()), "{}")
-    assert not await fetcher.can_fetch(day)
+    await fake_redis.set(lw.LOCAL_TRIED_KEY.format(day=partial.isoformat()), "{}")
+    assert not await fetcher.can_fetch(partial, {2})
 
 
 async def test_local_fetcher_ingests_from_local_dir_and_marks_day(fake_redis, tmp_path, monkeypatch):
     archive, seg = _settings(tmp_path)
     calls = []
 
-    def fake_ingest_local(root, store, start, end, bin_minutes, overwrite, threads, *, memory_limit, spill_dir):
-        calls.append((Path(root), start, end, overwrite, threads, memory_limit))
+    def fake_ingest_local(root, store, start, end, bin_minutes, overwrite, threads, *, memory_limit, spill_dir, merge):
+        calls.append((Path(root), start, end, overwrite, merge, threads, memory_limit))
         Path(spill_dir).mkdir(parents=True, exist_ok=True)
         return {"days_written": 1, "rows": 96, "missing_hours": {}}
 
     monkeypatch.setattr("src.segment_forecast.ingest.ingest_local", fake_ingest_local)
     day = date(2026, 12, 14)
     await lw.LocalArchiveFetcher(fake_redis, archive, seg, store=object(), now=NOW).fetch(day)
-    assert calls == [(tmp_path / "exports", day, day, True, 2, "512MB")]
+    assert calls == [(tmp_path / "exports", day, day, False, True, 2, "512MB")]
     key = lw.LOCAL_TRIED_KEY.format(day=day.isoformat())
     assert fake_redis.ttl[key] == int(lw.B2_TRIED_TTL.total_seconds())
     assert not (tmp_path / "tmp" / "segfc_local").exists()

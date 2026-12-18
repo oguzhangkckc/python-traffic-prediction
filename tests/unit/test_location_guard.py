@@ -91,3 +91,152 @@ def test_swap_check_needs_enough_hours():
     assert empty.n == 0 and not empty.suspect
     assert "eşleşen saat yok" in empty.describe()
     assert empty.as_dict()["mae_direct"] is None
+
+
+# ── guard_mappings: kapsama kapısı ve toplu sınır (sahte DB) ──────────────────
+
+import math  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from src.infrastructure.notify import Level  # noqa: E402
+from src.services import location_worker as lw  # noqa: E402
+
+GUARD_NOW = datetime(2026, 12, 18, 5, tzinfo=timezone.utc)
+
+
+def _line(lat, lon, bearing, half_m=60.0):
+    dy = half_m * math.cos(math.radians(bearing)) / 111_320
+    dx = half_m * math.sin(math.radians(bearing)) / (111_320 * math.cos(math.radians(lat)))
+    return [[lat - dy, lon - dx], [lat + dy, lon + dx]]
+
+
+class _Result:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def all(self):
+        return list(self._rows)
+
+    def one(self):
+        (row,) = self._rows
+        return row
+
+
+class _GuardDB:
+    """guard_mappings'in SQL'lerini (location_worker sabitleri) birebir tanıyan sahte DB."""
+
+    def __init__(self, n_locations=12, broken=(), n_live=12_500, n_geometry=13_000):
+        self.locations = [
+            SimpleNamespace(id=i + 1, code=f"LOC{i + 1}", lat=41.0 + 0.02 * i, lon=29.0, segment_ids=[100 + i],
+                            segment_bearing=90.0)
+            for i in range(n_locations)
+        ]
+        self.geometry = {loc.segment_ids[0]: _line(loc.lat, loc.lon, 90.0) for loc in self.locations}
+        self.live = set(self.geometry)
+        for i in broken:                                   # kırık: segment geometriden düştü, aday var
+            loc = self.locations[i]
+            del self.geometry[loc.segment_ids[0]]
+            self.live.discard(loc.segment_ids[0])
+            self.geometry[900 + i] = _line(loc.lat, loc.lon, 95.0)
+            self.live.add(900 + i)
+        self.coverage = (n_live, n_geometry)
+        self.updates: list[dict] = []
+
+    def factory(self):
+        return _GuardSession(self)
+
+
+class _GuardSession:
+    def __init__(self, db: _GuardDB) -> None:
+        self.db = db
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def commit(self):
+        pass
+
+    async def execute(self, stmt, params=None):
+        sql, db = str(stmt), self.db
+        if sql == lw._COVERAGE_SQL:
+            return _Result([db.coverage])
+        if sql == lw._GUARD_LOCATIONS_SQL:
+            return _Result(db.locations)
+        if sql == lw._GEOMETRY_IDS_SQL:
+            return _Result([(i,) for i in params["ids"] if i in db.geometry])
+        if sql == lw._LIVE_IDS_SQL:
+            return _Result([(i,) for i in params["ids"] if i in db.live])
+        if sql == lw._ALL_GEOMETRY_SQL:
+            return _Result([SimpleNamespace(segment_id=i, coordinates=c, district=None)
+                            for i, c in db.geometry.items()])
+        if sql == lw._REMAP_SQL:
+            db.updates.append(params)
+            return SimpleNamespace(rowcount=1)
+        raise AssertionError(f"beklenmeyen SQL: {sql}")
+
+
+class _Alerts:
+    def __init__(self):
+        self.calls = []
+
+    async def fire(self, key, level, title, detail):
+        self.calls.append(("fire", key, level, detail))
+
+    async def resolve(self, key):
+        self.calls.append(("resolve", key))
+
+    async def notify_event(self, level, title, detail):
+        self.calls.append(("event", title, level, detail))
+
+
+async def _guard(db, alerts):
+    return await lw.guard_mappings(db.factory, alerts, GUARD_NOW, min_coverage=0.80, max_remaps=3)
+
+
+async def test_guard_skips_on_low_coverage_without_writing_or_resolving():
+    db = _GuardDB(broken=(0, 1), n_live=6_500, n_geometry=13_000)
+    alerts = _Alerts()
+    out = await _guard(db, alerts)
+    assert out == {"skipped": "kapsama %50", "coverage": 0.5}
+    assert db.updates == [] and alerts.calls == []
+
+
+async def test_guard_bulk_breakage_changes_nothing_and_fires_one_critical():
+    db = _GuardDB(broken=(0, 1, 2, 3))           # 4 > 3; hepsinin adayı var
+    alerts = _Alerts()
+    out = await _guard(db, alerts)
+    assert db.updates == []
+    assert out["bulk"] == ["LOC1", "LOC2", "LOC3", "LOC4"] and out["remapped"] == []
+    fires = [c for c in alerts.calls if c[0] == "fire"]
+    assert [(c[1], c[2]) for c in fires] == [(lw.BULK_ALERT_KEY, Level.CRITICAL)]
+    assert "4 lokasyon aynı anda kayıp" in fires[0][3] and "LOC4 [103]" in fires[0][3]
+    assert not [c for c in alerts.calls if c[0] == "event"]
+    resolved = {c[1] for c in alerts.calls if c[0] == "resolve"}
+    assert resolved == {f"location_mapping:LOC{i}" for i in range(5, 13)}   # yalnız sağlamlar
+
+
+async def test_guard_at_limit_remaps_and_resolves_bulk_key():
+    db = _GuardDB(broken=(0, 1, 2))              # sınırda: 3 lokasyon tek tek yeniden eşlenir
+    alerts = _Alerts()
+    out = await _guard(db, alerts)
+    assert [r["new"] for r in out["remapped"]] == [[900], [901], [902]]
+    assert len(db.updates) == 3
+    assert ("resolve", lw.BULK_ALERT_KEY) in alerts.calls
+    assert not [c for c in alerts.calls if c[0] == "fire"]
+
+
+async def test_guard_single_remap_warning_points_to_recompute():
+    db = _GuardDB(broken=(4,))
+    alerts = _Alerts()
+    out = await _guard(db, alerts)
+    assert out["remapped"] == [{"code": "LOC5", "old": [104], "new": [904]}] and out["coverage"] == 0.962
+    assert db.updates == [{"id": 5, "new": [904], "old": [104]}]
+    (event,) = [c for c in alerts.calls if c[0] == "event"]
+    assert event[2] is Level.WARNING
+    assert "104 → 904" in event[3]
+    assert "Geçmiş saatler eski segmentle kaldı" in event[3]
+    assert "recompute_location_history --codes LOC5 --dry-run" in event[3]

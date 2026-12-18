@@ -3,7 +3,7 @@ Tüm segmentler için canlı trafik tahmini — ARQ job'ları.
 
 Job'lar (zamanlamalar job_manager.py'de):
   aggregate_segment_bins      :01 :16 :31 :46  segment_traffic → segment_traffic_15m (son 2 bin, upsert)  [bağlı]
-  export_daily_segment_bins   her gece 00:40   dünün 15 dk özetleri → bin parquet deposu                  [bağlı]
+  export_daily_segment_bins   her gece 00:40   son 20 günün depoda olmayan saatleri (15m) → bin deposu    [bağlı]
   generate_segment_forecasts  :03 :18 :33 :48  son 7 günlük panel → tüm segmentler × ufuklar → Redis
   evaluate_segment_forecasts  her saat :52     önceki saatin tahminlerini gerçekleşenle karşılaştır → DB
   refresh_segment_profile     Pazartesi 02:40  haftalık profili son 56 günle yenile (yeniden eğitim yok)
@@ -58,6 +58,15 @@ _BINS_SQL = """
     SELECT bin_start, segment_id, speed_kmh, congestion_class
     FROM segment_traffic_15m
     WHERE bin_start >= :lo AND bin_start < :hi
+"""
+# DISTINCT date_trunc('hour', bin_start) ile aynı küme; saat başına bir indeks yoklaması, 20 günü taramaz.
+_HOURS_SQL = """
+    SELECT h FROM generate_series(
+        CAST(:lo AS timestamptz), CAST(:hi AS timestamptz) - interval '1 hour', interval '1 hour'
+    ) AS h
+    WHERE EXISTS (
+        SELECT 1 FROM segment_traffic_15m s WHERE s.bin_start >= h AND s.bin_start < h + interval '1 hour'
+    )
 """
 
 
@@ -435,29 +444,61 @@ async def evaluate_segment_forecasts(ctx: dict) -> int:
 
 # ── Job: günlük parquet export ───────────────────────────────────────────────
 
+async def _db_bin_hours(lo: datetime, hi: datetime) -> set[datetime]:
+    """[lo, hi) içinde segment_traffic_15m'de en az bir bin'i olan saatler."""
+    from sqlalchemy import text
+
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(text(_HOURS_SQL), {"lo": lo, "hi": hi})).all()
+    return {r[0].astimezone(timezone.utc) for r in rows}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 async def export_daily_segment_bins(ctx: dict, max_days_back: int = 20) -> list[str]:
-    """Depoda olmayan son günleri (dün dahil) segment_traffic_15m'den parquet'e yaz."""
+    """Son günleri (bugün hariç) segment_traffic_15m'den bin deposuna yazar ya da onarır: gün depoda
+    yoksa ya da 15m'de depoda hiç bin'i olmayan saatler varsa, o saatler merge_day ile eklenir
+    (mevcut satırlar kalır). Böylece kısmi kaynakla kısalmış bir gün 15m retention'ı (21 gün)
+    içinde kendiliğinden tamamlanır."""
+    import asyncio
+
     import pyarrow as pa
 
-    from src.segment_forecast.store import BinStore
+    from src.segment_forecast.store import BinStore, hour_ranges
 
     store = BinStore(_settings().bins_dir)
-    today = datetime.now(timezone.utc).date()
+    today = _utcnow().date()
+    first = today - timedelta(days=max_days_back)
+    window_lo = datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
+    window_hi = datetime(today.year, today.month, today.day, tzinfo=timezone.utc)
+    db_hours: dict[date, set[int]] = {}
+    for h in await _db_bin_hours(window_lo, window_hi):
+        db_hours.setdefault(h.date(), set()).add(h.hour)
+
     written = []
     for back in range(max_days_back, 0, -1):
         day: date = today - timedelta(days=back)
-        if store.has_day(day):
+        need = sorted(db_hours.get(day, set()) - await asyncio.to_thread(store.day_hours, day))
+        if not need:
             continue
         lo = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
-        df = await _fetch_bins_db(lo, lo + timedelta(days=1))
+        df = await _fetch_bins_db(lo + timedelta(hours=need[0]), lo + timedelta(hours=need[-1] + 1))
+        if not df.empty:
+            df = df[df["bin_start"].dt.hour.isin(need)]
         if df.empty:
             continue
-        df["speed_kmh"] = df["speed_kmh"].astype("float32")
-        df["congestion_class"] = pd.to_numeric(df["congestion_class"], errors="coerce").astype("Int8")
-        store.write_day(day, pa.Table.from_pandas(df, preserve_index=False))
+        df = df.assign(
+            speed_kmh=df["speed_kmh"].astype("float32"),
+            congestion_class=pd.to_numeric(df["congestion_class"], errors="coerce").astype("Int8"),
+        )
+        added = await asyncio.to_thread(store.merge_day, day, pa.Table.from_pandas(df, preserve_index=False))
         written.append(day.isoformat())
-    if written:
-        logger.info("export_daily_segment_bins: %s", ", ".join(written))
+        logger.info("export_daily_segment_bins: %s ← 15m, %d saat (%s), %d satır eklendi",
+                    day, len(need), hour_ranges(need), added)
     return written
 
 

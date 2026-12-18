@@ -24,20 +24,20 @@ def _settings(tmp_path, enabled=True, remote="b2:traffic-archive"):
 async def test_can_fetch_rules(fake_redis, tmp_path):
     archive, seg = _settings(tmp_path)
     fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=None, now=NOW)
-    assert await fetcher.can_fetch(date(2026, 12, 14))
+    assert await fetcher.can_fetch(date(2026, 12, 14), {0})
     # dün 00:00'da bitti; son saatin arşivi için 2 saat pay → 02:00'dan sonra
-    assert await fetcher.can_fetch(date(2026, 12, 15))
+    assert await fetcher.can_fetch(date(2026, 12, 15), {0})
     early = lw.ArchiveB2Fetcher(fake_redis, archive, seg, None, now=NOW - timedelta(minutes=30))
-    assert not await early.can_fetch(date(2026, 12, 15))
-    assert not await fetcher.can_fetch(date(2026, 12, 16))
+    assert not await early.can_fetch(date(2026, 12, 15), {0})
+    assert not await fetcher.can_fetch(date(2026, 12, 16), {0})
 
     await fake_redis.set(lw.B2_TRIED_KEY.format(day="2026-12-14"), "{}")
-    assert not await fetcher.can_fetch(date(2026, 12, 14))
+    assert not await fetcher.can_fetch(date(2026, 12, 14), {0})
 
     disabled = lw.ArchiveB2Fetcher(fake_redis, *_settings(tmp_path, enabled=False), None, NOW)
-    assert not await disabled.can_fetch(date(2026, 12, 13))
+    assert not await disabled.can_fetch(date(2026, 12, 13), {0})
     no_remote = lw.ArchiveB2Fetcher(fake_redis, *_settings(tmp_path, remote=""), None, NOW)
-    assert not await no_remote.can_fetch(date(2026, 12, 13))
+    assert not await no_remote.can_fetch(date(2026, 12, 13), {0})
 
 
 async def test_fetch_marks_day_and_cleans_tmp(fake_redis, tmp_path, monkeypatch):
@@ -45,15 +45,16 @@ async def test_fetch_marks_day_and_cleans_tmp(fake_redis, tmp_path, monkeypatch)
     calls = []
     key = lw.B2_TRIED_KEY.format(day="2026-12-14")
 
-    def fake_ingest(arch, store, start, end, tmp_dir, bin_minutes, overwrite, threads, *, memory_limit):
-        calls.append((start, end, overwrite, threads, memory_limit, fake_redis.data.get(key)))
+    def fake_ingest(arch, store, start, end, tmp_dir, bin_minutes, overwrite, threads, *, memory_limit, merge):
+        calls.append((start, end, overwrite, merge, threads, memory_limit, fake_redis.data.get(key)))
         (tmp_dir / start.isoformat()).mkdir(parents=True)
         return {"days_written": 1, "days_missing": 0, "rows": 1152, "missing_hours": {}}
 
     monkeypatch.setattr("src.segment_forecast.ingest.ingest_from_b2", fake_ingest)
     fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=object(), now=NOW)
     await fetcher.fetch(date(2026, 12, 14))
-    assert calls == [(date(2026, 12, 14), date(2026, 12, 14), True, 2, "512MB", lw.B2_IN_PROGRESS)]
+    # depo günü asla ezilmez: birleştirilir
+    assert calls == [(date(2026, 12, 14), date(2026, 12, 14), False, True, 2, "512MB", lw.B2_IN_PROGRESS)]
     assert fake_redis.ttl[key] == int(lw.B2_TRIED_TTL.total_seconds())
     assert not (tmp_path / "tmp" / "segfc_ingest").exists()
 
@@ -96,7 +97,7 @@ async def test_cancelled_fetch_keeps_day_marked_and_thread_cleans_tmp(fake_redis
     key = lw.B2_TRIED_KEY.format(day="2026-12-14")
     assert fake_redis.data[key] == lw.B2_IN_PROGRESS
     assert fake_redis.ttl[key] == int(lw.B2_RETRY_AFTER_ERROR.total_seconds())
-    assert not await fetcher.can_fetch(date(2026, 12, 14))
+    assert not await fetcher.can_fetch(date(2026, 12, 14), {0})
     assert base.exists()
 
     release.set()
@@ -176,8 +177,8 @@ async def test_sync_location_segments_runs_guard_then_swap_and_reports_failure(m
     calls = []
     now = datetime(2026, 12, 17, 5, 0, 3, tzinfo=UTC)
 
-    async def guard(factory, alerts, at):
-        calls.append(("guard", at))
+    async def guard(factory, alerts, at, *, min_coverage, max_remaps):
+        calls.append(("guard", at, min_coverage, max_remaps))
         return {"checked": 12, "remapped": [], "unresolved": []}
 
     async def swaps(factory, alerts, at):
@@ -192,10 +193,10 @@ async def test_sync_location_segments_runs_guard_then_swap_and_reports_failure(m
     monkeypatch.setattr(lw, "_utcnow", lambda: now)
     monkeypatch.setattr("src.infrastructure.cache.redis_manager.get_redis", redis)
     out = await lw.sync_location_segments({})
-    assert calls == [("guard", now), ("swap", now)]
+    assert calls == [("guard", now, 0.80, 3), ("swap", now)]
     assert out["checked"] == 12 and out["swap"][0]["suspect"] is False
 
-    async def broken(factory, alerts, at):
+    async def broken(factory, alerts, at, **kwargs):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(lw, "guard_mappings", broken)

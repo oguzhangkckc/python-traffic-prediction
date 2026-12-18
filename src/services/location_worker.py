@@ -21,7 +21,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from src.services.location_measurements import backfill_missing, floor_hour, materialize_range
+from src.services.location_measurements import (
+    backfill_missing,
+    day_settled,
+    floor_hour,
+    local_hours_to_add,
+    materialize_range,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +37,6 @@ BACKFILL_DAYS = 8
 B2_DAYS_PER_RUN = 1
 LOCAL_DAYS_PER_RUN = 2
 LOCAL_TRIED_KEY = "backfill:local_tried:{day}"
-# Günün son saatinin arşivlenip B2'ye yüklenmesi için pay (archive_segment_traffic her saat :10).
-B2_SETTLE = timedelta(hours=2)
 B2_TRIED_TTL = timedelta(days=BACKFILL_DAYS + 2)
 B2_RETRY_AFTER_ERROR = timedelta(hours=6)
 B2_TRIED_KEY = "backfill:b2_tried:{day}"
@@ -50,30 +54,26 @@ def _ingest_day(archive: Any, seg: Any, store: Any, day: date, base: Path) -> di
 
     # Temizlik thread'in içinde: iptal edilen coroutine klasörü thread kullanırken silmesin.
     try:
-        return ingest_from_b2(archive, store, day, day, base, seg.bin_minutes, True, seg.duckdb_threads,
-                              memory_limit=seg.duckdb_memory_limit)
+        return ingest_from_b2(archive, store, day, day, base, seg.bin_minutes, False, seg.duckdb_threads,
+                              memory_limit=seg.duckdb_memory_limit, merge=True)
     finally:
         shutil.rmtree(base, ignore_errors=True)
-
-
-def _day_settled(day: date, now: datetime) -> bool:
-    day_end = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
-    return now >= day_end + B2_SETTLE
 
 
 def _ingest_local_day(archive: Any, seg: Any, store: Any, day: date, spill: Path) -> dict:
     from src.segment_forecast.ingest import ingest_local
 
     try:
-        return ingest_local(Path(archive.local_dir), store, day, day, seg.bin_minutes, True, seg.duckdb_threads,
-                            memory_limit=seg.duckdb_memory_limit, spill_dir=spill)
+        return ingest_local(Path(archive.local_dir), store, day, day, seg.bin_minutes, False, seg.duckdb_threads,
+                            memory_limit=seg.duckdb_memory_limit, spill_dir=spill, merge=True)
     finally:
         shutil.rmtree(spill, ignore_errors=True)
 
 
 class LocalArchiveFetcher:
-    """Bir günü yerel arşiv kopyalarından (ARCHIVE_LOCAL_DIR) bin deposuna özetler; B2'den önce
-    denenir, indirme gerektirmez. Her gün en fazla bir kez (Redis işareti)."""
+    """Bir günü yerel arşiv kopyalarından (ARCHIVE_LOCAL_DIR) bin deposuyla birleştirir; B2'den önce
+    denenir, indirme gerektirmez. Yalnız eksik saatlerden biri yerelde olup depoda yoksa çalışır
+    (yerel kopyalar Faz 4a'dan beri ve çoğu gün kısmi). Her gün en fazla bir kez (Redis işareti)."""
 
     def __init__(self, redis: Any, archive_settings: Any, seg_settings: Any, store: Any, now: datetime) -> None:
         self._redis = redis
@@ -82,14 +82,12 @@ class LocalArchiveFetcher:
         self._store = store
         self._now = now
 
-    async def can_fetch(self, day: date) -> bool:
-        from src.segment_forecast.ingest import day_files
-
-        if not _day_settled(day, self._now):
+    async def can_fetch(self, day: date, hours: set[int]) -> bool:
+        if not day_settled(day, self._now):
             return False
         if await self._redis.exists(LOCAL_TRIED_KEY.format(day=day.isoformat())):
             return False
-        return bool(await asyncio.to_thread(day_files, Path(self._archive.local_dir), day))
+        return bool(hours & await asyncio.to_thread(local_hours_to_add, self._archive.local_dir, self._store, day))
 
     async def fetch(self, day: date) -> None:
         key = LOCAL_TRIED_KEY.format(day=day.isoformat())
@@ -102,8 +100,9 @@ class LocalArchiveFetcher:
             await self._redis.set(key, f"error:{type(exc).__name__}", ex=int(B2_RETRY_AFTER_ERROR.total_seconds()))
             return
         await self._redis.set(key, json.dumps(stats, default=str), ex=int(B2_TRIED_TTL.total_seconds()))
-        logger.info("backfill: %s yerel arşivden özetlendi (%d bin satırı, eksik saatler %s)",
-                    day, stats.get("rows", 0), stats.get("missing_hours", {}).get(day.isoformat(), []))
+        logger.info("backfill: %s yerel arşivden depoyla birleştirildi (%d bin satırı, %d yeni, eksik saatler %s)",
+                    day, stats.get("rows", 0), stats.get("rows_added", 0),
+                    stats.get("missing_hours", {}).get(day.isoformat(), []))
 
 
 class ArchiveB2Fetcher:
@@ -122,12 +121,12 @@ class ArchiveB2Fetcher:
         self._now = now
         self._breaker = breaker
 
-    async def can_fetch(self, day: date) -> bool:
+    async def can_fetch(self, day: date, hours: set[int]) -> bool:
         from src.infrastructure.rclone import download_remote
 
         if not self._archive.enabled or not download_remote(self._archive):
             return False
-        if not _day_settled(day, self._now):
+        if not day_settled(day, self._now):
             return False
         if self._breaker is not None and await self._breaker.is_open():
             return False
@@ -153,9 +152,9 @@ class ArchiveB2Fetcher:
         await self._redis.set(key, json.dumps(stats, default=str), ex=int(B2_TRIED_TTL.total_seconds()))
         if stats.get("days_missing"):
             logger.warning("backfill: B2'de %s için arşiv dosyası yok", day)
-        logger.info("backfill: %s B2'den özetlendi (%d bin satırı, eksik saatler %s, %.1fs)",
-                    day, stats.get("rows", 0), stats.get("missing_hours", {}).get(day.isoformat(), []),
-                    time.monotonic() - t0)
+        logger.info("backfill: %s B2'den depoyla birleştirildi (%d bin satırı, %d yeni, eksik saatler %s, %.1fs)",
+                    day, stats.get("rows", 0), stats.get("rows_added", 0),
+                    stats.get("missing_hours", {}).get(day.isoformat(), []), time.monotonic() - t0)
 
 
 async def materialize_location_measurements(ctx: dict) -> int | bool:
@@ -254,6 +253,7 @@ async def enqueue_startup_catchup(ctx: dict) -> None:
 # ── Eşleme koruması (plan 3.3) ───────────────────────────────────────────────
 
 MAPPING_ALERT_KEY = "location_mapping:{code}"
+BULK_ALERT_KEY = "location_mapping:_bulk"
 SWAP_ALERT_KEY = "location_swap:{code}"
 
 _GUARD_LOCATIONS_SQL = """
@@ -262,7 +262,12 @@ _GUARD_LOCATIONS_SQL = """
     WHERE is_active AND segment_ids IS NOT NULL AND cardinality(segment_ids) > 0
     ORDER BY id
 """
-_ANY_LIVE_SQL = "SELECT EXISTS (SELECT 1 FROM segment_traffic_15m WHERE bin_start >= :since AND bin_start < :now)"
+_COVERAGE_SQL = """
+    SELECT
+        (SELECT count(DISTINCT segment_id) FROM segment_traffic_15m
+         WHERE bin_start >= :since AND bin_start < :now AND speed_kmh IS NOT NULL) AS live,
+        (SELECT count(*) FROM segment_geometry) AS geometry
+"""
 _GEOMETRY_IDS_SQL = "SELECT segment_id FROM segment_geometry WHERE segment_id = ANY(:ids)"
 _LIVE_IDS_SQL = """
     SELECT DISTINCT segment_id FROM segment_traffic_15m
@@ -305,23 +310,32 @@ async def _segment_ids(session: Any, sql: str, **params: Any) -> set[int]:
     return {int(r[0]) for r in (await session.execute(text(sql), params)).all()}
 
 
-async def guard_mappings(session_factory: Any, alerts: Any, now: datetime) -> dict:
+async def guard_mappings(
+    session_factory: Any, alerts: Any, now: datetime, *, min_coverage: float, max_remaps: int,
+) -> dict:
     """Segmenti geometriden düşen ya da 24 saattir verisiz lokasyonu yeniden eşler (warning olayı);
-    uygun aday yoksa eşlemeye dokunmaz, critical alarm açık kalır."""
+    uygun aday yoksa eşlemeye dokunmaz, critical alarm açık kalır.
+
+    Kapsama kapısı: TKM son 24 saatte kısmi geldiyse (kapsama < min_coverage) hiçbir şey yazılmaz ve
+    hiçbir alarm resolve edilmez. Toplu sınır: aynı turda max_remaps'ten fazla lokasyon kırıksa
+    hiçbiri yeniden eşlenmez, tek critical (BULK_ALERT_KEY) gider."""
     from sqlalchemy import text
 
     from src.infrastructure.notify import Level
     from src.services.location_guard import (
-        LIVE_WINDOW, MAX_DISTANCE_M, LocationMapping, lost_segments, plan_remap,
+        LIVE_WINDOW, MAX_DISTANCE_M, LocationMapping, coverage_ratio, lost_segments, plan_remap, too_many_broken,
     )
     from src.services.location_mapping import find_candidates
 
     since = now - LIVE_WINDOW
     async with session_factory() as session:
-        if not await session.scalar(text(_ANY_LIVE_SQL), {"since": since, "now": now}):
-            logger.warning("sync_location_segments: son 24 saatte hiç 15 dk bin'i yok; kontrol atlandı "
-                           "(data_stale alarmı bunu kapsar)")
-            return {"skipped": "son 24 saatte veri yok"}
+        n_live, n_geometry = (await session.execute(text(_COVERAGE_SQL), {"since": since, "now": now})).one()
+        coverage = coverage_ratio(int(n_live), int(n_geometry))
+        if coverage < min_coverage:
+            logger.warning("sync_location_segments: kapsama %%%.0f (%d / %d segment) < %%%.0f; TKM kısmi ya da "
+                           "geometri eksik, kontrol atlandı (eşlemeler ve alarmlar olduğu gibi)",
+                           100 * coverage, n_live, n_geometry, 100 * min_coverage)
+            return {"skipped": f"kapsama %{100 * coverage:.0f}", "coverage": round(coverage, 3)}
         mappings = [
             LocationMapping(r.id, r.code, float(r.lat), float(r.lon), tuple(int(x) for x in r.segment_ids),
                             None if r.segment_bearing is None else float(r.segment_bearing))
@@ -331,11 +345,21 @@ async def guard_mappings(session_factory: Any, alerts: Any, now: datetime) -> di
         in_geometry = await _segment_ids(session, _GEOMETRY_IDS_SQL, ids=ids)
         live = await _segment_ids(session, _LIVE_IDS_SQL, ids=ids, since=since, now=now)
 
-    out: dict[str, Any] = {"checked": len(mappings), "remapped": [], "unresolved": []}
+    out: dict[str, Any] = {"checked": len(mappings), "coverage": round(coverage, 3), "remapped": [], "unresolved": []}
     broken = [(m, lost) for m in mappings if (lost := lost_segments(m, in_geometry, live))]
     for m in mappings:
         if all(m is not b for b, _ in broken):
             await alerts.resolve(MAPPING_ALERT_KEY.format(code=m.code))
+    if too_many_broken(len(broken), max_remaps):
+        codes = [m.code for m, _ in broken]
+        await alerts.fire(
+            BULK_ALERT_KEY, Level.CRITICAL, f"{len(codes)} lokasyon eşlemesi aynı anda kayıp",
+            f"{len(codes)} lokasyon aynı anda kayıp; muhtemelen kaynak/geometri sorunu; eşlemeler değiştirilmedi: "
+            + ", ".join(f"{m.code} {list(lost)}" for m, lost in broken),
+        )
+        out["bulk"] = codes
+        return out
+    await alerts.resolve(BULK_ALERT_KEY)
     if not broken:
         return out
 
@@ -410,8 +434,10 @@ async def sync_location_segments(ctx: dict) -> dict | bool:
     settings = get_settings()
     now = _utcnow()
     alerts = build_alert_manager(await get_redis(), settings)
+    guard = settings.location_guard
     try:
-        out = await guard_mappings(AsyncSessionLocal, alerts, now)
+        out = await guard_mappings(AsyncSessionLocal, alerts, now,
+                                   min_coverage=guard.min_coverage, max_remaps=guard.max_remaps)
         out["swap"] = await check_direction_swaps(AsyncSessionLocal, alerts, now)
     except Exception:
         logger.exception("sync_location_segments başarısız")

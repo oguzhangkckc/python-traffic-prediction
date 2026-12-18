@@ -16,6 +16,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Protocol
 
 import numpy as np
@@ -30,6 +31,8 @@ SOURCE = "tkm_segment"
 MIN_VALID_BINS = 2
 MAX_SPEED = 120.0
 HOUR = timedelta(hours=1)
+# Günün son saatinin arşivlenip yüklenmesi için pay (archive_segment_traffic her saat :10).
+DAY_SETTLE = timedelta(hours=2)
 
 SessionFactory = Callable[[], Any]
 
@@ -230,9 +233,24 @@ class BinDayStore(Protocol):
 
 
 class DayFetcher(Protocol):
-    async def can_fetch(self, day: date) -> bool: ...
+    async def can_fetch(self, day: date, hours: set[int]) -> bool:
+        """hours: o gün hâlâ eksik olan lokasyon saatlerinin UTC saatleri."""
     async def fetch(self, day: date) -> None:
-        """Günün ham arşivini özetleyip bin deposuna (üzerine) yazar."""
+        """Günün ham arşivini özetleyip bin deposuyla birleştirir (BinStore.merge_day; asla kısaltmaz)."""
+
+
+def day_settled(day: date, now: datetime) -> bool:
+    """Gün bitti ve son saatinin arşivi için pay geçti; bugün ya da oturmamış gün depoya yazılmaz."""
+    day_end = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return now >= day_end + DAY_SETTLE
+
+
+def local_hours_to_add(local_dir: str | Path, store: Any, day: date) -> set[int]:
+    """Yerel arşiv kopyasında olup bin deposunda hiç bin'i olmayan UTC saatler."""
+    from src.segment_forecast.ingest import day_files
+
+    local = {int(f.parent.name.split("=", 1)[1]) for f in day_files(Path(local_dir), day)}
+    return local - store.day_hours(day) if local else set()
 
 
 B2DayFetcher = DayFetcher
@@ -326,7 +344,7 @@ async def backfill_missing(
         for name, fetcher, budget, days in fetchers:
             if not pending or store is None or fetcher is None or used[name] >= budget:
                 continue
-            if not await fetcher.can_fetch(day):
+            if not await fetcher.can_fetch(day, {h.hour for _, h in pending}):
                 continue
             used[name] += 1
             days.append(day.isoformat())

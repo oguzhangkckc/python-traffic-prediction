@@ -353,8 +353,12 @@ def _line_through(lat, lon, bearing, half_m=60.0):
     return [[lat - dy, lon - dx], [lat + dy, lon + dx]]
 
 
-async def _healthy_network(session_factory, locs, drop: int) -> None:
-    """Düşürülen segment dışında her eşlemeli segment geometride ve GUARD_NOW'dan önceki 24 saatte canlı."""
+LIVE_AT = GUARD_NOW - timedelta(hours=1)
+
+
+async def _healthy_network(session_factory, locs, drop: int, live_share: int = 1) -> None:
+    """Düşürülen segment dışında her eşlemeli segment geometride; geometrideki her segment (live_share=2
+    ise yarısı) LIVE_AT'te veri vermiş: kapsama kapısı gerçek ağdaki gibi geçilir."""
     ids = sorted({s for loc in locs.values() for s in loc.segment_ids} - {drop})
     async with session_factory() as session:
         await session.execute(text(
@@ -362,8 +366,32 @@ async def _healthy_network(session_factory, locs, drop: int) -> None:
             "ON CONFLICT (segment_id) DO NOTHING"
         ), [{"s": s, "c": json.dumps([[41.0, 29.0], [41.001, 29.001]])} for s in ids])
         await session.execute(text("DELETE FROM segment_geometry WHERE segment_id = :s"), {"s": drop})
+        await session.execute(text(
+            "INSERT INTO segment_traffic_15m (bin_start, segment_id, speed_kmh, n_obs) "
+            "SELECT :b, segment_id, 50.0, 3 FROM segment_geometry "
+            "WHERE segment_id % :k = 0 OR segment_id = ANY(:ids) ON CONFLICT DO NOTHING"
+        ), {"b": LIVE_AT, "k": live_share, "ids": ids})
         await session.commit()
-    await _insert_bins(session_factory, [(GUARD_NOW - timedelta(hours=1), s, 50.0) for s in ids])
+
+
+async def _silence_near(session_factory, lat: float, lon: float, keep: set[int]) -> None:
+    """Noktanın 250 m'sindeki (keep dışındaki) segmentlerin LIVE_AT verisini sil: aday kalmasın."""
+    from src.services.location_mapping import find_candidates
+
+    async with session_factory() as session:
+        geometry = [(int(r.segment_id), lw._coords(r.coordinates), r.district)
+                    for r in (await session.execute(text(lw._ALL_GEOMETRY_SQL))).all()]
+        near = [c.segment_id for c in find_candidates((lat, lon), geometry, 250.0) if c.segment_id not in keep]
+        await session.execute(text(
+            "DELETE FROM segment_traffic_15m WHERE bin_start = :b AND segment_id = ANY(:ids)"
+        ), {"b": LIVE_AT, "ids": near})
+        await session.commit()
+
+
+def _guard(session_factory, alerts, now=None):
+    cfg = get_settings().location_guard
+    return lw.guard_mappings(session_factory, alerts, now or GUARD_NOW,
+                             min_coverage=cfg.min_coverage, max_remaps=cfg.max_remaps)
 
 
 async def test_guard_remaps_lost_segment_with_warning(session_factory):
@@ -387,7 +415,7 @@ async def test_guard_remaps_lost_segment_with_warning(session_factory):
     await _insert_bins(session_factory, [(GUARD_NOW - timedelta(hours=2), s, 40.0) for s in (990100, 990101)])
 
     alerts = _Alerts()
-    out = await lw.guard_mappings(session_factory, alerts, GUARD_NOW)
+    out = await _guard(session_factory, alerts)
     assert out["remapped"] == [{"code": "D100_KARTAL", "old": [325], "new": [990101]}]
     assert out["unresolved"] == []
     events = [c for c in alerts.calls if c[0] == "event"]
@@ -401,7 +429,7 @@ async def test_guard_remaps_lost_segment_with_warning(session_factory):
         ), {"id": kartal.id})).one()
     assert ids == [990101] and bearing == pytest.approx(112.0) and updated is not None
 
-    again = await lw.guard_mappings(session_factory, _Alerts(), GUARD_NOW)
+    again = await _guard(session_factory, _Alerts())
     assert again["remapped"] == [] and again["unresolved"] == []
 
 
@@ -412,10 +440,13 @@ async def test_guard_without_candidate_keeps_mapping_and_fires_critical(session_
     async with session_factory() as session:
         await session.execute(text(
             "UPDATE traffic_locations SET segment_bearing = 99.0 WHERE id = :id"), {"id": kumkapi.id})
+        lat, lon = (await session.execute(text(
+            "SELECT lat, lon FROM traffic_locations WHERE id = :id"), {"id": kumkapi.id})).one()
         await session.commit()
+    await _silence_near(session_factory, lat, lon, keep=set(locs["KUMKAPI_DONUS"].segment_ids))
 
     alerts = _Alerts()
-    out = await lw.guard_mappings(session_factory, alerts, GUARD_NOW)
+    out = await _guard(session_factory, alerts)
     assert out["unresolved"] == ["KUMKAPI"] and out["remapped"] == []
     fires = [c for c in alerts.calls if c[0] == "fire"]
     assert [(c[1], c[2]) for c in fires] == [("location_mapping:KUMKAPI", Level.CRITICAL)]
@@ -428,8 +459,35 @@ async def test_guard_without_candidate_keeps_mapping_and_fires_critical(session_
 
 async def test_guard_skips_when_no_live_data_at_all(session_factory):
     alerts = _Alerts()
-    out = await lw.guard_mappings(session_factory, alerts, datetime(2019, 6, 1, tzinfo=UTC))
+    out = await _guard(session_factory, alerts, datetime(2019, 6, 1, tzinfo=UTC))
     assert "skipped" in out and alerts.calls == []
+
+
+async def test_guard_low_coverage_writes_nothing(session_factory):
+    locs = await _mapped(session_factory)
+    await _healthy_network(session_factory, locs, drop=325, live_share=2)   # geometrinin ~yarısı canlı
+    alerts = _Alerts()
+    out = await _guard(session_factory, alerts)
+    assert out["skipped"].startswith("kapsama %") and 0.3 < out["coverage"] < 0.7
+    assert alerts.calls == []
+    async with session_factory() as session:
+        ids = await session.scalar(text("SELECT segment_ids FROM traffic_locations WHERE code = 'D100_KARTAL'"))
+    assert ids == [325]
+
+
+async def test_export_hours_sql_matches_distinct_date_trunc(session_factory):
+    from src.services import segment_forecast_worker as sfw
+
+    await _insert_bins(session_factory, [
+        (T0, 990001, 50.0), (T0 + timedelta(minutes=45), 990002, 50.0), (T0 + timedelta(hours=2), 990001, 50.0),
+    ])
+    lo, hi = datetime(2020, 1, 6, tzinfo=UTC), datetime(2020, 1, 7, tzinfo=UTC)
+    got = await sfw._db_bin_hours(lo, hi)
+    async with session_factory() as session:
+        expected = {r[0] for r in (await session.execute(text(
+            "SELECT DISTINCT date_trunc('hour', bin_start) FROM segment_traffic_15m "
+            "WHERE bin_start >= :lo AND bin_start < :hi"), {"lo": lo, "hi": hi})).all()}
+    assert got == expected == {T0, T0 + timedelta(hours=2)}
 
 
 async def test_swap_check_reads_24h_predictions_and_tkm_actuals(session_factory):
