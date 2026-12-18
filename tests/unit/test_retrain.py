@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from config.settings import RetrainSettings
 from src.data.repositories.model_registry_repository import RegistryVersion
 from src.models.profile_model import ProfileTrafficModel
 from src.scripts.rollback_model import choose_target
@@ -73,7 +74,8 @@ def _truth(start: str = "2026-11-01", days: int = 45, seed: int = 0) -> pd.Serie
                      index=idx)
 
 
-CFG = SimpleNamespace(backtest_days=14, recent_days=90, min_samples=168, min_improvement=0.02)
+CFG = SimpleNamespace(backtest_days=14, recent_days=90, min_samples=168, min_improvement=0.02,
+                      min_decision_days=RetrainSettings.model_fields["min_decision_days"].default)
 
 
 def _no_weather(grid):
@@ -181,13 +183,20 @@ def test_champion_scored_only_after_its_train_to():
     assert "karar 9.0 gün" in line and "tam pencere:" in line
 
 
-def test_no_decision_when_leak_free_window_shorter_than_seven_days():
+def test_min_decision_days_defaults_to_six():
+    assert CFG.min_decision_days == 6.0
+
+
+@pytest.mark.parametrize("days,decides", [(6.0, True), (5.9, False), (5.0, False)])
+def test_decision_needs_min_decision_days_of_leak_free_window(days, decides):
     truth = _truth()
     end = truth.index.max() + pd.Timedelta(hours=1)
-    ev, final, _ = _evaluate(truth, champion_bias=6.0, train_to=end - pd.Timedelta(days=5))
-    assert not ev.leak_free and not ev.promote and final is None
-    assert "şampiyon sızıntısız değerlendirilemedi" in ev.reason and "5.0 gün < 7" in ev.reason
-    assert ev.variants["a"]["scores"]["n1"] > 0                      # skorlar yine raporda
+    ev, final, _ = _evaluate(truth, champion_bias=6.0, train_to=end - pd.Timedelta(days=days))
+    assert ev.decision_days == pytest.approx(days) and ev.leak_free is decides
+    assert ev.promote is decides and (final is not None) is decides, ev.reason
+    if not decides:
+        assert "şampiyon sızıntısız değerlendirilemedi" in ev.reason and f"{days:.1f} gün < 6)" in ev.reason
+        assert ev.variants["a"]["scores"]["n1"] > 0                  # skorlar yine raporda
 
 
 def test_champion_train_to_from_registry_or_version_name():

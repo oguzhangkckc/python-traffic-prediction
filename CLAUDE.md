@@ -59,8 +59,8 @@ src/
                            #   ≥ RETRAIN_MIN_IMPROVEMENT iyiyse terfi)
     retrain.py             # Haftalık tur: derin backfill (derin günde önce B2 listelemesi, < 20 saat → "B2'de eksik
                            #   gün") → dedektör şampiyonları → yön kapısı → lokasyon başına şampiyon/challenger(a: son
-                           #   90 gün, b: 2026-04-26'dan beri)/profil; karar şampiyonun train_to'su sonrasında (< 7 gün →
-                           #   karar yok) → terfi (model ya da profil) → budama → B2
+                           #   90 gün, b: 2026-04-26'dan beri)/profil; karar şampiyonun train_to'su sonrasında
+                           #   (< RETRAIN_MIN_DECISION_DAYS = 6 gün → karar yok) → terfi (model ya da profil) → budama → B2
     model_worker.py        # retrain_location_models (Pazar 02:00) + compute_forecast_metrics (05:15) job'ları
     forecast_metrics.py    # location_forecast_metrics (1/6/24 sa MAE, degraded hariç, model_name) + forecast_mae:<KOD>
     direction_profile.py   # 2025 dedektör profiline karşı yön takası ölçütü (retrain kapısı, yeniden eğitilmiş çiftin

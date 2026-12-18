@@ -10,10 +10,10 @@ elle: python -m src.scripts.retrain_models.
   4. Lokasyon başına: < RETRAIN_MIN_HISTORY_DAYS gün geçmiş → atla. Adaylar: şampiyon, challenger ((a) yakın
      dönem RETRAIN_RECENT_DAYS gün, (b) tüm geçmiş) ve mevsimsel profil (ProfileTrafficModel); son
      RETRAIN_BACKTEST_DAYS günde aynı canlı özyinelemeyle skorlanır. Karar, şampiyonun eğitimde görmediği
-     başlangıç saatlerinde (metrics.train_to sonrası; < 7 gün → karar yok). Yeni aday challenger ile profilin
-     iyisi (aralarında RETRAIN_MIN_IMPROVEMENT'tan az fark varsa profil); şampiyondan ≥ RETRAIN_MIN_IMPROVEMENT
-     iyiyse canlıya alınır (backtest.decide_best): backtest penceresi dahil yeniden eğitilir, MODELS_DIR'e
-     yazılır, registry'de aktif olur (restart'sız)
+     başlangıç saatlerinde (metrics.train_to sonrası; < RETRAIN_MIN_DECISION_DAYS → karar yok). Yeni aday
+     challenger ile profilin iyisi (aralarında RETRAIN_MIN_IMPROVEMENT'tan az fark varsa profil);
+     şampiyondan ≥ RETRAIN_MIN_IMPROVEMENT iyiyse canlıya alınır (backtest.decide_best): backtest penceresi
+     dahil yeniden eğitilir, MODELS_DIR'e yazılır, registry'de aktif olur (restart'sız)
   5. Günde < 20 ölçülü saati olan günler eğitimden, fit_state'ten ve profilden çıkarılır (full_days_only)
   6. Sürüm sınırı (detector-2025 satırı sayılmaz, dosyası imajda);
      B2 yedeği <ARCHIVE_B2_REMOTE>/models/<KOD>/<sürüm>/
@@ -81,8 +81,6 @@ REPORT_TTL = timedelta(days=60)
 FAIL_ALERT_KEY = "retrain_failed"
 # Derin geçmişte B2'den denenmiş gün (bulunsun bulunmasın) bu süre yeniden denenmez
 DEEP_B2_TRIED_TTL = timedelta(days=120)
-# Şampiyonun eğitimde görmediği başlangıç saatleri bundan kısa bir aralıksa o hafta terfi kararı yok
-MIN_DECISION_DAYS = 7
 
 PROMOTED, WOULD_PROMOTE, KEPT, SKIPPED, ERROR = "terfi", "terfi ederdi", "şampiyon kaldı", "atlandı", "hata"
 
@@ -349,7 +347,7 @@ def evaluate_location(
         eval_from=eval_from.isoformat(), decision_days=round(decision_days, 2),
         decision_origins=decision_window.size, full=full,
     )
-    evaluation.leak_free = champion is None or decision_days >= MIN_DECISION_DAYS
+    evaluation.leak_free = champion is None or decision_days >= cfg.min_decision_days
     if trained:
         evaluation.chosen = min(trained, key=lambda k: (
             trained[k][1].score if np.isfinite(trained[k][1].score) else np.inf, k))
@@ -363,7 +361,7 @@ def evaluate_location(
     evaluation.winner, evaluation.promote, evaluation.reason = decision.winner, decision.promote, decision.reason
     if not evaluation.leak_free and not swap_suspect and champion is not None and champion.train_to is not None:
         evaluation.reason += (f" (eğitimi {champion.train_to:%Y-%m-%d %H:%M} UTC'ye kadar; sızıntısız aralık "
-                              f"{decision_days:.1f} gün < {MIN_DECISION_DAYS})")
+                              f"{decision_days:.1f} gün < {cfg.min_decision_days:g})")
     if not (decision.promote and train_final):
         return evaluation, None
 

@@ -154,7 +154,7 @@ def _settings(models_dir: Path, tmp: Path, keep: int = 3):
     return SimpleNamespace(
         retrain=SimpleNamespace(history_start=date(2020, 1, 1), min_history_days=28, backtest_days=14,
                                 recent_days=90, min_improvement=0.02, min_samples=168, keep_versions=keep,
-                                b2_days_per_run=0),
+                                b2_days_per_run=0, min_decision_days=6.0),
         prediction=SimpleNamespace(default_model="lightgbm"),
         app=SimpleNamespace(models_dir=str(models_dir)),
         segment_forecast=SimpleNamespace(tmp_dir=str(tmp)),

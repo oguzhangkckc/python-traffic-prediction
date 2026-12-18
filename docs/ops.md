@@ -570,11 +570,13 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
 
    **Sızıntısız değerlendirme:** TKM ile eğitilmiş şampiyon (`metrics.train_to`, eğitim verisinin hariç
    sonu) pencerenin bir kısmını eğitimde görmüştür. Karar yalnız `train_to`'dan sonraki başlangıç
-   saatlerinde verilir; challenger ve profil de aynı saat alt kümesinde skorlanır. Alt küme 7 günden
-   kısaysa o hafta karar yok ("şampiyon sızıntısız değerlendirilemedi"), şampiyon kalır. detector-2025
-   şampiyonu TKM görmediği için tüm pencere. Rapor ve özet tam pencere skorlarını da gösterir. Haftalık
-   turda bir önceki turun terfisi tam 7 gün alır (son ölçülen saat bir saat erken kalırsa o lokasyonda
-   bir hafta karar çıkmaz, ertesi hafta 14 gün olur).
+   saatlerinde verilir; challenger ve profil de aynı saat alt kümesinde skorlanır. Alt küme
+   `RETRAIN_MIN_DECISION_DAYS` (varsayılan 6) günden kısaysa o hafta karar yok ("şampiyon sızıntısız
+   değerlendirilemedi (… 5.9 gün < 6)"), şampiyon kalır. detector-2025 şampiyonu TKM görmediği için tüm
+   pencere. Rapor ve özet tam pencere skorlarını da gösterir. Haftalık turda bir önceki turun terfisi tam
+   7.0 gün alır; eşik 7 değil 6, çünkü son ölçülen saat bir saat erken kalınca 6.96 gün olur ve 7'lik eşik o
+   lokasyonun kararını bir hafta öteler. Hafta içinde elle koşulan bir turun terfisi de ertesi Pazar 6 günü
+   doldurmayabilir, o lokasyon bir hafta bekler.
 5. **Karar (en iyi tahminci):** skor = 1 sa ve 24 sa MAE ortalaması.
    - **Yeni aday:** challenger ile profilden skoru ölçülebilen düşük olanı. Challenger profilden en az
      `RETRAIN_MIN_IMPROVEMENT` (%2) iyi değilse profil seçilir: aynı isabette daha basit, kendi tahminini
@@ -585,7 +587,7 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
      profil olur ve şampiyondan %24 iyi olduğu için terfi eder. (İlk 5b kuralı kazananın profil dahil her
      adaydan %2 iyi olmasını istiyordu; profil challenger'dan yalnız %1.4 iyi olduğu için 11.33'lük
      şampiyon kalıyordu.)
-   - Yön kapısı şüphesinde ya da sızıntısız aralık 7 günden kısayken terfi yok.
+   - Yön kapısı şüphesinde ya da sızıntısız aralık `RETRAIN_MIN_DECISION_DAYS`'ten kısayken terfi yok.
    - Terfi eden challenger varyantı ya da profil backtest penceresi dahil yeniden eğitilir (profil: (a)
      diliminin başından sona), `MODELS_DIR`'e yazılır, registry'de aktif olur. `prediction_service`
      değişmeden ikisini de 1–24 sa'te sunar.
