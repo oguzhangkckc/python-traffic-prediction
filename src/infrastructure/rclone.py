@@ -38,6 +38,10 @@ NOT_FOUND = "not_found"
 OTHER = "other"
 KIND_LABELS = {QUOTA: "kota", AUTH: "yetki", NETWORK: "ağ", NOT_FOUND: "nesne yok", OTHER: "diğer"}
 QUOTA_MESSAGE = "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)"
+NATIVE_HOST_HINT = (
+    "native indirme host'u (f00X) BTK engelli; upload remote'unda tek nesneye dokunan işlem kullanılmamalı"
+)
+_NATIVE_HOST = re.compile(r"(?i)backblazeb2\.com/file/")
 
 # İstek kimlikleri (hex/base64) ve uploader'ın stats satırları ("401 B") durum kodu gibi görünebilir:
 # kimlikler silinir, kodlar yalnız "StatusCode: 403" / "(401 …" / "HTTP 404" bağlamında aranır.
@@ -99,6 +103,10 @@ def _tail(text: str, limit: int = 300) -> str:
     return (lines[-1] if lines else "")[-limit:]
 
 
+def _failure(text: str) -> str:
+    return with_hint(_tail(text), text)
+
+
 def _normalize_hashes(hashes: dict[str, str] | None) -> dict[str, str]:
     return {k.lower().replace("-", ""): v for k, v in (hashes or {}).items() if v}
 
@@ -117,7 +125,7 @@ def list_files(settings: Any, remote_dir: str, *, timeout: float = 120) -> dict[
         return {}
     if proc.returncode != 0:
         raise RcloneError(
-            f"rclone lsjson başarısız (exit {proc.returncode}): {_tail(proc.stderr)}",
+            f"rclone lsjson başarısız (exit {proc.returncode}): {_failure(proc.stderr)}",
             proc.returncode, proc.stderr,
         )
     out: dict[str, RemoteFile] = {}
@@ -138,7 +146,7 @@ def cat_file(settings: Any, remote_path: str, *, timeout: float = 30) -> bytes:
         raise RcloneError(f"rclone cat zaman aşımı ({timeout:.0f} sn): {remote_path}") from exc
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace")
-        raise RcloneError(f"rclone cat başarısız (exit {proc.returncode}): {_tail(err)}", proc.returncode, err)
+        raise RcloneError(f"rclone cat başarısız (exit {proc.returncode}): {_failure(err)}", proc.returncode, err)
     return proc.stdout
 
 
@@ -151,7 +159,7 @@ def list_top_dirs(settings: Any, remote: str, *, timeout: float = 30) -> list[st
         raise RcloneError(f"rclone lsf zaman aşımı ({timeout:.0f} sn): {remote}") from exc
     if proc.returncode != 0:
         raise RcloneError(
-            f"rclone lsf başarısız (exit {proc.returncode}): {_tail(proc.stderr)}", proc.returncode, proc.stderr
+            f"rclone lsf başarısız (exit {proc.returncode}): {_failure(proc.stderr)}", proc.returncode, proc.stderr
         )
     return [ln.rstrip("/") for ln in proc.stdout.splitlines() if ln.strip()]
 
@@ -163,6 +171,7 @@ def classify_rclone_error(
 
     listing_ok: aynı turda aynı remote'ta listeleme başarılı mı (None = bilinmiyor). Yalnız gövdesiz
     403 / kodsuz AccessDenied için kullanılır: listeleme çalışıyorsa kota, o da reddediliyorsa yetki.
+    Native indirme host'una giden ağ hatası ağ sınıfında kalır; mesajlara eklenen ipucu error_hint'ten.
     """
     text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else (stderr or "")
     text = _IDS.sub("", text)
@@ -181,6 +190,22 @@ def classify_rclone_error(
     if _NETWORK.search(text):
         return NETWORK
     return OTHER
+
+
+def error_hint(stderr: str | bytes | None, returncode: int | None = None) -> str | None:
+    """Sınıfı değiştirmeyen ek açıklama: native indirme host'una (…backblazeb2.com/file/…) giden ağ hatası.
+
+    rclone'un b2 backend'i tek nesneye dokunan işlemlerde (tek dosya kaynaklı copy, copyto, cat) nesneyi
+    indirme host'una HEAD/GET ile sorar; klasör kopyası ve listeleme API host'unda kalır."""
+    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else (stderr or "")
+    if _NATIVE_HOST.search(text) and classify_rclone_error(text, returncode) == NETWORK:
+        return NATIVE_HOST_HINT
+    return None
+
+
+def with_hint(message: str, stderr: str | bytes | None, returncode: int | None = None) -> str:
+    hint = error_hint(stderr, returncode)
+    return f"{message} — {hint}" if hint else message
 
 
 def needs_listing_check(stderr: str | bytes | None, returncode: int | None) -> bool:
@@ -272,7 +297,7 @@ def copy_file(
         raise RcloneError(f"rclone copyto zaman aşımı ({timeout:.0f} sn): {remote_path}") from exc
     if proc.returncode != 0:
         raise RcloneError(
-            f"rclone copyto başarısız (exit {proc.returncode}): {_tail(proc.stderr)}", proc.returncode, proc.stderr
+            f"rclone copyto başarısız (exit {proc.returncode}): {_failure(proc.stderr)}", proc.returncode, proc.stderr
         )
     if not dest.exists():
         raise RcloneError(f"rclone copyto dosya üretmedi (nesne yok): {remote_path}", EXIT_FILE_NOT_FOUND)
@@ -289,6 +314,6 @@ def copy_dir(settings: Any, remote_dir: str, dest_dir: Path, *, timeout: float) 
         raise RcloneError(f"rclone copy zaman aşımı ({timeout:.0f} sn): {remote_dir}") from exc
     if proc.returncode != 0:
         raise RcloneError(
-            f"rclone copy başarısız (exit {proc.returncode}): {_tail(proc.stderr)}", proc.returncode, proc.stderr
+            f"rclone copy başarısız (exit {proc.returncode}): {_failure(proc.stderr)}", proc.returncode, proc.stderr
         )
     return dest_dir

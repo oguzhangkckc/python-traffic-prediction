@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from config.settings import ArchiveSettings
@@ -20,6 +22,7 @@ from src.infrastructure.rclone import (
     classify_exception,
     list_files,
     rclone_base,
+    with_hint,
 )
 from src.scripts.archive.checksum import sha1_file
 
@@ -101,6 +104,7 @@ class B2RejectedError(RuntimeError):
 async def _copy_with_retry(source: Path, b2_dir: str, settings: ArchiveSettings, label: str) -> None:
     cmd = _rclone_base(settings) + ["copy", str(source), b2_dir]
     last_error: Exception | None = None
+    last_stderr = ""
     for attempt in range(1, 4):
         try:
             logger.info(
@@ -122,18 +126,31 @@ async def _copy_with_retry(source: Path, b2_dir: str, settings: ArchiveSettings,
                     f"rclone {label} başarısız ({KIND_LABELS[kind]}, yeniden denenmedi): {stderr.strip()[-300:]}", kind
                 ) from e
             wait = 2 ** attempt
+            last_stderr = stderr
             logger.warning(
                 "%s: deneme %d başarısız (%s) — %s — %ds bekleniyor",
-                label, attempt, KIND_LABELS.get(kind, kind), stderr[:300], wait,
+                label, attempt, KIND_LABELS.get(kind, kind), with_hint(stderr.strip()[-300:], stderr), wait,
             )
             await asyncio.sleep(wait)
 
-    raise RuntimeError(f"rclone {label} başarısız (3 deneme): {source}") from last_error
+    raise RuntimeError(
+        with_hint(f"rclone {label} başarısız (3 deneme): {source} → {b2_dir}: {last_stderr.strip()[-300:]}",
+                  last_stderr)
+    ) from last_error
 
 
 async def upload_file(local_path: Path, b2_dir: str, settings: ArchiveSettings) -> None:
-    """Tek dosyayı B2 klasörüne yükler. 3 denemede başarısız olursa exception fırlatır (kota/yetkide hemen)."""
-    await _copy_with_retry(local_path, b2_dir, settings, "upload_file")
+    """Tek dosyayı B2 klasörüne yükler, sonra listelemeden boyut + SHA-1 ile doğrular.
+
+    rclone'un b2 backend'i tek dosya kaynaklı copy'de hedef nesneyi native indirme host'una (f00X, BTK
+    engelli) HEAD ile sorar. Dosya geçici bir klasörden klasör kopyasıyla gider: hedef API host'unda
+    listelenir. 3 denemede başarısız olursa exception (kota/yetkide hemen); doğrulama tutmazsa RuntimeError.
+    """
+    with tempfile.TemporaryDirectory(prefix="upload_file_") as tmp:
+        staging = Path(tmp)
+        shutil.copy2(local_path, staging / local_path.name)
+        await upload_dir(staging, b2_dir, settings)
+    await verify_remote_file(b2_dir, local_path, settings)
 
 
 async def upload_dir(local_dir: Path, b2_dir: str, settings: ArchiveSettings) -> None:

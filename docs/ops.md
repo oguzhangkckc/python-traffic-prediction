@@ -355,6 +355,20 @@ bağlantısı açılıyor, TLS kurulmuyor. API ve yükleme host'ları ile S3 uyu
   `ARCHIVE_DOWNLOAD_REMOTE`'u kullanır: S3 endpoint'li, salt okunur anahtarlı `b2s3` remote'u.
 - `b2_access` warning'i gelirse hangi yolun düştüğüne bak. Başka bir alan adı engellenmiş olabilir
   (`curl -v https://<host>` TLS el sıkışmasında takılıyorsa engel).
+- **Upload remote'unda tek nesneye dokunan işlem kullanılmaz.**
+  - rclone'un b2 backend'i tek nesneyle çalışan işlemlerde nesneyi indirme host'una HEAD/GET ile
+    sorar: tek dosya kaynaklı `copy`, `copyto`, `cat`, dosya yoluna `lsjson`/`lsf`. Belirti:
+    `failed to HEAD for download: Head "https://f003.backblazeb2.com/file/…": connection reset by peer`.
+    Klasör kopyası ve klasör listelemesi API host'unda kalır.
+  - Bu yüzden `upload_file` tek dosyayı geçici bir klasörden klasör kopyasıyla yükler, sonra
+    listelemeden boyut + SHA-1 ile doğrular. Bu kalıbı kullanan yer `write_daily_manifest`;
+    2026-12-18'e kadar her gece bu hatayla düşüyordu, `job_stale:write_daily_manifest` alarmı bu yüzdendi.
+  - Tek nesne okuyan yollar (`cat_file`, `copy_file`: B2 erişim kontrolü, kurtarmanın `.sha256`
+    okuması, restore drill) yalnız `ARCHIVE_DOWNLOAD_REMOTE` ile çağrılır.
+    `tests/unit/test_archive_uploader.py` bu iki kuralı denetler.
+  - `ARCHIVE_DOWNLOAD_REMOTE` boşsa bu yollar da native remote'a düşer ve aynı hatayı verir.
+  - Hata mesajında `backblazeb2.com/file/` geçen ağ hatası şu ipucunu taşır: "native indirme host'u
+    (f00X) BTK engelli; upload remote'unda tek nesneye dokunan işlem kullanılmamalı". Sınıfı ağ kalır.
 
 **Remote'u container'a ekleme / anahtarı yenileme.** rclone ayarı `rclone_config` volume'ünde
 (`/root/.config/rclone/rclone.conf`), container yeniden oluşturulunca kaybolmaz.
