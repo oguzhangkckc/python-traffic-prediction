@@ -1,9 +1,10 @@
 """Dedektör lokasyonlarının koordinatlarını TKM segment orta noktalarına hizalar.
 
-Hem 0011 migration'ı hem de sync_segment_geometry job'ı bunu kullanır: taze bir
-DB'de migration koştuğu anda segment_geometry henüz boş olur (veri TKM API'den
-sonra gelir), o yüzden geometri doldurulduktan sonra hizalamanın tekrar
-çalışması gerekir.
+sync_segment_geometry job'ı ve worker açılışı kullanır: taze bir DB'de migration
+koştuğu anda segment_geometry henüz boş olur (veri TKM API'den sonra gelir), o
+yüzden geometri doldurulduktan sonra hizalamanın tekrar çalışması gerekir.
+0011 ve 0017 migration'ları bu SQL'lerin yazıldıkları günkü kopyasını taşır; burada
+yapılan değişiklik onları etkilemez.
 """
 
 from __future__ import annotations

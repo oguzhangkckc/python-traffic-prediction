@@ -16,7 +16,9 @@ Scheduling `src/services/job_manager.py` içinde, iş mantığı `src/scripts/ar
    eşleşiyor (listelemeden okunur, indirme yok). İndirip tam okuma kontrolü Faz 4b restore drill'inde,
    örneklemeyle
 3. Herhangi bir adımda hata → status='failed' → DB'ye dokunulmaz → bir sonraki run retry eder
-4. Pi kapalı kaldığında biriken saatler DB'de beklemeye devam eder, sistem açılınca en eskiden yeniye işlenir
+4. Pi kapalı kaldığında biriken saatler DB'de beklemeye devam eder. Her run önce vadesi gelmiş en yeni
+   saati, sonra kalan bütçeyle en eskileri işler; başarısız saat 1, 2, 4 … 24 saat arayla yeniden
+   denenir ve yeni saatleri bloklamaz
 5. Her run'da en fazla ARCHIVE_MAX_CATCHUP_HOURS saat işlenir → ani yük yok
 6. Sıra asla bozulmaz: Export → Upload → Verify → Manifest → DB'den Sil
 ```

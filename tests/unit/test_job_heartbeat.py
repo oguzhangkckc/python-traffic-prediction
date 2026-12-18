@@ -144,7 +144,7 @@ def test_registry_names_unchanged_and_wrapped():
         "monitor_system", "daily_summary", "refresh_calendar_overrides",
         "aggregate_segment_bins", "materialize_location_measurements",
         "backfill_location_measurements", "export_daily_segment_bins",
-        "enforce_retention_backstop", "recover_archive",
+        "enforce_retention_backstop", "recover_archive", "sync_location_segments",
     ]
     for name, job in JOB_REGISTRY.items():
         assert job.name == name
@@ -175,6 +175,7 @@ def test_max_silence_values():
     assert silence["export_daily_segment_bins"] == timedelta(hours=26)
     assert silence["enforce_retention_backstop"] == timedelta(hours=3)
     assert silence["recover_archive"] == timedelta(hours=3)
+    assert silence["sync_location_segments"] == timedelta(hours=26)
 
 
 def test_location_jobs_schedule():
@@ -190,6 +191,10 @@ def test_location_jobs_schedule():
     assert minutes("generate_predictions") > minutes("materialize_location_measurements")
     export = JOB_REGISTRY["export_daily_segment_bins"].cron_job
     assert (export.hour, export.minute) == (0, 40)
+    geometry = JOB_REGISTRY["sync_segment_geometry"].cron_job
+    guard = JOB_REGISTRY["sync_location_segments"].cron_job
+    assert (guard.hour, guard.minute, guard.weekday) == (5, 0, None)
+    assert guard.hour > geometry.hour
 
 
 # ── TKM metrikleri ────────────────────────────────────────────────────────────

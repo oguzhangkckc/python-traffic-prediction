@@ -7,6 +7,7 @@ Lokasyon ölçümü job'ları: TKM segmentlerinden saatlik traffic_measurements 
                                                    (devre kesici açıksa B2 atlanır)
   location_startup_catchup           açılışta kuyruğa atılır (on_startup'ı bloklamaz):
                                      15 dk özet catch-up (≤24 sa) + son 48 saatin ölçümleri
+  sync_location_segments             her gün 05:00  eşleme koruması (plan 3.3) + Kartal/Kumkapı yön takası
 """
 
 from __future__ import annotations
@@ -248,3 +249,172 @@ async def enqueue_startup_catchup(ctx: dict) -> None:
         logger.info("Açılış catch-up kuyruğa atıldı")
     except Exception:
         logger.exception("Açılış catch-up kuyruğa atılamadı")
+
+
+# ── Eşleme koruması (plan 3.3) ───────────────────────────────────────────────
+
+MAPPING_ALERT_KEY = "location_mapping:{code}"
+SWAP_ALERT_KEY = "location_swap:{code}"
+
+_GUARD_LOCATIONS_SQL = """
+    SELECT id, code, lat, lon, segment_ids, segment_bearing
+    FROM traffic_locations
+    WHERE is_active AND segment_ids IS NOT NULL AND cardinality(segment_ids) > 0
+    ORDER BY id
+"""
+_ANY_LIVE_SQL = "SELECT EXISTS (SELECT 1 FROM segment_traffic_15m WHERE bin_start >= :since AND bin_start < :now)"
+_GEOMETRY_IDS_SQL = "SELECT segment_id FROM segment_geometry WHERE segment_id = ANY(:ids)"
+_LIVE_IDS_SQL = """
+    SELECT DISTINCT segment_id FROM segment_traffic_15m
+    WHERE segment_id = ANY(:ids) AND bin_start >= :since AND bin_start < :now AND speed_kmh IS NOT NULL
+"""
+_ALL_GEOMETRY_SQL = "SELECT segment_id, coordinates, district FROM segment_geometry"
+_REMAP_SQL = """
+    UPDATE traffic_locations SET segment_ids = :new, mapping_updated_at = now()
+    WHERE id = :id AND segment_ids = :old
+"""
+_SWAP_ROWS_SQL = """
+    WITH p AS (
+        SELECT DISTINCT ON (location_id, target_time) location_id, target_time, predicted_speed
+        FROM predictions
+        WHERE location_id IN (:f, :b) AND horizon_hours = :h AND predicted_speed IS NOT NULL
+          AND target_time >= :lo AND target_time < :hi AND created_at >= :created_lo
+        ORDER BY location_id, target_time, created_at DESC
+    ),
+    a AS (
+        SELECT location_id, time, average_speed FROM traffic_measurements
+        WHERE location_id IN (:f, :b) AND source = 'tkm_segment' AND time >= :lo AND time < :hi
+    )
+    SELECT pf.predicted_speed, pb.predicted_speed, af.average_speed, ab.average_speed
+    FROM p pf
+    JOIN p pb ON pb.location_id = :b AND pb.target_time = pf.target_time
+    JOIN a af ON af.location_id = :f AND af.time = pf.target_time
+    JOIN a ab ON ab.location_id = :b AND ab.time = pf.target_time
+    WHERE pf.location_id = :f
+"""
+
+
+def _coords(value: Any) -> list[tuple[float, float]]:
+    points = json.loads(value) if isinstance(value, str) else value
+    return [(float(p[0]), float(p[1])) for p in points]
+
+
+async def _segment_ids(session: Any, sql: str, **params: Any) -> set[int]:
+    from sqlalchemy import text
+
+    return {int(r[0]) for r in (await session.execute(text(sql), params)).all()}
+
+
+async def guard_mappings(session_factory: Any, alerts: Any, now: datetime) -> dict:
+    """Segmenti geometriden düşen ya da 24 saattir verisiz lokasyonu yeniden eşler (warning olayı);
+    uygun aday yoksa eşlemeye dokunmaz, critical alarm açık kalır."""
+    from sqlalchemy import text
+
+    from src.infrastructure.notify import Level
+    from src.services.location_guard import (
+        LIVE_WINDOW, MAX_DISTANCE_M, LocationMapping, lost_segments, plan_remap,
+    )
+    from src.services.location_mapping import find_candidates
+
+    since = now - LIVE_WINDOW
+    async with session_factory() as session:
+        if not await session.scalar(text(_ANY_LIVE_SQL), {"since": since, "now": now}):
+            logger.warning("sync_location_segments: son 24 saatte hiç 15 dk bin'i yok; kontrol atlandı "
+                           "(data_stale alarmı bunu kapsar)")
+            return {"skipped": "son 24 saatte veri yok"}
+        mappings = [
+            LocationMapping(r.id, r.code, float(r.lat), float(r.lon), tuple(int(x) for x in r.segment_ids),
+                            None if r.segment_bearing is None else float(r.segment_bearing))
+            for r in (await session.execute(text(_GUARD_LOCATIONS_SQL))).all()
+        ]
+        ids = sorted({s for m in mappings for s in m.segment_ids})
+        in_geometry = await _segment_ids(session, _GEOMETRY_IDS_SQL, ids=ids)
+        live = await _segment_ids(session, _LIVE_IDS_SQL, ids=ids, since=since, now=now)
+
+    out: dict[str, Any] = {"checked": len(mappings), "remapped": [], "unresolved": []}
+    broken = [(m, lost) for m in mappings if (lost := lost_segments(m, in_geometry, live))]
+    for m in mappings:
+        if all(m is not b for b, _ in broken):
+            await alerts.resolve(MAPPING_ALERT_KEY.format(code=m.code))
+    if not broken:
+        return out
+
+    async with session_factory() as session:
+        geometry = [(int(r.segment_id), _coords(r.coordinates), r.district)
+                    for r in (await session.execute(text(_ALL_GEOMETRY_SQL))).all()]
+    for m, lost in broken:
+        candidates = find_candidates((m.lat, m.lon), geometry, MAX_DISTANCE_M)
+        async with session_factory() as session:
+            live_candidates = await _segment_ids(
+                session, _LIVE_IDS_SQL, ids=[c.segment_id for c in candidates], since=since, now=now,
+            )
+        plan = plan_remap(m, lost, candidates, live_candidates)
+        key = MAPPING_ALERT_KEY.format(code=m.code)
+        if plan.new_ids is None:
+            await alerts.fire(key, Level.CRITICAL, f"Lokasyon eşlemesi kayıp: {m.code}", plan.describe())
+            out["unresolved"].append(m.code)
+            continue
+        async with session_factory() as session:
+            result = await session.execute(
+                text(_REMAP_SQL), {"id": m.id, "new": list(plan.new_ids), "old": list(m.segment_ids)},
+            )
+            await session.commit()
+        if not result.rowcount:
+            logger.warning("sync_location_segments: %s eşlemesi bu sırada değişmiş, atlandı", m.code)
+            continue
+        await alerts.notify_event(Level.WARNING, f"Lokasyon eşlemesi değişti: {m.code}", plan.describe())
+        await alerts.resolve(key)
+        out["remapped"].append({"code": m.code, "old": list(m.segment_ids), "new": list(plan.new_ids)})
+    return out
+
+
+async def check_direction_swaps(session_factory: Any, alerts: Any, now: datetime) -> list[dict]:
+    """SWAP_WATCH çiftleri: iki yönün canlı MAE'si takaslı eşlemeninkinden kötüyse warning."""
+    from sqlalchemy import text
+
+    from src.infrastructure.notify import Level
+    from src.services.location_guard import SWAP_HORIZON_HOURS, SWAP_WATCH, SWAP_WINDOW, swap_check
+
+    hi = floor_hour(now)
+    lo = hi - SWAP_WINDOW
+    out = []
+    async with session_factory() as session:
+        ids = {r.code: r.id for r in (await session.execute(text(
+            "SELECT id, code FROM traffic_locations WHERE is_active AND segment_ids IS NOT NULL"
+        ))).all()}
+        for forward, backward in SWAP_WATCH:
+            if forward not in ids or backward not in ids:
+                continue
+            rows = (await session.execute(text(_SWAP_ROWS_SQL), {
+                "f": ids[forward], "b": ids[backward], "h": SWAP_HORIZON_HOURS, "lo": lo, "hi": hi,
+                "created_lo": lo - timedelta(hours=SWAP_HORIZON_HOURS + 1),
+            })).all()
+            check = swap_check(forward, backward, rows)
+            out.append(check.as_dict())
+            logger.info("sync_location_segments: yön takası kontrolü — %s", check.describe())
+            key = SWAP_ALERT_KEY.format(code=forward)
+            if check.suspect:
+                await alerts.fire(key, Level.WARNING, f"Gidiş/dönüş takası şüphesi: {forward}",
+                                  check.describe() + ". Eşlemeyi haritada doğrula (docs/ops.md).")
+            elif check.enough:
+                await alerts.resolve(key)
+    return out
+
+
+async def sync_location_segments(ctx: dict) -> dict | bool:
+    from config.settings import get_settings
+    from src.infrastructure.cache.redis_manager import get_redis
+    from src.infrastructure.database.connection import AsyncSessionLocal
+    from src.services.monitor_worker import build_alert_manager
+
+    settings = get_settings()
+    now = _utcnow()
+    alerts = build_alert_manager(await get_redis(), settings)
+    try:
+        out = await guard_mappings(AsyncSessionLocal, alerts, now)
+        out["swap"] = await check_direction_swaps(AsyncSessionLocal, alerts, now)
+    except Exception:
+        logger.exception("sync_location_segments başarısız")
+        return False
+    logger.info("sync_location_segments: %s", out)
+    return out

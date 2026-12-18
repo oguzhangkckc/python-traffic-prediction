@@ -106,12 +106,16 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `secret_expiry:<AD>` | warning (30 gün) / critical (7 gün) | Sırrın süresi doluyor |
 | `check_error:<kontrol>` | warning | İzleme kontrolünün kendisi hata verdi (worker logunda traceback) |
 | `calendar_package` | warning | `holidays` paketi gelecek yıl için Ramazan/Kurban Bayramı döndürmüyor ya da hiç yüklenemiyor. Aşağıdaki "Takvim" bölümü |
+| `location_mapping:<KOD>` | critical | Lokasyonun bir segmenti `segment_geometry`'de yok ya da 24 saattir verisiz ve saklı yönle ±45°, ≤ 200 m içinde veri gelen aday yok. Eşleme silinmez; tahmin degraded'a düşer. Aşağıdaki "Eşleme koruması" |
+| `location_swap:<GİDİŞ_KODU>` | warning | Kartal / Kumkapı: son 7 günde iki yönün de 24 sa tahmin MAE'si, ölçümler takaslanınca daha düşük. Gidiş/dönüş eşlemesi ters olabilir. Aşağıdaki "Eşleme koruması" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
 - `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 indirme hatası.
 - `Arşivde kalıcı kayıp saatler` (warning): kurtarmanın `lost` işaretlediği aralıklar, tek mesajda.
 - `Disk acil durumu: …` (warning; veri kaybolduysa critical).
 - `Arşiv kurtarma — ilk tur (dry-run)` (bilgi).
+- `Lokasyon eşlemesi değişti: <KOD>` (warning): `sync_location_segments` kayıp segmenti yenisiyle
+  değiştirdi; mesaj eski → yeni ID'yi, uzaklığı ve açı farkını yazar.
 
 Açık alarmları görmek: `curl -s https://traffic.oguzhangokcekoca.com/api/v1/health` →
 `open_alerts`; ayrıntı için Redis'te `alert:state:*` anahtarları.
@@ -149,7 +153,8 @@ bayramlar `holidays` paketinden yıl yıl otomatik hesaplanır; CSV ya da yıll�
 12 lokasyon modeli lag özelliklerini `traffic_measurements`'tan okur. Bu tablo canlıda TKM segment
 hızlarından doldurulur (`source='tkm_segment'`, `vehicle_count` boş). Lokasyon ↔ segment eşlemesi
 `traffic_locations.segment_ids` / `segment_bearing` / `mapping_updated_at` kolonlarındadır
-(migration 0017; eşlemesi olmayan lokasyonlar `/health`'te `unmapped_locations` altında görünür).
+(migration 0017 ilk 4 lokasyon, 0019 kalan 8 + 15 Temmuz düzeltmesi; eşlemesi olmayan lokasyon
+olursa `/health`'te `unmapped_locations` altında görünür).
 
 | Job | Zaman (UTC) | Ne yapar |
 |---|---|---|
@@ -159,6 +164,7 @@ hızlarından doldurulur (`source='tkm_segment'`, `vehicle_count` boş). Lokasyo
 | `backfill_location_measurements` | her saat :25 | Son 8 günde eksik saatleri sırayla `segment_traffic_15m` → bin deposu (`SEGFC_BINS_DIR`) → yerel arşiv kopyaları (`ARCHIVE_LOCAL_DIR`, çalıştırma başına en fazla 2 gün) → B2 indirme remote'undan (en fazla 1 gün; devre kesici açıkken hiç) doldurur |
 | `export_daily_segment_bins` | 00:40 | Depoda olmayan son günlerin 15 dk özetlerini bin deposuna yazar (backfill'in ve Faz 5 eğitiminin kaynağı) |
 | `location_startup_catchup` | worker açılışında (kuyruğa atılır) | 15 dk özet catch-up'ı (son bin'den, en fazla 24 sa) + son 48 saatin materialize'ı. Açılışı bloklamaz; logda `Açılış catch-up bitti: {...}` |
+| `sync_location_segments` | her gün 05:00 | Eşleme koruması + Kartal/Kumkapı yön takası kontrolü (aşağıda). Pazartesi 04:00 geometri senkronundan sonra koşar |
 
 **Yerel arşivden ve B2'den backfill:** ikisi de günün bitişinden 2 saat sonra denenir.
 - Yerel kopyası olan gün (`ARCHIVE_LOCAL_DIR`, verified saatler 35 gün tutulur) indirme olmadan
@@ -187,6 +193,46 @@ python -m src.scripts.backfill_location_measurements --from 2026-12-08 [--to 202
 # TKM saatlik ölçüm vs model seasonal_mean farkı (salt okunur; Faz 5 yeniden eğitim kararı için)
 python -m src.scripts.source_diff_report --days 7
 ```
+
+### Eşleme koruması (`sync_location_segments`)
+
+- Her lokasyonun segmentleri `segment_geometry`'de olmalı ve son 24 saatte `segment_traffic_15m`'de
+  verisi olmalı. Son 24 saatte hiç bin yoksa kontrol atlanır (o durumu `data_stale` kapsar).
+- Kayıp segment için aday: lokasyon noktasına ≤ 200 m, saklı `segment_bearing` ile ±45°, son 24
+  saatte verisi olan en yakın segment. Lokasyonun tüm kayıp segmentlerine aday bulunursa eşleme
+  güncellenir (`mapping_updated_at`), `segment_bearing` korunur ve tek seferlik warning gider.
+- Aday yoksa eşleme olduğu gibi kalır, `location_mapping:<KOD>` critical açılır; segment geri
+  gelince ya da elle düzeltilince düzelme mesajı gelir. Elle düzeltme:
+  `python -m src.scripts.find_nearest_segments` ile adayları listele, sonra
+  `UPDATE traffic_locations SET segment_ids = ARRAY[...], mapping_updated_at = now() WHERE code = '<KOD>'`.
+- **Yön takası (Kartal, Kumkapı):** Faz 3b'de bu iki lokasyonun gidiş/dönüş seçimi düşük güvenle
+  yapıldı. Job son 7 günün 24 sa ufkundaki tahminlerini (hedef saat başına en son tahmin) TKM
+  ölçümüyle karşılaştırır. En az 72 eşleşen saat varsa ve **iki yönün de** canlı MAE'si takaslı
+  eşlemeyle hesaplanandan kötüyse `location_swap:<GİDİŞ_KODU>` warning açılır. 1 sa ufku
+  kullanılmaz: o tahmin lag_1'i, yani eşlenen yönün kendi son ölçümünü izler, takası göstermez.
+  Değerler her gün logda: `yön takası kontrolü — ...`.
+  - Alarm gelirse: haritada iki segmentin yönünü ve lokasyonun gidiş tanımını kontrol et. Takas
+    doğrulanırsa iki satırın `segment_ids`'ini yer değiştir, sonra aşağıdaki yeniden hesaplamayı iki
+    kod için koş.
+
+### Eşleme değişince geçmişi yeniden hesaplama (`recompute_location_history`)
+
+Eşleme düzeltilince eski `tkm_segment` saatleri yanlış segmentten hesaplanmış olarak kalır.
+`backfill_location_measurements` yalnız eksik saatleri doldurur; bu CLI var olan saatleri de güncel
+eşlemeyle yeniden yazar. Kaynaklar sırasıyla `segment_traffic_15m` ve bin deposu. Idempotenttir,
+seed/CSV satırlarına dokunmaz. Kaynaklarda karşılığı olmayan eski satırlar silinmez, raporda
+`not_recomputed` olarak sayılır.
+
+```bash
+# önce dry-run: kaç saat değişecek, örnek bir günün eski → yeni değerleri
+docker exec traffic_worker python -m src.scripts.recompute_location_history \
+  --codes D100_15TEMMUZ_AVRUPA,D100_15TEMMUZ_AVRUPA_DONUS --dry-run --show-day 2026-12-10
+# sonra yaz (aynı komut, --dry-run olmadan); ikinci koşu "changed": 0 göstermeli
+docker exec traffic_worker python -m src.scripts.recompute_location_history \
+  --codes D100_15TEMMUZ_AVRUPA,D100_15TEMMUZ_AVRUPA_DONUS --show-day 2026-12-10
+```
+- `--from` verilmezse kaynakların en eski günü, `--to` verilmezse son tam saat kullanılır.
+- Gün gün okur. Mac'te 33 günlük depo (2 lokasyon, 1.562 saat) için dry-run 1,7 sn ve en yüksek ~390 MB bellek kullandı.
 
 ### Bin deposunu Pi dışında üretip kopyalama
 

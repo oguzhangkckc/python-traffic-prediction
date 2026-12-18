@@ -73,3 +73,17 @@ def test_still_missing_after_self_heal_fails(fake_alembic):
 
     assert migrate.main() == 1
     assert fake.calls == [("upgrade", "head"), ("stamp", "base", True), ("upgrade", "head")]
+
+
+def test_migrations_do_not_import_application_code():
+    # Self-heal tüm zinciri baştan koşar; src/ altındaki bir modül değişirse eski migration kırılmasın.
+    import ast
+    from pathlib import Path
+
+    offenders = []
+    for path in sorted(Path("migrations/versions").glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else (
+                [a.name for a in node.names] if isinstance(node, ast.Import) else [])
+            offenders += [f"{path.name}: {n}" for n in names if n == "src" or n.startswith("src.")]
+    assert offenders == []

@@ -170,3 +170,33 @@ async def test_materialize_job_window_and_failure(monkeypatch, hours):
 
     monkeypatch.setattr(lw, "materialize_range", broken)
     assert await lw.materialize_location_measurements({}) is False
+
+
+async def test_sync_location_segments_runs_guard_then_swap_and_reports_failure(monkeypatch, fake_redis):
+    calls = []
+    now = datetime(2026, 12, 17, 5, 0, 3, tzinfo=UTC)
+
+    async def guard(factory, alerts, at):
+        calls.append(("guard", at))
+        return {"checked": 12, "remapped": [], "unresolved": []}
+
+    async def swaps(factory, alerts, at):
+        calls.append(("swap", at))
+        return [{"pair": ["KUMKAPI", "KUMKAPI_DONUS"], "suspect": False}]
+
+    async def redis():
+        return fake_redis
+
+    monkeypatch.setattr(lw, "guard_mappings", guard)
+    monkeypatch.setattr(lw, "check_direction_swaps", swaps)
+    monkeypatch.setattr(lw, "_utcnow", lambda: now)
+    monkeypatch.setattr("src.infrastructure.cache.redis_manager.get_redis", redis)
+    out = await lw.sync_location_segments({})
+    assert calls == [("guard", now), ("swap", now)]
+    assert out["checked"] == 12 and out["swap"][0]["suspect"] is False
+
+    async def broken(factory, alerts, at):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(lw, "guard_mappings", broken)
+    assert await lw.sync_location_segments({}) is False

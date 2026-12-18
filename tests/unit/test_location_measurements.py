@@ -109,6 +109,12 @@ class FakeSession:
         db = self.db
         if "FROM traffic_locations" in sql:
             return _Result([_Row(id=loc.id, code=loc.code, segment_ids=list(loc.segment_ids)) for loc in db.locations])
+        if "average_speed, source" in sql:
+            return _Result([
+                _Row(location_id=loc_id, time=t, average_speed=row["speed"], source=row["source"])
+                for (loc_id, t), row in db.measurements.items()
+                if loc_id in params["ids"] and params["lo"] <= t < params["hi"]
+            ])
         if "SELECT location_id, time" in sql:
             return _Result([
                 _Row(location_id=loc_id, time=t) for (loc_id, t) in db.measurements
@@ -124,7 +130,10 @@ class FakeSession:
             ])
         if "INSERT INTO traffic_measurements" in sql:
             for p in params:
-                db.measurements[(p["location_id"], p["time"])] = p
+                key = (p["location_id"], p["time"])
+                if db.measurements.get(key, p).get("source", p["source"]) != p["source"]:
+                    continue  # ON CONFLICT ... WHERE source = EXCLUDED.source
+                db.measurements[key] = p
             return _Result([])
         raise AssertionError(f"beklenmeyen sorgu: {sql[:80]}")
 
@@ -282,3 +291,59 @@ def test_source_diff_table_uses_local_hour_keys():
     assert row["segments"] == "472" and row["hours"] == 3
     assert row["mean_diff"] == pytest.approx(-10.0) and row["mae"] == pytest.approx(10.0)
     assert row["corr"] == pytest.approx(1.0)
+
+
+def _seed(db, loc_id: int, t: datetime, speed: float, source: str = "tkm_segment") -> None:
+    db.measurements[(loc_id, t)] = {"time": t, "location_id": loc_id, "speed": speed, "source": source}
+
+
+async def test_recompute_history_uses_current_mapping_and_is_idempotent():
+    d0, d1 = date(2026, 12, 14), date(2026, 12, 15)
+    loc = MappedLocation(3, "D100_15TEMMUZ_AVRUPA", (442, 443))
+    db = FakeDB([loc], full_hours(d1, [8, 9], [442, 443], speed=70.0))          # d1: 15m'de 2 saat
+    store = FakeStore({d0: full_hours(d0, [8], [442, 443], speed=40.0),
+                       d1: full_hours(d1, [8, 10], [442, 443], speed=10.0)})   # d1 08 15m'den gelir
+    t = lambda d, h: datetime(d.year, d.month, d.day, h, tzinfo=UTC)          # noqa: E731
+    _seed(db, 3, t(d0, 8), 33.0)                       # eski eşlemeden
+    _seed(db, 3, t(d1, 9), 70.0)                       # zaten doğru
+    _seed(db, 3, t(d1, 11), 55.0)                      # yeni segmentlerde karşılığı yok
+    _seed(db, 3, t(d1, 10), 99.0, source="csv_seed")   # seed: dokunulmaz
+    lo, hi = t(d0, 0), t(d1, 0) + (t(d1, 0) - t(d0, 0))
+
+    dry = await lm.recompute_history(db.factory, store, ["D100_15TEMMUZ_AVRUPA"], lo, hi, dry_run=True)
+    assert db.measurements[(3, t(d0, 8))]["speed"] == 33.0
+    assert (dry.changed, dry.unchanged, dry.added) == (1, 1, 1)
+
+    report = await lm.recompute_history(db.factory, store, ["D100_15TEMMUZ_AVRUPA"], lo, hi)
+    assert report.written == {"segment_traffic_15m": 2, "bin_store": 1} and report.days == 2   # d1 10 seed
+    assert (3, t(d1, 10)) not in report.values
+    assert report.values[(3, t(d0, 8))] == (33.0, 40.0)
+    assert report.values[(3, t(d1, 8))] == (None, 70.0)
+    assert report.not_recomputed == [(3, t(d1, 11))]
+    assert db.measurements[(3, t(d0, 8))]["speed"] == 40.0
+    assert db.measurements[(3, t(d1, 11))]["speed"] == 55.0
+    assert db.measurements[(3, t(d1, 10))]["source"] == "csv_seed"
+    assert report.as_dict()["max_abs_delta_kmh"] == 7.0
+
+    again = await lm.recompute_history(db.factory, store, ["D100_15TEMMUZ_AVRUPA"], lo, hi)
+    assert (again.changed, again.added, again.unchanged) == (0, 0, 3)
+    assert db.measurements[(3, t(d1, 10))]["speed"] == 99.0
+
+
+async def test_recompute_history_rejects_unmapped_codes():
+    db = FakeDB(LOCS, bins([]))
+    with pytest.raises(ValueError, match="KUMKAPI"):
+        await lm.recompute_history(
+            db.factory, None, ["FSM_AVRUPA", "KUMKAPI"],
+            datetime(2026, 12, 15, tzinfo=UTC), datetime(2026, 12, 16, tzinfo=UTC),
+        )
+
+
+def test_recompute_day_table_shows_local_hours():
+    from src.scripts.recompute_location_history import day_table
+
+    report = lm.RecomputeReport()
+    report.values[(3, datetime(2026, 12, 9, 21, tzinfo=UTC))] = (75.8, 80.8)      # 10.12 00:00 TR
+    lines = day_table(report, {3: "D100_15TEMMUZ_AVRUPA"}, date(2026, 12, 10))
+    assert lines[0] == "saat (TR) | D100_15TEMMUZ_AVRUPA eski → yeni"
+    assert lines[1] == "00 | 75.8 → 80.8" and lines[2] == "01 | - → -" and len(lines) == 25

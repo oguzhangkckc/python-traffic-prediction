@@ -52,6 +52,7 @@ from src.services.location_worker import (
     enqueue_startup_catchup,
     location_startup_catchup,
     materialize_location_measurements,
+    sync_location_segments,
 )
 from src.services.segment_forecast_worker import aggregate_segment_bins, export_daily_segment_bins
 from src.services.job_heartbeat import mark_worker_started, with_heartbeat
@@ -242,6 +243,16 @@ _JOBS = [
         recover_archive,
         timedelta(hours=3),
         minute=50,
+    ),
+    # ── Lokasyon eşlemesi koruması (Faz 3b, plan 3.3) ─────────────────────────
+    _job(
+        "Segmenti geometriden düşen/24 sa verisiz lokasyonu ±45°, ≤ 200 m içinde yeniden eşler (warning); "
+        "aday yoksa critical. Kartal/Kumkapı gidiş-dönüş takası şüphesi (24 sa ufku MAE).",
+        "Her gün 05:00 (pazartesi 04:00 geometri senkronundan sonra)",
+        sync_location_segments,
+        _DAILY,
+        hour=5,
+        minute=0,
     ),
 ]
 

@@ -47,9 +47,13 @@ src/
     segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins + export_daily_segment_bins
                            #   bağlı (Faz 3a); tahmin/profil/doğrulama job'ları henüz bağlı değil (Faz 6)
     location_measurements.py # TKM 15 dk bin → lokasyon saatlik ölçümü (source='tkm_segment'), eksik saat
-                           #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL)
+                           #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL),
+                           #   recompute_history (eşleme değişince var olan saatleri yeniden yazar)
     location_worker.py     # materialize_location_measurements (:05), backfill_location_measurements (:25),
-                           #   location_startup_catchup (açılışta kuyruğa atılır; on_startup'ı bloklamaz)
+                           #   location_startup_catchup (açılışta kuyruğa atılır; on_startup'ı bloklamaz),
+                           #   sync_location_segments (05:00; eşleme koruması + Kartal/Kumkapı yön takası)
+    location_guard.py      # 3.3 saf kararları: kayıp segment, aday (±45°, ≤ 200 m, 24 sa canlı), takas MAE'si
+    location_mapping.py    # Geometri yardımcıları (haversine, açı, polyline uzaklığı, find_candidates)
     archive_worker.py      # Arşiv job'ları: archive_segment_traffic (:10, önce en yeni saat, başarısızlar
                            #   1→24 sa geri çekilir), cleanup_archived_data (:30, + yerel kopya tutma süresi),
                            #   enforce_retention_backstop (:40, native retention yerine koşullu silme + disk
@@ -83,6 +87,9 @@ src/
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder (CSV saatleri Europe/Istanbul olarak yorumlanır)
     backfill_location_measurements.py # Elle saatlik lokasyon ölçümü doldurma (job'la aynı mantık)
+    recompute_location_history.py     # Eşleme değişince tkm_segment geçmişini yeniden hesaplama (--dry-run,
+                                      #   --show-day); işletim docs/ops.md
+    find_nearest_segments.py          # Lokasyon başına aday segment tablosu (dev DB ya da --api)
     archive/        # Arşiv: pipeline (export/yerel kopya → upload → listelemeden SHA-1 doğrulama),
                     #   scheduling (saat seçimi + geri çekilme), recovery + recover CLI (kurtarma, 'lost'; sha256'sı
                     #   tutmayan yerel kopya: okunup satır sayısı tutuyorsa yeniden hash, değilse _quarantine/),
@@ -94,7 +101,7 @@ config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, Tk
                     #                    SegmentForecast)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0018)
+migrations/         # Alembic migrations (0001→0019)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -189,8 +196,11 @@ python -m src.scripts.archive.recover --dry-run
   (`_ensure_segment_geometry`), ardından lokasyon koordinatları segment orta
   noktalarına hizalanır.
 - Lokasyon ↔ TKM segment eşlemesi DB'de: `traffic_locations.segment_ids` (INTEGER[]),
-  `segment_bearing`, `mapping_updated_at` (migration 0017). Kodda sabit eşleme tablosu yok;
-  /locations ve /comparison bu kolonları okur.
+  `segment_bearing`, `mapping_updated_at` (migration 0017; 12 lokasyonun hepsi 0019'dan beri eşlemeli).
+  Kodda sabit eşleme tablosu yok; /locations ve /comparison bu kolonları okur. Eşlemeyi yalnız
+  migration (guard'lı UPDATE) ya da sync_location_segments değiştirir; değişince geçmiş
+  recompute_location_history ile yeniden hesaplanır.
+- Migration'lar `src` import etmez (tests/unit/test_migrate.py); gereken SQL migration içinde sabit metin.
 - Model özellikleri yerel saatle (Europe/Istanbul) hesaplanır: aware zaman damgaları
   `feature_engineer.local_time` ile çevrilir, naive = yerel kabul edilir. asyncpg naive
   datetime'ı process'in yerel saat dilimiyle timestamptz'ye çevirir; DB'ye naive zaman yazma.
@@ -284,7 +294,8 @@ python -m src.scripts.archive.recover --dry-run
 - [x] Faz 3a — canlı veri: lokasyon eşlemesi DB'de (migration 0017), 15 dk özet + saatlik lokasyon
       ölçümü + kendini tamamlayan backfill job'ları, tahmin-lag dalı kaldırıldı (degraded mod),
       özellikler yerel saatle, predictions_degraded alarmı
-- [ ] Faz 3b — kalan 8 lokasyonun eşlemesi + sync_location_segments (3.3); adım 1 (aday tablosu) hazır
+- [x] Faz 3b — kalan 8 lokasyonun eşlemesi + 15 Temmuz düzeltmesi (migration 0019), 15 Temmuz geçmişinin
+      yeniden hesaplanması (CLI), sync_location_segments (3.3) + Kartal/Kumkapı yön takası alarmı
 - [x] Faz 4a — arşiv kurtarma ('lost' + tek mesaj), head-of-line blocking yok (en yeni saat önce + geri
       çekilme), native retention → koşullu silme (migration 0018), tek rclone komut tabanı, ayrı indirme
       remote'u (BTK), indirme devre kesici, B2 erişim kontrolü, yerel kopya tutma süresi
