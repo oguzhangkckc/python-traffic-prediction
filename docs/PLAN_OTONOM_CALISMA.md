@@ -3099,7 +3099,8 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 4b — Geri yükleme tatbikatı, tablo yedeği, B2 hata sınıfları
-- **Branch / PR:** `faz-4b-arsiv-guvenligi` (`main` @ `0a0495a`'dan; ilk commit `7e5c4d9` yalnız plan Faz 5 notu)
+- **Branch / PR:** `faz-4b-arsiv-guvenligi` (`main` @ `0a0495a`'dan; ilk commit `7e5c4d9` yalnız plan Faz 5 notu) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/12
 - **Kapsam:** plan 4.3'ün auth/kota kalıbı, 4.4, 4.5, 4.6. Kullanıcının 2026-12-18 talimatı plandaki kısa
   tarifin önüne geçer (özellikle kota → critical değil warning).
 - **Yapılanlar:**
