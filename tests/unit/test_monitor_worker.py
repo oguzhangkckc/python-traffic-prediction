@@ -31,6 +31,7 @@ class World:
         self.prediction: datetime | None = NOW - timedelta(minutes=30)
         self.db_size: int | Exception = 2 * 1024**3
         self.archive: ArchiveStats | Exception = ArchiveStats(0, 0, NOW - timedelta(hours=1))
+        self.chunks: tuple[int, datetime | None] = (26, NOW - timedelta(hours=26))
         self.probe_error: dict[str, str | None] = {"upload_error": None, "download_error": None}
         self.probes: list[datetime] = []
         self.previous: list[dict | None] = []
@@ -68,6 +69,9 @@ def world(monkeypatch) -> World:
     async def latest_archived():
         return NOW - timedelta(hours=2)
 
+    async def chunks():
+        return w.chunks
+
     async def probe(archive_settings, latest_hour, now, previous=None):
         w.probes.append(now)
         w.previous.append(previous)
@@ -87,6 +91,7 @@ def world(monkeypatch) -> World:
     monkeypatch.setattr(monitor_worker, "database_size_bytes", db_size)
     monkeypatch.setattr(monitor_worker, "archive_stats", archive)
     monkeypatch.setattr(monitor_worker, "latest_archived_hour", latest_archived)
+    monkeypatch.setattr(monitor_worker, "chunk_stats", chunks)
     monkeypatch.setattr(monitor_worker, "probe_b2_access", probe)
     monkeypatch.setattr(monitor_worker, "disk_used_pct", lambda path: w.disk)
     monkeypatch.setattr(monitor_worker, "secret_env", lambda: w.secrets)
@@ -104,7 +109,7 @@ def world(monkeypatch) -> World:
 
 def _settings(ping_url: str | None = None, archive_enabled: bool = True):
     return SimpleNamespace(
-        archive=SimpleNamespace(enabled=archive_enabled),
+        archive=SimpleNamespace(enabled=archive_enabled, retention_hours=24),
         monitor=SimpleNamespace(enabled=True, disk_path="/var/lib/traffic-archive", healthcheck_ping_url=ping_url),
         notify=NotifySettings.model_construct(warning_repeat_hours=6, critical_repeat_hours=1),
         tkm=SimpleNamespace(segment_collect_interval_minutes=5),
@@ -132,6 +137,8 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert status["data_latest_at"] == world.latest.isoformat()
     assert status["archive_backlog_hours"] == 1.0
     assert status["archive_recovery_pending"] == 0 and status["archive_lost_hours"] == 0
+    assert status["segment_traffic_chunks"] == 26
+    assert status["segment_traffic_oldest_chunk"] == (NOW - timedelta(hours=26)).isoformat()
     assert status["b2_access"] == {
         "checked_at": NOW.isoformat(), "upload_ok": True, "download_ok": True, "upload_kind": None,
         "download_kind": None, "download_closed_until": None, "download_closed_reason": None,
@@ -140,6 +147,16 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
     assert status["disk_used_pct"] == 40.0
     assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
+
+
+async def test_chunk_backlog_warns_and_reports_oldest_chunk(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.chunks = (332, NOW - timedelta(days=9))
+    await _run(fake_redis, notifier)
+    assert len(notifier.sent) == 1 and "segment_traffic'te eski chunk birikiyor" in notifier.sent[0]
+    assert "332 chunk" in notifier.sent[0]
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["segment_traffic_chunks"] == 332
 
 
 async def test_unmapped_location_is_listed_but_does_not_alarm(world, fake_redis, notifier):

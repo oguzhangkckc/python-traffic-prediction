@@ -42,12 +42,13 @@ class BackstopReport:
     emergency_exported: list[datetime] = field(default_factory=list)
     emergency_lost: list[datetime] = field(default_factory=list)
     disk_pct: float | None = None
+    drop_error: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "deleted": len(self.deleted), "blocked": len(self.blocked), "emergency": self.emergency,
             "emergency_exported": len(self.emergency_exported), "emergency_lost": len(self.emergency_lost),
-            "disk_pct": self.disk_pct,
+            "disk_pct": self.disk_pct, "drop_error": self.drop_error,
         }
 
 
@@ -153,6 +154,7 @@ async def run_backstop(
             except Exception as exc:
                 await session.rollback()
                 logger.warning("backstop: drop_chunks(%s) başarısız — %s", (hour + HOUR).isoformat(), exc)
+                report.drop_error = f"{type(exc).__name__}: {exc}"
         report.deleted.append(hour)
         pct = disk_pct()
     gone = set(report.deleted)

@@ -30,6 +30,7 @@ from src.services.monitor_checks import (
     check_archive,
     check_b2_access,
     check_calendar_package,
+    check_chunk_backlog,
     check_data_freshness,
     check_disk,
     check_job_heartbeat,
@@ -134,6 +135,22 @@ async def location_data_latest(now: datetime) -> list[tuple[str, bool, datetime 
 
 async def database_size_bytes() -> int | None:
     return await _scalar("SELECT pg_database_size(current_database())")
+
+
+_CHUNK_STATS_SQL = text("""
+    SELECT count(*) AS n, min(range_start) AS oldest
+    FROM timescaledb_information.chunks
+    WHERE hypertable_name = :table
+""")
+
+
+async def chunk_stats() -> tuple[int, datetime | None]:
+    """segment_traffic hypertable'ının chunk sayısı ve en eski chunk başlangıcı."""
+    from src.infrastructure.database.connection import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        row = (await session.execute(_CHUNK_STATS_SQL, {"table": ARCHIVE_TABLE})).one()
+    return int(row.n), row.oldest
 
 
 async def archive_stats(now: datetime) -> ArchiveStats:
@@ -364,6 +381,14 @@ async def run_checks(
         status["archive_recovery_pending"] = stats.recovery_pending
         status["archive_lost_hours"] = stats.lost_count
 
+    async def chunks() -> None:
+        if not settings.archive.enabled:
+            return
+        count, oldest = await chunk_stats()
+        results.append(check_chunk_backlog(oldest, count, settings.archive.retention_hours, now))
+        status["segment_traffic_chunks"] = count
+        status["segment_traffic_oldest_chunk"] = oldest.isoformat() if oldest else None
+
     async def b2_access() -> None:
         from src.services.b2_download_breaker import DownloadBreaker
 
@@ -444,6 +469,7 @@ async def run_checks(
     await guarded("tkm", tkm)
     await guarded("jobs", heartbeats)
     await guarded("archive", archive)
+    await guarded("chunks", chunks)
     await guarded("b2_access", b2_access)
     await guarded("restore_drill", restore_drill)
     await guarded("disk", disk)

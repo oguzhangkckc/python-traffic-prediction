@@ -164,6 +164,107 @@ async def test_emergency_stops_when_disk_is_below_threshold(retention):
 
 # ── job: alarm akışı ──────────────────────────────────────────────────────────
 
+class _NoSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def commit(self):
+        pass
+
+
+async def test_cleanup_job_returns_false_and_alarms_when_drop_chunks_fails(
+        fake_redis, notifier, monkeypatch, tmp_path):
+    from src.infrastructure.notify.alerts import AlertManager
+    from src.scripts.archive import cleanup
+    from src.scripts.archive import state as arc_state
+    from src.services import archive_worker
+
+    settings = SimpleNamespace(
+        archive=ArchiveSettings(_env_file=None, local_dir=tmp_path, retention_hours=24),
+        monitor=SimpleNamespace(disk_path=str(tmp_path)),
+    )
+    alerts = AlertManager(fake_redis, notifier, clock=lambda: NOW)
+    hours = [h(12, 15, 5), h(12, 15, 6)]
+    drops: list[datetime] = []
+    row_deletes: list[datetime] = []
+    cleaned: list[datetime] = []
+
+    async def fake_drop(session, table, older_than):
+        drops.append(older_than)
+        if len(drops) == 1:
+            raise RuntimeError('PostgresSyntaxError: syntax error at or near ":"')
+        return 2
+
+    async def fake_delete(session, table, hour):
+        row_deletes.append(hour)
+        return 3
+
+    async def fake_mark_cleaned(session, table, hour):
+        cleaned.append(hour)
+
+    async def verified(session, table, before):
+        return hours
+
+    async def boundary(session, table, before):
+        return None
+
+    async def fake_prune(*args):
+        return SimpleNamespace(expired=0, early=0, as_dict=dict)
+
+    async def fake_alerts(_settings):
+        return fake_redis, alerts
+
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    monkeypatch.setattr("src.infrastructure.database.connection.AsyncSessionLocal", _NoSession)
+    monkeypatch.setattr(arc_state, "list_verified_unclean", verified)
+    monkeypatch.setattr(arc_state, "oldest_unarchived_hour", boundary)
+    monkeypatch.setattr(arc_state, "mark_cleaned", fake_mark_cleaned)
+    monkeypatch.setattr(cleanup, "drop_chunks_before", fake_drop)
+    monkeypatch.setattr(cleanup, "delete_archived_rows", fake_delete)
+    monkeypatch.setattr("src.scripts.archive.local_copies.prune_local_copies", fake_prune)
+    monkeypatch.setattr(archive_worker, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(archive_worker, "_alerts", fake_alerts)
+
+    # drop kırık: satırlar yine silinir ama job başarısız sayılır ve warning gider
+    assert await archive_worker.cleanup_archived_data({}) is False
+    assert row_deletes == hours and drops == [h(12, 15, 7)]
+    assert len(notifier.sent) == 1 and "WARNING" in notifier.sent[0]
+    assert "drop_chunks başarısız; disk geri kazanılmıyor" in notifier.sent[0]
+    assert "syntax error" in notifier.sent[0]
+
+    assert await archive_worker.cleanup_archived_data({}) is True
+    assert cleaned == hours and len(drops) == 2
+    assert notifier.sent[1].startswith("✅ Düzeldi: drop_chunks başarısız; disk geri kazanılmıyor")
+
+
+async def test_backstop_job_alarms_when_emergency_drop_chunks_fails(fake_redis, notifier, monkeypatch, tmp_path):
+    from src.infrastructure.notify.alerts import AlertManager
+    from src.services import archive_worker
+
+    settings = SimpleNamespace(
+        archive=ArchiveSettings(_env_file=None, local_dir=tmp_path, backstop_days=10, emergency_disk_pct=90.0),
+        monitor=SimpleNamespace(disk_path=str(tmp_path)),
+    )
+    alerts = AlertManager(fake_redis, notifier, clock=lambda: NOW)
+
+    async def fake_alerts(_settings):
+        return fake_redis, alerts
+
+    async def fake_run(*args):
+        return backstop.BackstopReport(deleted=[X], emergency=True, emergency_exported=[X], disk_pct=95.0,
+                                       drop_error="ProgrammingError: syntax error")
+
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    monkeypatch.setattr("src.scripts.archive.backstop.run_backstop", fake_run)
+    monkeypatch.setattr(archive_worker, "_alerts", fake_alerts)
+
+    report = await archive_worker.enforce_retention_backstop({})
+    assert report["drop_error"] == "ProgrammingError: syntax error"
+    assert any("drop_chunks başarısız; disk geri kazanılmıyor" in m for m in notifier.sent)
+
 async def test_backstop_job_fires_and_resolves_blocked_alarm(fake_redis, notifier, monkeypatch, tmp_path):
     from src.infrastructure.notify.alerts import AlertManager
     from src.services import archive_worker

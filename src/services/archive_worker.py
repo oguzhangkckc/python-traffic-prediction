@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,8 @@ TABLE = "segment_traffic"
 HOUR = timedelta(hours=1)
 RECOVERY_DRY_RUN_KEY = "archive:recovery:dry_run_at"
 BACKSTOP_ALERT_KEY = "archive_backstop_blocked"
+DROP_CHUNKS_ALERT_KEY = "archive_drop_chunks"
+DROP_CHUNKS_ALERT_TITLE = "drop_chunks başarısız; disk geri kazanılmıyor"
 
 
 def _utcnow() -> datetime:
@@ -174,11 +177,14 @@ async def archive_segment_traffic(ctx: dict) -> bool | None:
 async def cleanup_archived_data(ctx: dict) -> bool | None:
     """status='verified' olan ve retention süresi dolmuş saatleri DB'den temizler.
 
-    Temizlenemeyen saat kalırsa False döner.
+    Temizlenemeyen saat kalırsa ya da drop_chunks başarısızsa False döner.
 
     Önce drop_chunks ile toplu fiziksel silme dener (anında disk alanı açar).
     Arşivlenmemiş saatlerden oluşan boşluklar varsa o saatler için satır DELETE'e
-    düşülür — böylece yarım arşivlenmiş veri asla kaybolmaz.
+    düşülür — böylece yarım arşivlenmiş veri asla kaybolmaz. drop_chunks hatasında da
+    satırlar silinir ama chunk dosyaları kalır (1 saatlik chunk'a yeni veri gelmez, alan
+    geri dönmez): warning alarm (archive_drop_chunks); ilk başarılı drop'ta düzelir ve
+    biriken boş chunk'lar da düşer.
     """
     from config.settings import get_settings
     from src.infrastructure.database.connection import AsyncSessionLocal
@@ -198,7 +204,10 @@ async def cleanup_archived_data(ctx: dict) -> bool | None:
         # Bu saatten önce biten tüm chunk'lar güvenle kaldırılabilir.
         safe_boundary = await arc_state.oldest_unarchived_hour(session, TABLE, before)
 
-    ok = await _clean_db_hours(hours, safe_boundary) if hours else True
+    outcome = await _clean_db_hours(hours, safe_boundary) if hours else CleanOutcome()
+    if outcome.drop_attempted:
+        await _report_drop_chunks(settings, outcome.drop_error)
+    ok = outcome.rows_ok and outcome.drop_error is None
 
     try:
         pruned = await prune_local_copies(AsyncSessionLocal, settings.archive, now, _disk_pct_fn(settings))
@@ -210,7 +219,31 @@ async def cleanup_archived_data(ctx: dict) -> bool | None:
     return ok
 
 
-async def _clean_db_hours(hours: list[datetime], safe_boundary: datetime | None) -> bool:
+@dataclass
+class CleanOutcome:
+    rows_ok: bool = True
+    drop_attempted: bool = False
+    drop_error: str | None = None
+
+
+async def _report_drop_chunks(settings, error: str | None) -> None:
+    from src.infrastructure.notify import Level
+
+    try:
+        _, alerts = await _alerts(settings)
+        if error is None:
+            await alerts.resolve(DROP_CHUNKS_ALERT_KEY)
+        else:
+            await alerts.fire(
+                DROP_CHUNKS_ALERT_KEY, Level.WARNING, DROP_CHUNKS_ALERT_TITLE,
+                "cleanup_archived_data satırları DELETE ile siliyor ama segment_traffic chunk'ları kalıyor; "
+                f"DB dosyası küçülmüyor. Hata: {error[:300]}",
+            )
+    except Exception as exc:
+        logger.warning("cleanup_archived_data: drop_chunks alarmı gönderilemedi: %s", type(exc).__name__)
+
+
+async def _clean_db_hours(hours: list[datetime], safe_boundary: datetime | None) -> CleanOutcome:
     from src.infrastructure.database.connection import AsyncSessionLocal
     from src.scripts.archive import state as arc_state
     from src.scripts.archive.cleanup import delete_archived_rows, drop_chunks_before
@@ -226,6 +259,7 @@ async def _clean_db_hours(hours: list[datetime], safe_boundary: datetime | None)
         drop_hours = hours
         fallback_hours = []
 
+    outcome = CleanOutcome(drop_attempted=bool(drop_hours))
     # ── Toplu drop_chunks (TimescaleDB chunk fiziksel silme) ─────────────────
     if drop_hours:
         older_than = max(drop_hours) + timedelta(hours=1)
@@ -248,6 +282,7 @@ async def _clean_db_hours(hours: list[datetime], safe_boundary: datetime | None)
                 "satır DELETE'e geçiliyor",
                 exc,
             )
+            outcome.drop_error = f"{type(exc).__name__}: {exc}"
             # drop_chunks hatası durumunda tüm saatler için satır DELETE yap
             fallback_hours = hours
 
@@ -268,7 +303,8 @@ async def _clean_db_hours(hours: list[datetime], safe_boundary: datetime | None)
             logger.error(
                 "cleanup_archived_data: %s temizlenemedi — %s", hour.isoformat(), exc
             )
-    return failed == 0
+    outcome.rows_ok = failed == 0
+    return outcome
 
 
 async def enforce_retention_backstop(ctx: dict) -> dict | bool | None:
@@ -311,6 +347,13 @@ async def enforce_retention_backstop(ctx: dict) -> dict | bool | None:
             f"Disk %{report.disk_pct:.1f} > %{settings.archive.emergency_disk_pct:.0f}; "
             f"{len(report.deleted)} saat silindi ({len(report.emergency_exported)} tanesi önce yerel "
             "parquet'e alındı; recover_archive B2'ye yükleyecek).",
+        )
+    if report.drop_error:
+        # Çözülmesi cleanup_archived_data'nın bir sonraki başarılı drop'una kalır
+        await alerts.fire(
+            DROP_CHUNKS_ALERT_KEY, Level.WARNING, DROP_CHUNKS_ALERT_TITLE,
+            "Disk acil durum yolu satırları sildi ama chunk'ları düşüremedi; disk boşalmıyor. "
+            f"Hata: {report.drop_error[:300]}",
         )
     logger.info("enforce_retention_backstop: %s", report.as_dict())
     return report.as_dict()

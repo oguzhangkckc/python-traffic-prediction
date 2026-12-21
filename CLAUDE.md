@@ -83,7 +83,8 @@ src/
     location_guard.py      # 3.3 saf kararları: kayıp segment, aday (±45°, ≤ 200 m, 24 sa canlı), takas MAE'si
     location_mapping.py    # Geometri yardımcıları (haversine, açı, polyline uzaklığı, find_candidates)
     archive_worker.py      # Arşiv job'ları: archive_segment_traffic (:10, önce en yeni saat, başarısızlar
-                           #   1→24 sa geri çekilir), cleanup_archived_data (:30, + yerel kopya tutma süresi),
+                           #   1→24 sa geri çekilir), cleanup_archived_data (:30, drop_chunks; başarısızsa satır
+                           #   DELETE + job False + archive_drop_chunks warning; + yerel kopya tutma süresi),
                            #   enforce_retention_backstop (:40, native retention yerine koşullu silme + disk
                            #   acil durumu), recover_archive (:50, ilk tur dry-run), daily manifest,
                            #   backup_schema_metadata (Pazar 03:00, tablo yedeği), restore_drill (her gün 04:00;
@@ -97,7 +98,8 @@ src/
     monitor_worker.py      # monitor_system (5 dk) + daily_summary (06:00 UTC) job'ları, health durumu
     monitor_checks.py      # Alarm eşikleri (saf fonksiyonlar): data_stale, tkm_*, job_stale, archive_*
                            #   (backlog yalnız DB'de verisi olan saatlerden; lost hiçbir kontrole girmez),
-                           #   archive_recovery_pending, b2_access (6 sa'de bir; yetki critical, kota warning →
+                           #   archive_recovery_pending, archive_chunks (en eski chunk > retention + 48 sa),
+                           #   b2_access (6 sa'de bir; yetki critical, kota warning →
                            #   2 sıfırlamada critical, ağ warning), restore_drill_stale (8 gün), disk,
                            #   predictions_stale, predictions_degraded, secret_expiry, calendar_package
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
@@ -251,6 +253,8 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   migration (guard'lı UPDATE) ya da sync_location_segments değiştirir; değişince geçmiş
   recompute_location_history ile yeniden hesaplanır.
 - Migration'lar `src` import etmez (tests/unit/test_migrate.py); gereken SQL migration içinde sabit metin.
+- `text()` SQL'inde `:ad::tip` yazma: SQLAlchemy ardından `:` gelen adı bind saymaz, sorgu Postgres'e ham gider
+  (drop_chunks 2026-05 → 2026-12 bu yüzden kırıktı). `CAST(:ad AS tip)`; tests/unit/test_sql_text_binds.py yakalar.
 - Model özellikleri yerel saatle (Europe/Istanbul) hesaplanır: aware zaman damgaları
   `feature_engineer.local_time` ile çevrilir, naive = yerel kabul edilir. asyncpg naive
   datetime'ı process'in yerel saat dilimiyle timestamptz'ye çevirir; DB'ye naive zaman yazma.

@@ -156,3 +156,119 @@ async def test_archive_backstop_recovery_and_lost_against_real_schema(db, tmp_pa
 
     stats = await monitor_worker.archive_stats(now)
     assert (stats.recovery_pending, stats.lost_count, stats.oldest_unarchived) == (0, 1, recent)
+
+
+# ── drop_chunks: chunk'lar gerçekten düşer (2026-12-21 Pi: ':table::regclass' sözdizimi hatası) ──
+
+HOUR = timedelta(hours=1)
+# Dev verisinin chunk'larıyla çakışmayan, saat saat yürünen yardımcılar için de kısa bir aralık
+BASE = datetime(2001, 2, 3, 0, tzinfo=timezone.utc)
+
+
+async def _hourly_chunks(conn) -> None:
+    await conn.execute(text("SELECT set_chunk_time_interval('segment_traffic', INTERVAL '1 hour')"))
+
+
+async def _chunks(conn, lo: datetime, hi: datetime) -> int:
+    return (await conn.execute(
+        text("SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'segment_traffic' "
+             "AND range_start >= :lo AND range_start < :hi"),
+        {"lo": lo, "hi": hi},
+    )).scalar_one()
+
+
+async def _set_status(factory, hour: datetime, status: str) -> None:
+    async with factory() as session:
+        await arc_state.get_or_create_pending(session, TABLE, hour)
+        await arc_state.mark_exported(session, TABLE, hour, row_count=3, file_size_bytes=1, sha256="0" * 64)
+        await arc_state.mark_uploaded(session, TABLE, hour, f"b2://test/{hour:%Y%m%d%H}")
+        await arc_state.mark_verified(session, TABLE, hour)
+        if status == "cleaned":
+            await arc_state.mark_cleaned(session, TABLE, hour)
+        await session.commit()
+
+
+async def test_clean_db_hours_drops_hourly_chunks_up_to_first_unarchived_hour(db):
+    from src.services import archive_worker
+
+    await _hourly_chunks(db.conn)
+    hours = [BASE + i * HOUR for i in range(4)]
+    for hour in hours:
+        await _insert_hour(db.conn, hour)
+    for hour in hours[:3]:
+        await _set_status(db.factory, hour, "verified")
+    end = hours[-1] + HOUR
+    async with db.factory() as session:
+        pending = await arc_state.list_verified_unclean(session, TABLE, end)
+        boundary = await arc_state.oldest_unarchived_hour(session, TABLE, end)
+    assert pending == hours[:3] and boundary == hours[3]
+    assert await _chunks(db.conn, BASE, end) == 4
+
+    outcome = await archive_worker._clean_db_hours(pending, boundary)
+    assert outcome.rows_ok and outcome.drop_attempted and outcome.drop_error is None
+    assert await _chunks(db.conn, BASE, end) == 1                     # arşivlenmemiş saatin chunk'ı kalır
+    assert [await _rows(db.conn, hour) for hour in hours] == [0, 0, 0, 3]
+    assert [await _status(db.factory, hour) for hour in hours] == ["cleaned"] * 3 + [None]
+
+
+async def test_empty_chunks_left_by_row_deletes_drop_on_first_successful_cleanup(db, tmp_path, monkeypatch):
+    from src.scripts.archive.cleanup import delete_archived_rows
+    from src.services import archive_worker
+
+    await _hourly_chunks(db.conn)
+    hours = [BASE + i * HOUR for i in range(5)]
+    for hour in hours:
+        await _insert_hour(db.conn, hour)
+    # drop_chunks kırıkken geçen turlar: satırlar DELETE ile silindi, saatler cleaned, chunk dosyaları kaldı
+    for hour in hours[:3]:
+        await _set_status(db.factory, hour, "verified")
+        async with db.factory() as session:
+            await delete_archived_rows(session, TABLE, hour)
+            await session.commit()
+    await _set_status(db.factory, hours[3], "verified")
+    end = hours[-1] + HOUR
+    assert await _chunks(db.conn, BASE, end) == 5
+    assert [await _rows(db.conn, hour) for hour in hours] == [0, 0, 0, 3, 3]
+
+    settings = SimpleNamespace(
+        archive=ArchiveSettings(_env_file=None, local_dir=tmp_path / "exports", retention_hours=1),
+        monitor=SimpleNamespace(disk_path=str(tmp_path)),
+    )
+    reported: list[str | None] = []
+
+    async def record(_settings, error):
+        reported.append(error)
+
+    monkeypatch.setattr("config.settings.get_settings", lambda: settings)
+    monkeypatch.setattr(archive_worker, "_utcnow", lambda: end + HOUR)    # retention sınırı = end
+    monkeypatch.setattr(archive_worker, "_report_drop_chunks", record)
+
+    assert await archive_worker.cleanup_archived_data({}) is True
+    assert reported == [None]                                          # alarm (varsa) düzelir
+    assert await _chunks(db.conn, BASE, end) == 1                     # yalnız arşivlenmemiş hours[4]
+    assert await _rows(db.conn, hours[4]) == 3 and await _status(db.factory, hours[3]) == "cleaned"
+
+    count, oldest = await monitor_worker.chunk_stats()
+    assert count >= 1 and oldest == hours[4]
+
+
+async def test_backstop_emergency_drops_chunks_of_deleted_hours(db, tmp_path):
+    await _hourly_chunks(db.conn)
+    hours = [BASE + i * HOUR for i in range(4)]
+    for hour in hours:
+        await _insert_hour(db.conn, hour)
+    for hour in hours[:3]:
+        await _set_status(db.factory, hour, "verified")
+    end = hours[-1] + HOUR
+    assert await _chunks(db.conn, BASE, end) == 4
+
+    # Saatler backstop süresinden genç: normal yol dokunmaz; disk %95 → acil durum en eskiden satır + chunk siler.
+    # Export'lu dal (arşivlenmemiş saat) burada denenmez: export'un sunucu tarafı cursor'ı transaction bitene dek
+    # açık kalır, testin tek dış transaction'ında drop_chunks'ı bloklar (canlıda commit cursor'ı kapatır).
+    disk = iter([95.0, 95.0, 95.0, 89.0])
+    report = await run_backstop(db.factory, _settings(tmp_path), end, lambda: next(disk))
+    assert report.emergency and report.drop_error is None
+    assert report.deleted == hours[:3] and report.emergency_exported == [] and report.blocked == []
+    assert await _chunks(db.conn, BASE, end) == 1                     # disk inince durdu, hours[3] kaldı
+    assert [await _rows(db.conn, hour) for hour in hours] == [0, 0, 0, 3]
+    assert [await _status(db.factory, hour) for hour in hours[:3]] == ["cleaned"] * 3

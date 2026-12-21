@@ -190,6 +190,25 @@ def check_archive(stats: ArchiveStats, now: datetime) -> list[CheckResult]:
     return results
 
 
+CHUNK_BACKLOG_GRACE = timedelta(hours=48)
+
+
+def check_chunk_backlog(oldest_start: datetime | None, count: int, retention_hours: int,
+                        now: datetime) -> CheckResult:
+    """Satırlar silinse de chunk düşmüyorsa (drop_chunks kırık) DB dosyası büyür: en eski chunk'ın yaşı."""
+    title = "segment_traffic'te eski chunk birikiyor"
+    if oldest_start is None or oldest_start >= now - timedelta(hours=retention_hours) - CHUNK_BACKLOG_GRACE:
+        return _ok("archive_chunks", title)
+    age_h = (now - oldest_start).total_seconds() / 3600
+    return CheckResult(
+        "archive_chunks", Level.WARNING, title,
+        f"En eski chunk {istanbul_time(oldest_start)} ({age_h:.0f} saat önce), toplam {count} chunk; sınır "
+        f"ARCHIVE_RETENTION_HOURS ({retention_hours}) + 48 sa. Chunk düşmeyince disk geri kazanılmaz: "
+        "cleanup_archived_data logunda drop_chunks hatasına ve archive_drop_chunks alarmına bak. Arşiv geride "
+        "kalıyorsa (archive_backlog) sebep o olabilir.",
+    )
+
+
 def check_b2_access(probe: Mapping[str, Any] | None, now: datetime | None = None) -> CheckResult:
     """B2 erişim kontrolünün (6 saatte bir) son sonucu: yükleme remote'unda listeleme ve indirme
     remote'undan küçük bir dosya. Hata sınıfı (rclone.classify_*) mesajı ve seviyeyi belirler:
