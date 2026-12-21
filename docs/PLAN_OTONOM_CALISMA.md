@@ -3691,7 +3691,8 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 6a — Segment tahmini canlı (Redis + API)
-- **Branch / PR:** `faz-6a-segment-tahmin` (`main` @ `64dca16`'dan) · __PR_LINK__
+- **Branch / PR:** `faz-6a-segment-tahmin` (`main` @ `64dca16`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/18
 - **Kapsam:**
   - Plan maddeleri 6.1, 6.2, 6.3, 6.4 ve 6.7; frontend (6.5) ve aylık trainer (6.6) yok.
   - Faz 5/5b'den taşınan 9 şart (kullanıcının 2026-12-21 talimatı).
