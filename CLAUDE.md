@@ -116,7 +116,8 @@ src/
                            #   predictions_stale, predictions_degraded, secret_expiry, calendar_package,
                            #   segfc_model (segment artefaktı yok), redis_memory (used_memory > %70 maxmemory
                            #   warning, > %85 critical), redis_eviction (INFO stats evicted_keys önceki turdan
-                           #   büyük → critical; taban monitor:redis_evicted_keys, TTL'siz ki LRU atamasın)
+                           #   büyük → critical; taban monitor:redis_evicted_keys, TTL'siz ki LRU atamasın),
+                           #   segfc_trainer (son başarılı aylık trainer > 35 gün; hiç yoksa artefaktın created_at'i)
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
@@ -129,11 +130,17 @@ src/
                      #  booster'lar ilk kullanımda yüklenir (baseline sunulan ufkun modeli belleğe girmez)
                      # Sınıf eşikleri (hız / serbest akış oranı) booster'dan ayrı, eğitimden sonra oturtulur:
                      #  K eşik → 1..K+1 sınıf; meta.json "classes" üretilebilen sınıflar, makro-F1 yalnız onlarda.
-                     #  Mevcut artefakt 3 eşik (1–4); TKM 5'i için train --n-classes 5 (yeniden eğitim gerekmez)
+                     #  Varsayılan 5 sınıf (4 eşik; Faz 6c); 3 eşikli eski düzen train --n-classes 4
                      # Yoğun (jam_*) = gerçek sınıf ≥ evaluate.JAM_MIN_CLASS = 4 (2026-12-21'e kadar ≥ 3; kolon adları
                      #  aynı, migration yok, docs/ops.md); meta.json jam_min_class, yoksa format_report ≥ 3 yazar
                      # ingest.aggregate_files: saat dosyası başına bir DuckDB sorgusu, Arrow'da birleşir (tam gün tek
                      #  sorguda Pi'de OOM veriyordu); threads ≤ 2, preserve_insertion_order=false, taşma spill_dir'e
+                     # trainer.py (Faz 6c): aylık tur — MemAvailable < 3,5 GiB → atla + warning; son 120 gün, n_classes 5,
+                     #  make_latest=False; backtest test örnekleri backtest_samples.parquet; evaluate_artifact şampiyonu
+                     #  yalnız data_end'i sonrası aynı örneklerde ölçer (< 6 gün → karar yok), sunulan MAE ortalaması
+                     #  ≥ %2 iyiyse activate + B2; rapor report.md + Redis segfc:trainer:last (120 gün TTL) +
+                     #  trainer_last.json. Bellek: FeatureContext anomaliyi (R − profil) saklamaz, gerektiği yerde
+                     #  hesaplar; eşik/profil/istatistik satır parçalarıyla (120 gün × 14K segment 3 GB'a sığsın)
   infrastructure/   # Infrastructure concerns
     database/connection.py # SQLAlchemy async engine + session factory
     database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB,
@@ -253,6 +260,9 @@ python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp
 # Gerçek veri: ingest-b2 (indirme remote'undan gün gün; --threads/--memory-limit), export-geometry, predict
 # Bin deposunun gün/saat/satır durumu (eksik saatli günler işaretli): store-status --store <dir> [--incomplete]
 # Artefakt: verify-artifact --version <v> (manifest), activate --version <v> (doğrularsa LATEST); Pi'ye kopyalama docs/ops.md
+# Aylık trainer (prod: compose --profile train run --rm trainer, systemd timer deploy/systemd/; docs/ops.md "Aylık trainer")
+python -m src.segment_forecast.cli trainer --no-backup
+python -m src.segment_forecast.cli evaluate-artifact --version <aday> [--promote]
 
 # Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run; ARCHIVE_RECOVERY_ENABLED=false iken de çalışır)
 python -m src.scripts.archive.recover --dry-run
@@ -314,6 +324,9 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   volume altına sabitler (/var/lib/traffic-archive/segment_forecast/models, …/segment_bins, …/segment_geometry.json)
 - PREDICTION_MAX_DATA_AGE_HOURS=3 (bundan eski gerçek ölçümle tahmin degraded)
 - LOCATION_GUARD_MIN_COVERAGE=0.80, LOCATION_GUARD_MAX_REMAPS=3 (sync_location_segments; .env.example)
+- SEGFC_TRAINER_* (aylık segment trainer: gün, örnek sayısı, bellek kapısı, karar eşikleri; .env.example). compose
+  `trainer` servisi `profiles: [train]` (`up` başlatmaz), mem_limit 3g, oom_score_adj 1000; konteyner sınırlarının
+  toplamı RAM'i aştığı için tur başlamadan MemAvailable'a bakar (docs/ops.md "Bellek bütçesi")
 - RETRAIN_* (yeniden eğitim; .env.example). MODELS_DIR: prod'da compose sabitler
   (/var/lib/traffic-archive/models, api'de salt okunur); retrain imajdaki models_saved/'e yazmayı reddeder.
   Registry boşsa tahmin imajdaki 1.0.0 modeline düşer; ilk retrain 12 modeli 1.0.0 / detector-2025 kaydeder
@@ -433,7 +446,11 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - [x] Faz 6b2 — sınıf etiketleri ve paleti İBB canlı haritasının eşlemesi (congestion.js tek kaynak, popup çubuğu
       sınıf / 5), yoğun = sınıf ≥ 4 (backtest raporu, canlı jam_*, /metrics jam_min_class), lokasyon tahminleri 5 sınıf
       (free_flow_kmh + bin deposundan oran sınırları), PredictionPanel aynı kaynağa bağlı
-- [ ] Faz 6c (aylık trainer), Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
+- [x] Faz 6c — aylık segment trainer: compose trainer servisi (profiles train, 3g, oom_score_adj 1000) + systemd timer
+      (ayın 2–8'i Salı–Cumartesi 01:30 UTC, --once-per-month), bellek kapısı, 120 gün / 5 sınıf, evaluate-artifact
+      (şampiyon yalnız train_to sonrası, < 6 gün karar yok, %2 terfi kuralı) + activate + B2, segfc:trainer:last,
+      monitor segfc_trainer; 120 günün 3 GB'a sığması için özellik/eşik/profil bellek düzeltmeleri (çıktı aynı)
+- [ ] Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

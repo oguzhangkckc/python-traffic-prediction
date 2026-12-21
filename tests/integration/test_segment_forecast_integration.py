@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -266,3 +266,26 @@ async def test_segment_forecast_jobs_end_to_end(env, db, redis_client, monkeypat
     ttls = {k: await redis_client.ttl(k) for k in keys}
     assert keys and all(t > 0 for t in ttls.values()), ttls
     assert len([k for k in keys if k.startswith("segfc:run:")]) == 3
+
+
+async def test_trainer_round_writes_ttl_state_to_real_redis(env, redis_client, monkeypatch):
+    """Faz 6c: şampiyonun eğitim sonrası verisi yokken trainer karar vermez; durum gerçek Redis'e TTL'li yazılır."""
+    from src.segment_forecast import trainer as tr
+    from src.services.monitor_checks import check_segment_trainer
+
+    monkeypatch.setattr(tr, "mem_available_gib", lambda: 6.0)
+    opts = tr.options_from_settings(env.settings.segment_forecast)
+    opts.days, opts.threads, opts.version = 40, 2, "t2"
+    opts.train_overrides = dict(horizons_min=[15, 60], test_days=3, val_days=3, max_train_rows=20_000,
+                                learning_rate=0.2, num_leaves=15, max_rounds=40, early_stopping=10, refit=False)
+    now = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
+    state = await tr.run_trainer(env.settings, opts, redis=redis_client, now=now)
+
+    assert state["status"] == "tamam" and state["evaluation"]["decision"] == tr.DECISION_NONE
+    assert state["evaluation"]["champion"] == "t1" and (env.root / "LATEST").read_text().strip() == "t1"
+    ttl = await redis_client.ttl(tr.REDIS_KEY)
+    assert 0 < ttl <= int(tr.REDIS_TTL.total_seconds())
+    saved = await tr.read_state(redis_client, env.root)
+    assert saved["last_ok_at"] == now.isoformat() and saved["version"] == "t2"
+    ref, source = tr.last_ok_reference(saved, None)
+    assert check_segment_trainer(True, ref, source, now + timedelta(days=36), timedelta(days=35)).level is not None

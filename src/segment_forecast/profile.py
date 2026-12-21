@@ -78,16 +78,37 @@ def fit_class_thresholds(
     min_valid: int = 40,
     seed: int = 0,
     n_classes: int = 4,
+    chunk_rows: int = 1000,
 ) -> np.ndarray:
-    """Segment başına oran eşikleri (S, n_classes − 1): sınıf>k  ⇔  oran < θk  (k=1..n_classes−1)."""
+    """Segment başına oran eşikleri (S, n_classes − 1): sınıf>k  ⇔  oran < θk  (k=1..n_classes−1).
+    Segmentler chunk_rows'luk parçalarla (14K segment × 4000 örnekte tek parça ~3,5 GB geçici bellek)."""
     if not 2 <= n_classes <= MAX_CLASSES:
         raise ValueError(f"n_classes 2..{MAX_CLASSES} olmalı: {n_classes}")
     K = n_classes - 1
     S, T = ratio.shape
     rng = np.random.default_rng(seed)
     cols = np.sort(rng.choice(T, size=min(max_samples, T), replace=False)) if T else np.array([], int)
-    r = ratio[:, cols].astype(np.float32)
-    c = cc[:, cols].astype(np.int16)
+    thr = np.full((S, K), np.nan, dtype=np.float32)
+    for r0 in range(0, S, chunk_rows):
+        r1 = min(S, r0 + chunk_rows)
+        thr[r0:r1] = _row_thresholds(ratio[r0:r1][:, cols], cc[r0:r1][:, cols], K, min_valid)
+
+    glob = DEFAULT_THRESHOLDS[:K].copy()
+    for k in range(K):
+        col = thr[:, k]
+        fin = np.isfinite(col)
+        if fin.sum() >= 5:
+            glob[k] = float(np.median(col[fin]))
+    thr = np.where(np.isfinite(thr), thr, glob[None, :])
+    for k in range(1, K):
+        thr[:, k] = np.minimum(thr[:, k], thr[:, k - 1])
+    return thr.astype(np.float32)
+
+
+def _row_thresholds(r: np.ndarray, c: np.ndarray, K: int, min_valid: int) -> np.ndarray:
+    S = r.shape[0]
+    r = r.astype(np.float32)
+    c = c.astype(np.int16)
     valid = np.isfinite(r) & (c > 0)
     r = np.where(valid, r, np.nan)
     order = np.argsort(r, axis=1, kind="stable")  # NaN'lar sona
@@ -114,17 +135,7 @@ def fit_class_thresholds(
         lo = rs[rows, best[rows] - 1]
         hi = rs[rows, best[rows]]
         thr[rows, k - 1] = 0.5 * (lo + hi)
-
-    glob = DEFAULT_THRESHOLDS[:K].copy()
-    for k in range(K):
-        col = thr[:, k]
-        fin = np.isfinite(col)
-        if fin.sum() >= 5:
-            glob[k] = float(np.median(col[fin]))
-    thr = np.where(np.isfinite(thr), thr, glob[None, :])
-    for k in range(1, K):
-        thr[:, k] = np.minimum(thr[:, k], thr[:, k - 1])
-    return thr.astype(np.float32)
+    return thr
 
 
 def ratio_to_class(ratio: np.ndarray, thr: np.ndarray) -> np.ndarray:
@@ -158,7 +169,7 @@ def compute_profile(
     cols: np.ndarray,
     slots_per_day: int,
     shrink_k: float = 6.0,
-    chunk_rows: int = 3000,
+    chunk_rows: int = 1000,
 ) -> Profile:
     """Verilen kolonlardaki (zaman indeksleri) veriden profil hesapla.
 

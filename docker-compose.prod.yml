@@ -194,6 +194,43 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # ─── Aylık segment trainer'ı (Faz 6c) ───────────────────────────────────────
+  # `up` başlatmaz (profil); systemd timer ayda bir çalıştırır (deploy/systemd/, docs/ops.md "Aylık trainer"):
+  #   docker compose -f docker-compose.prod.yml --profile train run --rm trainer
+  # Pi'de swap yok: süreç MemAvailable < SEGFC_TRAINER_MIN_MEM_GIB ise atlar; OOM'da önce o ölür.
+  trainer:
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
+    profiles: [train]
+    logging: *default-logging
+    restart: "no"
+    mem_limit: 3g
+    oom_score_adj: 1000
+    command:
+      - /bin/sh
+      - -c
+      - python -m src.scripts.wait_for_service redis "$$REDIS_HOST" "$$REDIS_PORT" && exec python -m src.segment_forecast.cli trainer
+    env_file: .env
+    environment:
+      REDIS_HOST: 172.29.0.11
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ""
+      DEBUG: "false"
+      WAIT_TIMEOUT_SECONDS: "120"
+      MALLOC_ARENA_MAX: "2"
+      ARROW_DEFAULT_MEMORY_POOL: system
+      ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
+      ARCHIVE_RCLONE_BIN: /usr/bin/rclone
+      ARCHIVE_RCLONE_CONFIG: /root/.config/rclone/rclone.conf
+      SEGFC_ARTIFACTS_DIR: /var/lib/traffic-archive/segment_forecast/models
+      SEGFC_BINS_DIR: /var/lib/traffic-archive/segment_bins
+      SEGFC_GEOMETRY_PATH: /var/lib/traffic-archive/segment_forecast/segment_geometry.json
+    volumes:
+      - traffic_archive:/var/lib/traffic-archive
+      - rclone_config:/root/.config/rclone
+    depends_on:
+      redis:
+        condition: service_healthy
+
   # ─── Frontend ────────────────────────────────────────────────────────────────
   frontend:
     image: ghcr.io/${GITHUB_REPOSITORY}/traffic-frontend:latest

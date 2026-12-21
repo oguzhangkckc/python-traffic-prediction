@@ -18,6 +18,10 @@ Segment tahmini komut satırı aracı.
   python -m src.segment_forecast.cli verify-artifact --version v20261221_1200
   python -m src.segment_forecast.cli activate --version v20261221_1200
 
+  # 3c) Aylık trainer (prod'da compose trainer servisi) ve adayın şampiyonla karşılaştırılması
+  python -m src.segment_forecast.cli trainer [--no-backup]
+  python -m src.segment_forecast.cli evaluate-artifact --version v20270102_0130 [--promote]
+
   # 4) Depodaki son veriden çevrimdışı tahmin
   python -m src.segment_forecast.cli predict --out predictions.parquet
 
@@ -167,6 +171,70 @@ def cmd_train(a) -> None:
     print((out_root / art.version / "report.md").read_text(encoding="utf-8"))
 
 
+async def _trainer_io(settings):
+    from src.infrastructure.cache.redis_manager import get_redis
+    from src.services.monitor_worker import build_alert_manager
+
+    try:
+        redis = await get_redis()
+        await redis.ping()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Redis yok (%s): durum yalnız dosyaya yazılır", type(exc).__name__)
+        redis = None
+    return redis, build_alert_manager(redis, settings)
+
+
+def cmd_trainer(a) -> None:
+    import asyncio
+
+    from src.infrastructure.cache.redis_manager import close_redis
+    from src.segment_forecast.trainer import options_from_settings, run_trainer
+
+    s = _settings()
+    opts = options_from_settings(s.segment_forecast)
+    for name in ("days", "max_train_rows", "threads", "min_mem_gib", "version"):
+        if getattr(a, name) is not None:
+            setattr(opts, name, getattr(a, name))
+    opts.no_backup, opts.skip_mem_check, opts.once_per_month = a.no_backup, a.skip_mem_check, a.once_per_month
+
+    async def main() -> dict:
+        redis, alerts = await _trainer_io(s)
+        try:
+            return await run_trainer(s, opts, redis=redis, alerts=alerts)
+        finally:
+            await close_redis()
+
+    state = asyncio.run(main())
+    print(json.dumps(state, indent=2, ensure_ascii=False, default=str))
+    sys.exit(1 if state["status"] == "hata" else 0)
+
+
+def cmd_evaluate_artifact(a) -> None:
+    import asyncio
+
+    from src.segment_forecast.model import activate_version
+    from src.segment_forecast.store import BinStore
+    from src.segment_forecast.trainer import DECISION_PROMOTE, evaluate_artifact
+    from src.services.segment_forecast_worker import active_version, backup_segment_artifact
+
+    seg = _settings().segment_forecast
+    root = Path(a.models_dir or seg.artifacts_dir)
+    champion = a.champion or active_version(root)
+    ev = evaluate_artifact(root, a.version, champion, BinStore(a.store or seg.bins_dir),
+                           profile_window_days=seg.profile_window_days,
+                           min_decision_days=seg.trainer_min_decision_days,
+                           min_improvement=seg.trainer_min_improvement)
+    print(json.dumps(ev.as_dict(), indent=2, ensure_ascii=False))
+    if not a.promote or ev.decision != DECISION_PROMOTE:
+        return
+    problems = activate_version(root, a.version)
+    if problems:
+        sys.exit("Etkinleştirilmedi: " + "; ".join(problems))
+    print(f"LATEST → {a.version}")
+    if not a.no_backup:
+        print(asyncio.run(backup_segment_artifact({}, a.version)))
+
+
 def cmd_verify_artifact(a) -> None:
     from src.segment_forecast.model import verify_manifest
 
@@ -273,10 +341,32 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--no-refit", action="store_true")
     sp.add_argument("--min-day-hours", type=int, default=20,
                     help="depoda bundan az saati olan UTC günleri eğitim/profil/backtest dışı")
-    sp.add_argument("--n-classes", type=int, choices=(4, 5), default=4,
-                    help="hız→sınıf eşlemesinin sınıf sayısı (5: TKM'nin 5. sınıfı için 4. eşik)")
+    sp.add_argument("--n-classes", type=int, choices=(4, 5), default=5,
+                    help="hız→sınıf eşlemesinin sınıf sayısı (4: 3 eşikli eski artefakt düzeni)")
     sp.add_argument("--version", default=None)
     sp.set_defaults(fn=cmd_train)
+
+    sp = sub.add_parser("trainer", help="aylık tur: eğit, şampiyonla karşılaştır, belirgin iyiyse etkinleştir + B2")
+    sp.add_argument("--days", type=int, default=None, help="varsayılan SEGFC_TRAINER_DAYS")
+    sp.add_argument("--max-train-rows", type=int, default=None, help="varsayılan SEGFC_TRAINER_MAX_TRAIN_ROWS")
+    sp.add_argument("--threads", type=int, default=None, help="varsayılan SEGFC_TRAINER_THREADS")
+    sp.add_argument("--min-mem-gib", type=float, default=None, help="varsayılan SEGFC_TRAINER_MIN_MEM_GIB")
+    sp.add_argument("--version", default=None)
+    sp.add_argument("--no-backup", action="store_true", help="terfide B2 yedeğini atla")
+    sp.add_argument("--skip-mem-check", action="store_true")
+    sp.add_argument("--once-per-month", action="store_true",
+                    help="bu UTC ayında başarılı tur varsa hiçbir şey yapmadan çık (systemd timer)")
+    sp.set_defaults(fn=cmd_trainer)
+
+    sp = sub.add_parser("evaluate-artifact",
+                        help="adayı (backtest_samples.parquet'li) aktif şampiyonla aynı örneklerde karşılaştır")
+    sp.add_argument("--version", required=True, help="aday sürüm")
+    sp.add_argument("--champion", default=None, help="varsayılan LATEST")
+    sp.add_argument("--models-dir", default=None)
+    sp.add_argument("--store", default=None)
+    sp.add_argument("--promote", action="store_true", help="karar terfiyse etkinleştir + B2 yedeği")
+    sp.add_argument("--no-backup", action="store_true")
+    sp.set_defaults(fn=cmd_evaluate_artifact)
 
     for name, fn, text in (("verify-artifact", cmd_verify_artifact, "artefaktı manifest'e göre doğrula"),
                            ("activate", cmd_activate, "doğrula ve LATEST'i bu sürüme çevir")):

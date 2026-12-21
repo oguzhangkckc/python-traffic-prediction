@@ -596,7 +596,8 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
       tahminci etikette; etiketler ve palet Faz 6b2'de İBB canlı haritasının eşlemesi)* haritaya ufuk seçici (Şimdi · +15 dk · +30 dk · +1 sa · +2 sa · +3 sa · +6 sa ·
       +12 sa · +24 sa). Seçilen ufukta segment renkleri `/segments/forecast?horizon=` sınıfından gelir;
       "Tahmin: HH:MM için · model sürümü · son güncelleme" etiketi; tahmin yoksa canlıya düş.
-- [ ] 6.6 **Otomatik aylık yeniden eğitim:** Pi'de worker'ın bellek sınırı tam eğitime yetmez.
+- [x] 6.6 *(Faz 6c; `src/segment_forecast/trainer.py`, compose `trainer`, `deploy/systemd/`, docs/ops.md "Aylık
+      trainer")* **Otomatik aylık yeniden eğitim:** Pi'de worker'ın bellek sınırı tam eğitime yetmez.
       Compose'a `profiles: [train]` ile `trainer` servisi ekle (aynı imaj, `mem_limit` Pi RAM'ine göre
       4–6 GB). Host'ta systemd timer (ayda bir, gece) `docker compose --profile train run --rm trainer`
       çalıştırır. Trainer: bin deposundan (artık her gece `export_daily_segment_bins` ile kendiliğinden
@@ -4593,4 +4594,273 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - **Her `/locations` çağrısı** 28 günlük bir percentile sorgusu çalıştırır (12 lokasyon × ~670 satır;
     ucuz, önbellek yok).
   - **İBB paleti koddan okundu:** İBB paketi değişirse kaynak satırları değişebilir.
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 6c — Aylık segment trainer'ı (compose + systemd, bellek kapısı, şampiyon/aday kararı)
+- **Branch / PR:** `faz-6c-trainer` (`main` @ `cdcfdb2`'den) · PR_LINK
+- **Kapsam:**
+  - Kullanıcının 2026-12-21 Faz 6c talimatındaki 7 madde (plan 6.6 ve Pi notları).
+  - Migration yok. Yeni env değişkenleri `SEGFC_TRAINER_*` (`.env.example`).
+  - Production'a, `.env`'e, B2'ye ve GitHub secrets'a dokunulmadı.
+  - Dev'deki bütün turlar `--no-backup` + `ARCHIVE_ENABLED=false` ile koştu; B2 yedeği testlerde sahte yükleyiciyle denendi.
+- **Yapılanlar:**
+  - **Trainer servisi (madde 1).** `docker-compose.prod.yml` → `trainer`:
+    - `profiles: [train]`: `up` başlatmaz, deploy'daki `up -d` etkilenmez.
+    - Worker'la aynı imaj; `mem_limit: 3g`, `oom_score_adj: 1000`, `restart: "no"`.
+    - Ortam ve volume'ler: `MALLOC_ARENA_MAX=2`, `ARROW_DEFAULT_MEMORY_POOL=system`; `traffic_archive` + `rclone_config`
+      volume'leri; worker'la aynı `SEGFC_*` / arşiv yolları.
+    - DB'ye bağlanmaz; `depends_on` yalnız redis.
+    - Komut `python -m src.segment_forecast.cli trainer`. Süreç kendi `oom_score_adj`'ini de 1000 yapar
+      (`/proc/self/oom_score_adj`).
+    - Bellek kapısı: host `MemAvailable` (`/proc/meminfo`; konteynerde de host değerini verir) < `SEGFC_TRAINER_MIN_MEM_GIB`
+      (3,5) → eğitim başlamaz, durum `atlandı`, "Segment trainer atlandı" warning'i gider.
+  - **Bellek (madde 2).** Ölçüm sayıları aşağıda "Kabul kanıtları"nda.
+    - Eğitim penceresi deponun son tam gününde biten 120 gündür. `train()` < 20 saatli günleri kırpar ya da maskeler.
+      Nisan–Temmuz günleri depoya eklenince kendiliğinden girer; pencere yine 120 gün kalır.
+    - İlk ölçümde (1M örnek) tur `mem_limit 3g`'de **eğitimden önce, bağlam kurulurken OOM** oldu.
+      - Sorun örnek sayısı değildi: panel S × T = 14.245 × 11.520 hücre, kalıcı diziler ve tam boy geçici kopyalar
+        birlikte 3 GB'ı aşıyordu.
+      - Alt adım ölçümü (6g konteyner, her adımın tepesi VmHWM sıfırlanarak):
+        `fit_class_thresholds` adım tepesi 5.139 MB, `build_profile_bank` 2.988 MB; bağlamdan sonra kalıcı kullanım ~2,1 GB.
+    - Düzeltmeler (hepsi aynı sayıları üretir; aşağıda "Eşitlik kontrolü"):
+      - `fit_class_thresholds`: segment başına hesap satır parçalarıyla (1000) yapılıyor → adım tepesi 5.139 → 1.931 MB.
+      - `compute_profile` parça boyu 3000 → 1000 → profil bankası adımı 2.988 → 2.419 MB.
+      - `FeatureContext`: S × T anomali matrisi A (626 MB) tutulmuyor.
+        - R − profil yalnız gereken kolonlarda / noktalarda hesaplanır (aynı float32 işlemi).
+        - Komşu ortalamaları aynı kolon parçasını dört komşuluk matrisinde paylaşır.
+        - Şehir ve ilçe anomalisi kolon parçalarıyla hesaplanır.
+      - `build()` içindeki `cc.astype(float32)` (her çağrıda +156 MB'lık int8'in 626 MB'lık float kopyası) kaldırıldı;
+        değerler toplanırken çevriliyor.
+      - `segment_ratio_stats` satır parçalarıyla çalışıyor; `_build_context` kolonları indeks dizisi kopyası yerine
+        dilimle alıyor.
+      - `train()` döngüsü: bir ufkun test değerlendirmesi dizileri (1M satır) ve refit yapılacaksa test booster'ı,
+        sonraki ufkun eğitiminden önce bırakılıyor.
+      - `FeatureContext.matrix`: özellik sözlüğü + `column_stack` kopyası yerine önceden ayrılmış matris sütun sütun
+        dolduruluyor. Ölçülen tepeyi değiştirmedi (tur 4 → 6), çünkü tepe başka bir adımda oluşuyor; geçici kopyayı
+        kaldırdığı için yine de bırakıldı.
+    - Sonuç:
+      - 1M örnek/ufukla 120 günlük tam tur 3g'ye sığıyor: tepe RSS **2.817 MB**, cgroup tepesi 2.826 MB; 3.072 MB'a
+        pay ~250 MB (%8).
+      - Tepe backtest ufuklarının eğitiminde oluşuyor (cgroup örneklemesi, 10–30 sn'de bir).
+        - Taban ~2,60 → 2,64 GB; ufuklar boyunca ~40 MB sürünüyor.
+        - Üstüne ufuk başına ~0,2 GB geçici geliyor (eğitim matrisi + LightGBM Dataset).
+      - Örnek sayısı yalnız geçici kısmı etkiler: 750k yaklaşık 50 MB kazandırır (hesap, ölçülmedi). Kalıcı kısmı panel
+        ve profil bankası oluşturuyor.
+      - Varsayılan `SEGFC_TRAINER_MAX_TRAIN_ROWS=1000000`.
+      - OOM olursa önce 750k, sonra `SEGFC_TRAINER_DAYS=90` (ops.md "Bellek bütçesi").
+  - **Sınıf 5 (madde 3).**
+    - `TrainConfig.n_classes` ve `cli train --n-classes` varsayılanı 5; trainer her zaman 5 kullanır.
+    - Tam turun artefaktında `thr1..thr4` var; `meta.json` → `classes: [1, 2, 3, 4, 5]`, `config.n_classes: 5`.
+    - Makro-F1 meta'daki sınıflar üzerinden hesaplanır (mevcut `classes_of` / `macro_f1(classes=...)` yolu).
+    - 3 eşikli eski düzen için `--n-classes 4`.
+  - **evaluate-artifact (madde 4).** `trainer.evaluate_artifact` + `cli evaluate-artifact --version <aday> [--champion]
+    [--promote] [--no-backup]`.
+    - `train()`'e iki kanca eklendi:
+      - `make_latest=False`: LATEST'e dokunmaz.
+      - `on_test(h, seg_ids, origin_min, preds, true)`: trainer, backtest'in test örneklerinden (son 7 gün; refit öncesi
+        model / persistence / profil + gerçek hız) ufuk başına 100 bin satırı `backtest_samples.parquet` olarak
+        artefakta yazar (manifest'te).
+    - Şampiyon yalnız kendi `data_end`'inden (train_to) sonraki origin'lerde ölçülür.
+      - Aralık = [max(adayın test_start'ı, şampiyonun data_end'i), adayın data_end'i).
+      - Aralık < 6 gün (`SEGFC_TRAINER_MIN_DECISION_DAYS`) → **karar yok**, LATEST'e dokunulmaz.
+    - Şampiyon aynı (segment, origin) satırlarında yeniden tahmin edilir. Ortak segmentler (iki artefaktta da olanlar)
+      kullanılır.
+      - Panel, değerlendirme başlangıcının 7 gün 1 saat öncesinden başlar.
+      - Profili, değerlendirme başlangıcına kadarki 56 günle bellekte yenilenir (sızıntı yok, diske yazılmaz).
+    - İki taraf kendi `meta.serving`'indeki tahminciyle ölçülür, yani ufuk başına %2 kuralı uygulanmış haliyle.
+    - Terfi kuralı: sunulan MAE'lerin ufuklar üzeri ortalaması şampiyondan ≥ %2 (`SEGFC_TRAINER_MIN_IMPROVEMENT`) iyi
+      olmalı. Kayan nokta sınırı için 1e-9 tolerans var (9,8 / 10 tam %2 sayılır).
+    - Terfi → `activate_version` (manifest doğrulanır, LATEST atomik değişir) + `backup_segment_artifact`. Yedek mevcut
+      yoldan gider: `models/segment/<sürüm>/`, boyut + SHA-1, `b2_backup.json`.
+    - Terfi yok ya da karar yok → LATEST'e dokunulmaz. Aktif şampiyon yoksa aday terfi eder.
+    - Sınıf kümeleri farklı olsa da (4 sınıflı şampiyon, 5 sınıflı aday) karşılaştırma geçerli, çünkü karar MAE'den
+      verilir (plan 6.6 notu).
+  - **Sonuç (madde 5).**
+    - Adayın `report.md`'sine "Trainer kararı" bölümü eklenir, ardından `update_manifest_entry` çalışır. Bölümde:
+      - karar ve gerekçe, şampiyon / aday, değerlendirme aralığı;
+      - ufuk başına n + iki tarafın sunulan MAE'si + fark;
+      - tepe RSS, cgroup tepesi, süre, başlangıçtaki MemAvailable.
+    - Redis `segfc:trainer:last`: JSON (run_at, status, karar, MAE'ler, ufuk kırılımı, tepe RSS, süre, aktif sürüm,
+      B2 durumu, last_ok_at), TTL 120 gün (volatile-lru).
+    - Kalıcı kopya `<SEGFC_ARTIFACTS_DIR>/trainer_last.json`; Redis'te anahtar yoksa okuma dosyaya düşer.
+    - Tur başında `status: sürüyor` yazılır. Süreç OOM'la öldürülürse bu kayıt kalır; sonraki tur "Segment trainer'ın
+      önceki turu yarıda kaldı" warning'ini gönderir ve durum monitor detayında görünür.
+    - Monitor `segfc_trainer`:
+      - Son başarılı tur 35 günden (`SEGFC_TRAINER_STALE_DAYS`) eskiyse warning verir.
+      - Hiç tur yoksa referans aktif artefaktın `created_at`'idir; artefakt da yoksa `segfc_model` uyarır.
+      - `monitor:status`'a `segfc_trainer` yazılır (son tur, durum, karar, last_ok_at).
+    - Bildirim mevcut `AlertManager.notify_event` ile gider; kanal yoksa log'a yazılır.
+      - Bilgi: terfi / terfi yok / karar yok.
+      - Warning: atlandı / başarısız / yarıda kaldı.
+  - **Zamanlama (madde 6).** Kurulum, elle çalıştırma ve geri alma: `docs/ops.md` "Aylık trainer".
+    - `deploy/systemd/traffic-segfc-trainer.service`: oneshot, `TimeoutStartSec=6h`; komut `docker compose -f
+      docker-compose.prod.yml --profile train run --rm -T trainer python -m src.segment_forecast.cli trainer
+      --once-per-month`.
+    - `deploy/systemd/traffic-segfc-trainer.timer`: `OnCalendar=Tue..Sat *-*-02..08 01:30:00 UTC`, `Persistent=false`.
+- **Plandan sapmalar ve nedenleri:**
+  - **Zamanlama "ayın 2'si 01:30" yerine "ayın 2–8'i arasındaki ilk Salı–Cumartesi 01:30".**
+    - Neden: ayın 2'si Pazar'a düşerse tur Pazar 02:00–04:00 kümesiyle (lokasyon retrain'i, tablo yedeği, tatbikat),
+      Pazartesi'ye düşerse 02:40 profil yenilemesiyle çakışırdı.
+    - Nasıl: timer o hafta Salı–Cumartesi her gece tetikler; `--once-per-month`, bu ay başarılı tur varsa hiçbir şey
+      yazmadan çıkar.
+    - Yan kazanç: bellek yüzünden atlanan ya da yarıda kalan tur ertesi gece yeniden denenir.
+    - `Persistent=false`: Pi kapalıyken kaçan tetikleme açılışta (ör. Pazar gecesi) çalışmasın diye.
+  - **Bellek düzeltmeleri `features.py`, `profile.py` ve `model.py`'de** (talimatta yalnız örnek sayısı geçiyordu).
+    - 120 gün hiçbir örnek sayısıyla 3g'ye sığmıyordu.
+    - Düzeltmeler çıktıyı değiştirmiyor ("Eşitlik kontrolü"). Canlı tahmin de aynı `FeatureContext`'i kullanır:
+      davranışı aynı, belleği daha az.
+  - **`backtest_samples.parquet` artefakta eklendi** (~10 MB; manifest'te, B2'ye gider).
+    - Böylece `evaluate-artifact` trainer'dan ayrı bir CLI olarak da aynı örneklerle çalışabiliyor (ör. şampiyonun
+      6 günü dolunca).
+    - Trainer dışında eğitilmiş artefaktta bu dosya yok; karşılaştırma "karar yok" der.
+  - **Şampiyonun profili tek profil.**
+    - Değerlendirme başlangıcına kadarki 56 günle bir kez yenilenir; adayın backtest'i ise 7 günde bir yenilenen blok
+      profil bankasını kullanır.
+    - Canlıda profil haftalık yenilendiği için iki taraf da canlıdaki duruma denk. Şampiyonun profili, 7 günlük test
+      penceresinin sonuna doğru en çok bir hafta eski kalır.
+  - **`sürüyor` işareti ve yarıda kalan tur warning'i** talimatta yoktu. OOM'la öldürülen tur durum yazamaz; bunlar
+    olmasa ilk iz 35 gün sonraki monitor warning'i olurdu.
+  - **Budama yok.**
+    - Her tur ~71 MB'lık bir klasör bırakır, terfi etmeyenler dahil.
+    - Silme geri alınamaz bir iş olduğu için otomatik yapılmıyor; ops.md'de elle silme notu var.
+  - **Trainer konteyneri DB'ye bağlanmaz** (`depends_on` yalnız redis); eğitim yalnız bin deposunu okur.
+  - **İş parçacığı varsayılanı 3** (`SEGFC_TRAINER_THREADS`); Pi'de worker'a bir çekirdek kalsın diye. Dev ölçümleri
+    4 iş parçacığıyla yapıldı; iş parçacığı sayısı belleği değil süreyi etkiler.
+- **Eşitlik kontrolü (bellek refaktörü):**
+  - Sentetik veride (60 segment, 30 gün, eksik değerli) refaktörden önce `_build_context` + `build()` çıktıları kaydedildi:
+    - iki bağlam (backtest kolonları ve tümü) × 3 ufuk × tüm özellikler + hedef artığı;
+    - şehir / ilçe anomalisi, ff, oran istatistikleri, eşikler;
+    - toplam 312 dizi.
+  - Refaktörden sonra 312'sinin hepsi `np.array_equal(..., equal_nan=True)` ile aynı.
+  - `nanmean`'in toplama sırası kopyanın bellek düzenine bağlı çıktı: bitişik parça kopyası son bitleri değiştirdi.
+    `segment_ratio_stats` bu yüzden parçayı indeks dizisiyle kopyalıyor; sonuç eskisiyle bit düzeyinde aynı.
+  - Büyük ölçekte de `main`'deki eski kodla aynı: `fit_class_thresholds` (3.500 segment, 4 ve 5 sınıf) ve
+    `compute_profile` (3.500 segment, 56 gün).
+- **Testler:**
+  - `pytest tests/unit -q` → **533 passed** (`LC_ALL=C`).
+  - Yeni `tests/unit/test_segment_trainer.py` (16 test):
+    - Saf yardımcılar: `/proc` okumaları, karar kuralları (6 gün, %2, kayan nokta sınırı), değerlendirme aralığı,
+      ayda bir kontrolü, bayatlık referansı, monitor kontrolü, durumun Redis TTL'i ve dosyaya düşmesi.
+    - Sentetik turlar:
+      - tam tur: şampiyon aynı satırlarda; terfi, LATEST, sahte B2 yüklemesi, `classes` [1..5], manifest, rapor,
+        Redis, bildirim;
+      - terfi yok;
+      - **karar yok (şampiyon 4 gün)**;
+      - şampiyonsuz ilk artefakt;
+      - düşük bellek: atla + warning, last_ok_at korunur;
+      - ayda bir çıkışı;
+      - hata: LATEST değişmez;
+      - `sürüyor` işareti ve yarıda kalan tur warning'i;
+      - örneksiz `evaluate-artifact`.
+  - `test_segment_forecast_live`: eğitim varsayılanı 5 sınıf; 3 eşikli eski artefaktın 1–4 üretmesi ayrıca test ediliyor.
+  - Bilinen, bu PR'dan bağımsız hata: `test_holiday_calendar.py::test_matches_previous_training_tatil_algorithm`.
+    - Bu kabukta (`LANG=C.UTF-8`) düşüyor; `main`'de de düşüyor.
+    - Neden: `holidays` paketi bu yerelde tatil adlarını İngilizce veriyor, test Türkçe adı arıyor.
+    - Üretim kodu `language="tr"` ile çağırdığı için etkilenmiyor. `LC_ALL=C` ile tüm paket yeşil.
+  - `pytest tests/integration -m integration` (dev compose, `REDIS_PORT=6380`) → **37 passed**.
+    - Yeni `test_trainer_round_writes_ttl_state_to_real_redis`: karar yok turu gerçek Redis'e TTL'li yazar, durum
+      dosyadan okunur, 36 gün sonra monitor warning verir.
+  - `ruff check --select F,E9,B` değişen .py dosyalarında → All checks passed (`features.py`'deki bir `zip`'e `strict=True`).
+  - Compose:
+    - `docker compose -f docker-compose.prod.yml config --services` trainer'ı listelemiyor.
+    - `--profile train config` → trainer'da `mem_limit: 3221225472`, `oom_score_adj: 1000`.
+- **Kabul kanıtları (madde 7).**
+  - **Ortam:** Mac'te OrbStack.
+    - İmaj: `traffic-api:pinned-test` (2026-11-24) + `duckdb==2.0.1 holidays==0.111`. Bunlar constraints'teki sürümler;
+      imajdan sonra eklenmişlerdi. Kod salt okunur bağlandı.
+    - `docker run --platform linux/arm64 -m 3g --memory-swap 3g --cpus 4`, `MALLOC_ARENA_MAX=2`,
+      `ARROW_DEFAULT_MEMORY_POOL=system`.
+    - Repodaki `.env` boş bir dosyayla örtüldü: yerel sırlar ve bildirim kanalları konteynere girmedi.
+    - `ARCHIVE_ENABLED=false`, `--no-backup`. Redis: dev `traffic_redis` (6380).
+  - **Veri:**
+    - Gerçek bin deposu 2026-11-14 → 12-20 (37 gün; 11-14 13 saatlik).
+    - Tam tur için 120 günlük döşenmiş depo kuruldu (2026-09-06 → 2027-01-03, 604 MB):
+      - gerçek 11-15 → 12-20 olduğu gibi;
+      - diğer günler gerçek 35 günlük bloğun (5 hafta, haftanın günü korunarak) kaydırılmış kopyaları.
+    - Şampiyon `v20261221_1122`'nin `data_end`'i 12-21; adayın test penceresi 12-28 → 01-04, yani şampiyonun eğitim
+      sonrası 7 gün.
+    - Bu veride MAE'ler gerçek doğruluk değil (test haftaları eğitimdeki haftaların kopyası). Tur bellek, süre ve karar
+      yolunu kanıtlar.
+  - Turlar (hepsi aynı konteyner ayarıyla, 1M örnek/ufuk):
+
+    | # | Kod | Veri | Sonuç | Tepe RSS (VmHWM) | cgroup tepe | Süre |
+    |---|---|---|---|---|---|---|
+    | 1 | düzeltmesiz | 120 gün | OOM (exit 137), bağlam kurulurken | — | 3g sınırı | — |
+    | 2 | ilk bağlam düzeltmeleri | 120 gün | OOM, bağlam kurulurken (`fit_class_thresholds`) | — | 3g sınırı | — |
+    | 3 | + eşik / profil parçalı | 120 gün | OOM, h=30 eğitiminde (önceki ufkun test dizileri) | — | 3g sınırı | — |
+    | 4 | + ufuk sonu bırakma | 120 gün | **terfi** (%4,8), LATEST → aday | 2.809 MB | 2.820 MB | 27,5 dk |
+    | 5 | aynı + `sürüyor` | gerçek, 36 gün | **karar yok** (0 gün), LATEST değişmedi | 1.524 MB | 1.528 MB | 13,8 dk |
+    | 6 | son kod (+ matris yerinde) | 120 gün | **terfi** (%4,8: 3,30 / 3,46), LATEST → aday | **2.817 MB** | 2.826 MB | 21,8 dk |
+
+  - Tur 4'ün "Trainer kararı" bölümü (döşenmiş veri):
+
+    | Ufuk | n | Aday (sunulan) | Şampiyon (sunulan) | Fark |
+    |---|---:|---:|---:|---:|
+    | 15 dk | 100.000 | 2,71 (model) | 2,74 (model) | %+1,1 |
+    | 30 dk | 100.000 | 3,19 (model) | 3,28 (model) | %+2,8 |
+    | 60 dk | 100.000 | 3,32 (model) | 3,45 (model) | %+3,7 |
+    | 120 dk | 100.000 | 3,39 (model) | 3,54 (model) | %+4,2 |
+    | 180 dk | 100.000 | 3,37 (model) | 3,55 (model) | %+5,0 |
+    | 360 dk | 100.000 | 3,43 (model) | 3,65 (model) | %+6,1 |
+    | 720 dk | 100.000 | 3,51 (model) | 3,80 (profile) | %+7,7 |
+    | 1440 dk | 100.000 | 3,45 (model) | 3,70 (model) | %+6,6 |
+    | **Ortalama** | | **3,30** | **3,46** | |
+
+    - Aynı satırlarda ölçüldüklerinin sağlaması: persistence ve profil MAE'leri iki tarafta ±0,005 içinde
+      (15 dk persistence 2,949 / 2,948, profil 3,761 / 3,763); fark yalnız modelde.
+    - Şampiyon 720 dk'da kendi `serving`'indeki profille ölçüldü.
+  - Tur 5 (gerçek depo):
+    - 120 günlük pencere depoda 36 tam güne düştü; 11-14 ve öncesi dışarıda kaldı.
+    - Şampiyonun eğitim sonrası aralığı 12-21 → 12-21 = 0 gün → karar yok.
+    - Aday `v20261221_1559` (5 sınıf, 14.246 segment) klasörde kaldı.
+  - `segfc:trainer:last` TTL'i ~10,37 M sn (~120 gün); `trainer_last.json` yazıldı.
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. PR merge → deploy.
+     - Compose dosyası trainer'la birlikte Pi'ye kopyalanır; `up -d` trainer'ı başlatmaz.
+     - Deploy api ve worker'ı yeniler. Worker yeni `FeatureContext`'le tahmin üretir; çıktı aynı.
+  2. systemd (Pi host'u, bir kez). Deploy dizini `/home/www/traffic-prediction` değilse önce service'teki
+     `WorkingDirectory`'yi düzeltin:
+     ```bash
+     # Mac'te, repo kökünde
+     scp deploy/systemd/traffic-segfc-trainer.service deploy/systemd/traffic-segfc-trainer.timer <pi>:/tmp/
+     # Pi'de
+     sudo install -m 644 /tmp/traffic-segfc-trainer.service /tmp/traffic-segfc-trainer.timer /etc/systemd/system/
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now traffic-segfc-trainer.timer
+     systemctl list-timers traffic-segfc-trainer.timer
+     systemd-analyze calendar 'Tue..Sat *-*-02..08 01:30:00 UTC'
+     ```
+  3. İlk elle çalıştırma (Pi'de). Diğer job'ların yoğun olmadığı bir saatte yapın: Pazar 02:00–04:00 ve Pazartesi 02:40
+     dışında.
+     ```bash
+     cd /home/www/traffic-prediction
+     export GITHUB_REPOSITORY=oguzhangkckc/python-traffic-prediction
+     free -h                                   # available ≥ 3,5 GiB olmalı
+     docker compose -f docker-compose.prod.yml --profile train run --rm trainer
+     docker exec traffic_redis redis-cli GET segfc:trainer:last | python3 -m json.tool
+     ```
+     - Pi'deki bin deposu 2026-11-14'ten başlıyor; ilk tur ~40 günle eğitir.
+     - Şampiyonun (LATEST) `data_end`'inden sonra 6 günden az veri varsa sonuç **karar yok** olur ve LATEST değişmez;
+       beklenen budur. Şampiyon `v20261221_1122` ise 2026-12-27'den sonraki turlarda karar çıkar.
+     - Tepe RSS ve süre (`peak_rss_mb`, `cgroup_peak_mb`, `duration_s`) Pi'de ölçülmedi. Bu rapora / ops.md'ye
+       eklemek için not edin.
+  4. Monitor kontrolü: `docker exec traffic_redis redis-cli GET monitor:status` çıktısındaki `segfc_trainer` alanı
+     (`python3 -m json.tool` ile).
+  5. İsteğe bağlı: Nisan–Temmuz günleri bin deposuna eklenince (ops.md "Bin deposunu Pi dışında üretip kopyalama")
+     trainer onları kendiliğinden kullanır; pencere 120 günle sınırlı.
+- **Açık kalan riskler:**
+  - **Bellek payı:** son kodla tepe 2.826 MB / 3.072 MB (cgroup).
+    - Segment sayısı ya da eski günlerdeki kapsama artarsa tepe büyür.
+    - OOM'un izi `sürüyor` kaydı ve ertesi geceki warning'dir; ayar için ops.md "Bellek bütçesi".
+  - **Pi'de süre ölçülmedi.** Mac'te 4 iş parçacığıyla 22–28 dk sürdü. Pi 5'te 3 iş parçacığıyla daha uzun sürer ve
+    worker'ın 15 dakikalık tahmin turlarıyla CPU paylaşır. `TimeoutStartSec=6h`.
+  - **Diğer konteynerlerle toplam bellek.** Sınırların toplamı 7,8 GiB'lık RAM'i aşıyor.
+    - Kapı yalnız başlangıçta 3,5 GiB'a bakar.
+    - Tur sırasında worker'ın bir işi (ör. backfill DuckDB'si) büyürse çekirdek önce trainer'ı öldürür
+      (`oom_score_adj` 1000).
+  - **Deploy tur sırasında olursa** `docker compose down` trainer'ı durdurur (ops.md notu); tur ertesi gece yeniden denenir.
+  - **İlk gerçek karar Pi'de çıkacak.** Dev'deki terfi kararı döşenmiş veride alındı. Gerçek veride aday şampiyonu
+    geçmeyebilir; o zaman LATEST değişmez.
+  - **Unit dosyasında sabitler:** `WorkingDirectory` ve `GITHUB_REPOSITORY` deploy.yml'deki varsayılanlardan alındı.
+    `RPI_DEPLOY_DIR` değişkeni farklıysa elle düzeltilmeli.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
