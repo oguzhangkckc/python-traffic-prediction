@@ -93,6 +93,7 @@ def _settings():
         monitor=SimpleNamespace(enabled=True, disk_path="/", healthcheck_ping_url=None),
         notify=settings.notify,
         tkm=settings.tkm,
+        segment_forecast=SimpleNamespace(enabled=False, artifacts_dir=""),
     )
 
 

@@ -11,8 +11,12 @@ Segment tahmini komut satırı aracı.
   # 2) Segment geometrisini DB'den dışa aktar (komşuluk grafı için)
   python -m src.segment_forecast.cli export-geometry --out data/segment_geometry.json
 
-  # 3) Eğit + backtest raporu + artefakt (models_saved/segment_forecast/<sürüm>/)
+  # 3) Eğit + backtest raporu + artefakt (<models-dir>/<sürüm>/ + LATEST)
   python -m src.segment_forecast.cli train --geometry data/segment_geometry.json
+
+  # 3b) Kopyalanan artefaktı doğrula (manifest: boyut + sha256) ve etkinleştir (LATEST'i atomik yazar)
+  python -m src.segment_forecast.cli verify-artifact --version v20261221_1200
+  python -m src.segment_forecast.cli activate --version v20261221_1200
 
   # 4) Depodaki son veriden çevrimdışı tahmin
   python -m src.segment_forecast.cli predict --out predictions.parquet
@@ -152,6 +156,7 @@ def cmd_train(a) -> None:
         refit=not a.no_refit,
         use_weather=bool(a.weather),
         num_threads=a.threads or 0,
+        min_day_hours=a.min_day_hours,
     )
     weather_df = load_weather_file(a.weather) if a.weather else None
     store = BinStore(a.store or s.bins_dir)
@@ -159,6 +164,28 @@ def cmd_train(a) -> None:
     geometry = a.geometry or (s.geometry_path if Path(s.geometry_path).exists() else None)
     art, metrics = train(store, out_root, cfg, geometry, a.start, a.end, weather_df, a.version)
     print((out_root / art.version / "report.md").read_text(encoding="utf-8"))
+
+
+def cmd_verify_artifact(a) -> None:
+    from src.segment_forecast.model import verify_manifest
+
+    root = Path(a.models_dir or _settings().segment_forecast.artifacts_dir)
+    problems = verify_manifest(root / a.version)
+    if problems:
+        print("\n".join(problems))
+        sys.exit(1)
+    print(f"{root / a.version}: manifest doğrulandı")
+
+
+def cmd_activate(a) -> None:
+    from src.segment_forecast.model import activate_version
+
+    root = Path(a.models_dir or _settings().segment_forecast.artifacts_dir)
+    problems = activate_version(root, a.version)
+    if problems:
+        print("Etkinleştirilmedi:\n" + "\n".join(problems))
+        sys.exit(1)
+    print(f"LATEST → {a.version} ({root}); worker bir sonraki tahmin turunda yükler")
 
 
 def cmd_predict(a) -> None:
@@ -243,8 +270,17 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--weather", default=None, help="saatlik hava dosyası (time, rain_mm, snowfall_cm)")
     sp.add_argument("--threads", type=int, default=None)
     sp.add_argument("--no-refit", action="store_true")
+    sp.add_argument("--min-day-hours", type=int, default=20,
+                    help="depoda bundan az saati olan UTC günleri eğitim/profil/backtest dışı")
     sp.add_argument("--version", default=None)
     sp.set_defaults(fn=cmd_train)
+
+    for name, fn, text in (("verify-artifact", cmd_verify_artifact, "artefaktı manifest'e göre doğrula"),
+                           ("activate", cmd_activate, "doğrula ve LATEST'i bu sürüme çevir")):
+        sp = sub.add_parser(name, help=text)
+        sp.add_argument("--version", required=True)
+        sp.add_argument("--models-dir", default=None, help="varsayılan SEGFC_ARTIFACTS_DIR")
+        sp.set_defaults(fn=fn)
 
     sp = sub.add_parser("predict", help="depodaki son veriden çevrimdışı tahmin")
     sp.add_argument("--store", default=None)

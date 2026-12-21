@@ -115,6 +115,9 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `location_swap:<GİDİŞ_KODU>` | warning | Kartal / Kumkapı: son 7 günde iki yönün de 24 sa tahmin MAE'si, ölçümler takaslanınca daha düşük. Gidiş/dönüş eşlemesi ters olabilir. Çiftin bir yönü TKM verisiyle yeniden eğitildiyse karar 2025 dedektör profiline göre verilir (model eşlenen yönü öğrendiği için tahmine karşı takas görünmez). Aşağıdaki "Eşleme koruması" |
 | `retrain_failed` | critical | Haftalık model yeniden eğitimi 2 tur üst üste başarısız (genel hata ya da tüm lokasyonlar hata). Tek başarısız tur yalnız tek seferlik warning'dir. Aşağıdaki "Lokasyon modelleri" |
 | `forecast_mae:<KOD>` | warning | Lokasyonun son 7 günlük canlı tahmin MAE'si (1/6/24 sa'ten biri) önceki 4 haftanınkinden %25 kötü (en az 72 / 168 eşleşen saat). Eşleme (`location_mapping:*`, `location_swap:*`), veri kaynağı ve son terfi edilen sürüm (`rollback_model --list`). Aşağıdaki "Lokasyon modelleri" |
+| `segfc_model` | warning | "Segment tahmin modeli yok": `SEGFC_ARTIFACTS_DIR/LATEST` yok ya da gösterdiği sürümün `meta.json`'u yok; segment tahmin job'ları sessizce atlıyor. Artefaktı kopyalayıp `activate` edin. Aşağıdaki "Segment tahmini" |
+| `segfc_backup` | warning | "Segment modeli B2'ye yedeklenemedi": etkin sürümün manifest'i tutmuyor ya da yüklenen dosyaların boyutu / B2 SHA-1'i tutmuyor. Yedek 6 saat sonra yeniden denenir; ilk başarılı yedekte düzelir. Aşağıdaki "Segment tahmini" |
+| `redis_memory` | warning | Redis `used_memory` > `maxmemory`'nin %70'i. `volatile-lru` yalnız TTL'li anahtarları atar; heartbeat, alarm durumu, kesici ve backfill işaretleri de TTL'li olduğundan dolmadan bakın. Aşağıdaki "Redis belleği" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
 - `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 rclone hatası (listeleme ya da indirme; ağ ya
@@ -731,6 +734,119 @@ FROM location_forecast_metrics f JOIN traffic_locations l ON l.id = f.location_i
 WHERE f.date > current_date - 14 ORDER BY 1 DESC, 2, 3;
 ```
 
+## Segment tahmini (tüm segmentler, 15 dk – 24 sa)
+
+Kod: `src/segment_forecast/` (model), `src/services/segment_forecast_worker.py` (job'lar),
+`src/api/v1/routes/segment_forecast.py` (API, yalnız Redis ve `segment_forecast_metrics` okur).
+
+| Job | Zaman (UTC) | Ne yapar |
+|---|---|---|
+| `aggregate_segment_bins` | :01 :16 :31 :46 | `segment_traffic` → `segment_traffic_15m` (Faz 3a) |
+| `generate_segment_forecasts` | :03 :18 :33 :48 | Son 7 günlük panel (geçmiş günler bin deposundan, bugün ve depoda olmayan saatler 15m'den) → her segment × 8 ufuk → Redis. Panel bellekte tutulur: her tur yalnız son 2 saat 15m'den yenilenir, 6 saatte bir ya da segment listesi değişince tam yüklenir. Önceki tur sürüyorsa atlar |
+| `evaluate_segment_forecasts` | her saat :52 | Önceki saatin hedef bin'lerini her ufkun tahminiyle karşılaştırır → `segment_forecast_metrics` (saat × ufuk tek satır) |
+| `export_daily_segment_bins` | 00:40 | Son 20 günün depoda olmayan saatleri 15m'den bin deposuna |
+| `refresh_segment_profile` | Pazartesi 02:40 | Haftalık profili son 56 günle yeniler (model yeniden eğitilmez; < 20 saatli günler hariç) |
+| `segment_forecast_startup` | açılıştan 2 dk sonra | Modeli yükler, ilk cron'u beklemeden bir tahmin üretir |
+| `backup_segment_artifact` | kuyruktan | Etkin sürümün doğrulanmış B2 yedeği yoksa (tahmin turu tetikler, 6 saatte en çok bir kez) |
+
+Artefakt yoksa job'lar sessizce atlar, monitor `segfc_model` warning'i verir. Model ilk kez Mac'te eğitilip
+Pi'ye kopyalanır. Aylık otomatik yeniden eğitim Faz 6c'de gelecek.
+
+**Sunum kuralı.** Eğitimin backtest'inde her ufuk için model, persistence ve profil MAE'si ölçülür. Model, en iyi
+baseline'dan en az %2 iyi değilse o ufukta baseline sunulur. Seçim artefaktın `meta.json` → `serving`
+alanında, canlıda `/segments/forecast/meta` → `serving` / `served` ve her ufuk yanıtında `served`. Profil, resmi tatil
+ve dini bayram arifelerinde Pazar sayılır (28 Ekim hariç; lokasyon modelleriyle aynı takvim).
+
+**API** (`/api/v1/segments/forecast`):
+- `?horizon=60` → o ufkun tüm segmentleri `[[segment_id, hız km/s, sınıf], ...]` (ham JSON, ~200 KB, gzip ~63 KB).
+  Desteklenmeyen ufukta 422, tahmin yoksa 404.
+- `/meta`: sürüm, `issued_at`, `origin_bin_start`, ufuk başına sunulan tahminci, backtest MAE / sınıf metrikleri,
+  son bin kapsaması, panel / tahmin süreleri.
+- `/segment/{id}`: tek segmentin 8 ufku (hedef bin başlangıcıyla).
+- `/metrics?hours=24`: son N saatin canlı doğruluğu (ufuk başına n-ağırlıklı MAE, sınıf doğruluğu, makro-F1,
+  persistence MAE, yoğun dilim MAE'si) ve `backtest`.
+
+**Redis anahtarları** (hepsi TTL'li):
+
+| Anahtar | TTL | Boyut (14.246 segment) |
+|---|---|---|
+| `segfc:h:{dk}` (8 ufuk) | 1 sa (`SEGFC_LATEST_TTL_SECONDS`) | 0,22 MB her biri |
+| `segfc:seg` (hash, geçici anahtara yazılıp RENAME) | 1 sa | 2,1 MB |
+| `segfc:meta` | 1 sa | 5 KB |
+| `segfc:run:{origin}` (online değerlendirme, zlib + float16) | 26 sa (`SEGFC_RUN_TTL_SECONDS`) | 0,31 MB × 104 |
+| `segfc:backup_attempt:{sürüm}` | 6 sa | — |
+
+Kalıcı durumda toplam ~36 MB (`MEMORY USAGE` ile ölçüldü). Her tur ~4,3 MB yazar; AOF açık olduğu için Redis
+diske günde ~0,4 GB ekler, AOF dosya boyutu ikiye katlandıkça yeniden yazılır.
+
+**Artefaktı Pi'ye koyma ve etkinleştirme** (sürüm klasörü: `model_h*.txt`, `profile.npz`, `graph.npz`,
+`segments.parquet`, `meta.json`, `report.md`, `manifest.json`):
+```bash
+scp -r segfc_models/<sürüm> <pi>:/tmp/                                                   # Mac'te
+docker exec traffic_worker mkdir -p /var/lib/traffic-archive/segment_forecast/models      # Pi'de
+docker cp /tmp/<sürüm> traffic_worker:/var/lib/traffic-archive/segment_forecast/models/
+docker exec traffic_worker python -m src.segment_forecast.cli verify-artifact --version <sürüm>
+docker exec traffic_worker python -m src.segment_forecast.cli activate --version <sürüm>
+rm -rf /tmp/<sürüm>
+```
+- `verify-artifact` her dosyanın boyutunu ve sha256'sını `manifest.json`'la karşılaştırır.
+- `activate` doğrulama geçerse `LATEST`'i atomik olarak değiştirir; tutmazsa `LATEST`'e dokunmaz ve exit 1 döner.
+- Worker yeni sürümü bir sonraki turda restart'sız yükler; önceki sürüme dönmek için aynı komut eski sürüm adıyla.
+- Doğrulama: `docker logs traffic_worker 2>&1 | grep -E "Segment tahmin modeli yüklendi|generate_segment_forecasts"`
+  → `toplam X s, RSS Y MB`; `docker exec traffic_redis redis-cli TTL segfc:meta` (≤ 3600);
+  `curl -s https://traffic.oguzhangokcekoca.com/api/v1/segments/forecast/meta`.
+
+**B2 yedeği.**
+- Worker etkin sürümü yükleme remote'una (`ARCHIVE_B2_REMOTE`) `models/segment/<sürüm>/` olarak klasör kopyasıyla
+  yükler.
+- Önce yerel manifest (boyut + sha256), yüklemeden sonra listelemeden boyut + B2 SHA-1 doğrulanır.
+- Doğrulanınca sürüm klasörüne `b2_backup.json` yazılır, bir daha yüklenmez.
+- Hata → `segfc_backup` warning, 6 saat sonra yeniden denenir.
+
+Geri yükleme (yeni disk):
+```bash
+docker compose -f docker-compose.prod.yml run --rm worker rclone copy b2s3:traffic-archive/models/segment/<sürüm> /var/lib/traffic-archive/segment_forecast/models/<sürüm>
+docker compose -f docker-compose.prod.yml run --rm worker python -m src.segment_forecast.cli activate --version <sürüm>
+```
+
+**Canlı doğruluk.**
+- `segment_forecast_metrics(target_bin = saat başı, horizon_min, model_version, served, n, mae_kmh, rmse_kmh,
+  class_acc, macro_f1, class_within1, jam_precision, jam_recall, jam_n, jam_mae_kmh, persistence_mae_kmh,
+  persistence_jam_mae_kmh)`.
+- Segment başına satır yok. 90 günden eskisi her turda silinir: 8 ufuk × 24 × 90 = 17.280 satır, ~3,7 MB (indeksler dahil).
+- Persistence, aynı saatte aynı segmentlerde origin bin'inin gerçek hızıdır.
+
+```sql
+SELECT horizon_min, served, sum(n) n, round((sum(n * mae_kmh) / sum(n))::numeric, 2) mae,
+       round((sum(n * persistence_mae_kmh) / sum(n))::numeric, 2) persistence
+FROM segment_forecast_metrics WHERE target_bin > now() - interval '24 hours' GROUP BY 1, 2 ORDER BY 1;
+```
+
+**Sorun giderme.**
+- `son bin kapsaması %N` warning'i: `aggregate_segment_bins` gecikmiş ya da TKM kısmi. `data_stale` ve
+  `job_stale:aggregate_segment_bins` alarmlarına bakın.
+- Tahmin turu atlanıyorsa (`önceki tur sürüyor`): bir tur 15 dk'yı aşmış demektir. `panel_seconds` ve
+  `predict_seconds` `/meta`'da görünür.
+- TKM 1–4 dışında nadiren 5. sınıf da döndürür (%1,3, ortalama 9 km/s). Model en çok 4 tahmin eder; 5 yoğun
+  kümesinde sayılır.
+
+### Redis belleği
+
+- Ayar: `maxmemory 512mb`, `maxmemory-policy volatile-lru` (compose; eskiden 256mb allkeys-lru). Konteyner sınırı
+  768m, AOF yeniden yazma fork'u için pay bırakır.
+- `volatile-lru` yalnız TTL'li anahtarları atar. ARQ kuyruğu gibi TTL'siz anahtarlar hiç atılmaz; bellek
+  bunlarla dolarsa yazmalar reddedilir.
+- Heartbeat (30 gün), alarm durumu (7 gün), B2 indirme kesicisi ve backfill işaretleri de TTL'li. Bunlar da LRU
+  adayıdır, asıl koruma pay bırakmaktır: segfc ~36 MB, tahmin önbelleği 5 dk TTL'li.
+- monitor `used_memory` %70'i geçince `redis_memory` warning'i verir; `monitor:status` → `redis_used_pct`.
+
+```bash
+docker exec traffic_redis redis-cli CONFIG GET maxmemory-policy          # volatile-lru
+docker exec traffic_redis redis-cli INFO memory | grep -E "used_memory_human|maxmemory_human"
+docker exec traffic_redis redis-cli --bigkeys
+docker exec traffic_redis sh -c 'redis-cli --scan --pattern "segfc:*" | while read k; do echo "$k $(redis-cli MEMORY USAGE "$k") $(redis-cli TTL "$k")"; done'
+```
+
 ## Bellek bütçesi (Pi)
 
 Pi 5'te 7,8 GiB RAM var; 2026-12-20'de worker sınırı 1536m iken 4,1 GiB boştaydı. `mem_limit` bir tavandır,
@@ -739,15 +855,17 @@ ayrılmış bellek değildir: konteyner sınırı aşarsa çekirdek o konteyneri
 | Bileşen | Sınır / ayar | Not |
 |---|---|---|
 | `traffic_timescaledb` | `mem_limit: 2g` | shared_buffers 384MB, maintenance_work_mem 192MB, work_mem 12MB (sorgu düğümü başına, en çok 40 bağlantı); effective_cache_size 1GB yalnız planlayıcı ipucu |
-| `traffic_redis` | `mem_limit: 384m` | maxmemory 256mb (allkeys-lru) + AOF yeniden yazma payı |
+| `traffic_redis` | `mem_limit: 768m` (eskiden 384m) | maxmemory 512mb (volatile-lru; eskiden 256mb allkeys-lru) + AOF yeniden yazma payı; yukarıdaki "Redis belleği" |
 | `traffic_api` | `mem_limit: 1g` | modelleri okur; önbellekte olmayan tahmini istekte üretir |
 | `traffic_frontend` | `mem_limit: 128m` | nginx |
 | `traffic_migrate` | `mem_limit: 512m` | tek seferlik; api ve worker başlamadan biter, toplama girmez |
-| `traffic_worker` | `mem_limit: 2560m` (eskiden 1536m) | aşağıdaki üç kalem aynı sınırı paylaşır; `MALLOC_ARENA_MAX=2` |
-| ├ worker süreci | — | ARQ + 22 job; tabanı deploy sonrası retrain dışı bir saatte `docker stats` ile ölçülür |
+| `traffic_worker` | `mem_limit: 2560m` (eskiden 1536m) | aşağıdaki kalemler aynı sınırı paylaşır; `MALLOC_ARENA_MAX=2`, `ARROW_DEFAULT_MEMORY_POOL=system` |
+| ├ worker süreci | — | ARQ + 25 job; boşta ~625 MB (2026-12, segment tahmini öncesi `docker stats`) |
+| ├ segment tahmini (her 15 dk) | — | +378 MB kalıcı (model + 7 günlük panel + boosters), tur sırasında tepe +524 MB; toplam ~1,0 GB kalıcı, ~1,15 GB tepe (Linux arm64 konteynerde ölçüldü, 14.246 segment) |
+| ├ segment profil yenileme (Pazartesi 02:40) | `PROFILE_CHUNK_ROWS=500` | ~30 sn boyunca tepe +271 MB |
 | ├ DuckDB (backfill, her saat :25) | `SEGFC_DUCKDB_MEMORY_LIMIT=512MB`, `SEGFC_DUCKDB_THREADS` ≤ 2 | saat dosyası başına sorgu; gerçek kullanım sınırın çok altında (Mac: 3,5M satırlık gün 32 MB sınırla toplandı) |
 | └ retrain alt süreci (Pazar 02:00) | `oom_score_adj=1000` | import tabanı ~257 MB (Mac); derin backfill'in DuckDB'si de bu süreçte, eğitimden önce (≤ 512MB); tepe `retrain:last_report` → `peak_rss_mb`. Eskiden worker içinde toplam tepe 1419 MB'tı |
-| Toplam sınır | 6144 MiB (6,0 GiB) | 2048 + 384 + 1024 + 2560 + 128; işletim sistemi, Docker ve sayfa önbelleğine ~1,8 GiB kalır |
+| Toplam sınır | 6528 MiB (6,4 GiB) | 2048 + 768 + 1024 + 2560 + 128; işletim sistemi, Docker ve sayfa önbelleğine ~1,4 GiB kalır |
 
 En kötü durum Pazar 02:00–03:00: retrain alt süreci tepedeyken :25 backfill'i de DuckDB çalıştırır. Worker
 sınırı aşılırsa çekirdek `oom_score_adj=1000` yüzünden alt süreci öldürür. Worker ve diğer job'lar sürer,
@@ -755,11 +873,16 @@ sınırı aşılırsa çekirdek `oom_score_adj=1000` yüzünden alt süreci öld
 iş parçacığı başına açtığı arena sayısını 2 ile sınırlar. LightGBM, DuckDB ve `asyncio.to_thread`
 iş parçacıklarının bıraktığı bellek dağınık arenalarda kalıp RSS'i şişirmez; karşılığında biraz CPU harcanır.
 Alt süreç bu değişkeni worker'dan miras alır.
+`ARROW_DEFAULT_MEMORY_POOL=system`: pyarrow'un varsayılan mimalloc havuzu parquet okumalarından sonra belleği
+işletim sistemine geri vermiyor. Segment paneli 7 günlük depo okununca kalıcı +286 MB idi, system havuzuyla +86 MB
+(panelin kendisi 46 MB). Ölçüm: aynı imaj, Linux arm64, `--memory 2560m`, `MALLOC_ARENA_MAX=2`.
 
 ```bash
 docker stats --no-stream traffic_worker traffic_timescaledb traffic_api traffic_redis traffic_frontend
 docker inspect traffic_worker --format '{{.HostConfig.Memory}}'     # 2684354560 (= 2560m)
 docker exec traffic_worker env | grep MALLOC_ARENA_MAX                # MALLOC_ARENA_MAX=2
+docker exec traffic_worker env | grep ARROW_DEFAULT_MEMORY_POOL       # ARROW_DEFAULT_MEMORY_POOL=system
+docker inspect traffic_redis --format '{{.HostConfig.Memory}}'      # 805306368 (= 768m)
 # retrain sırasında (Pazar 02:00–03:00): alt sürecin pid'i ve oom_score_adj'i (1000 beklenir)
 docker exec traffic_worker sh -c 'for p in /proc/[0-9]*; do grep -aq "spawn_mai[n]" "$p/cmdline" 2>/dev/null && echo "$(basename "$p") $(cat "$p/oom_score_adj")"; done'
 ```

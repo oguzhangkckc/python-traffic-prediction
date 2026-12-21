@@ -324,7 +324,8 @@ async def test_unified_startup_returns_without_waiting_for_catchup(monkeypatch):
     monkeypatch.setattr(lw, "location_startup_catchup", slow_catchup)
     queue = _Queue()
     await asyncio.wait_for(job_manager._unified_startup({"redis": queue}), timeout=2)
-    assert queue.jobs == ["location_startup_catchup"]
+    # segment tahmini de kuyruğa atılır (2 dk ertelemeli), açılışı bloklamaz
+    assert queue.jobs == ["location_startup_catchup", "segment_forecast_startup"]
 
 
 @pytest.mark.parametrize("hours", [lw.MATERIALIZE_HOURS])

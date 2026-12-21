@@ -5,6 +5,9 @@ için tahmin üret.
 Panel gereksinimi: origin bin'i panelin son kolonu olmalı (son TAMAMLANMIŞ bin). Haftalık lag
 özellikleri için panel en az 7 gün + 1 saat geriye gitmeli; daha kısa panelde bu özellikler
 NaN olur (model yine çalışır, doğruluk biraz düşer).
+
+Ufuk başına sunulan tahminci artefaktın meta.serving'inden gelir (model / persistence / profile);
+baseline sunulan ufkun LightGBM modeli hiç yüklenmez.
 """
 
 from __future__ import annotations
@@ -18,8 +21,15 @@ import pandas as pd
 
 from src.segment_forecast.calendar import calendar_arrays
 from src.segment_forecast.features import FeatureContext
-from src.segment_forecast.model import Artifact
-from src.segment_forecast.profile import RATIO_MAX, ProfileBank, ratio_to_class, to_ratio
+from src.segment_forecast.model import (
+    Artifact,
+    model_ratio,
+    partial_days,
+    persistence_ratio,
+    profile_ratio,
+    update_manifest_entry,
+)
+from src.segment_forecast.profile import ProfileBank, ratio_to_class, to_ratio
 from src.segment_forecast.store import Panel
 
 logger = logging.getLogger(__name__)
@@ -37,6 +47,7 @@ class ForecastResult:
     ratio: dict[int, np.ndarray]
     congestion_class: dict[int, np.ndarray] # h → (S,) int8 (1..4)
     has_recent_data: np.ndarray             # (S,) son 1 saatte veri var mı
+    served: dict[int, str]                  # h → model | persistence | profile
 
     def target_bin_start(self, h: int) -> pd.Timestamp:
         # h dk ufuk = origin'den k bin sonrası; k=1 → origin bitişinde başlayan bin
@@ -64,6 +75,10 @@ class SegmentForecaster:
         self.horizons = [int(h) for h in self.meta["horizons_min"]]
         self.features = list(self.meta["features"])
         self.use_weather = bool(self.meta.get("use_weather"))
+        self.serving = {int(h): (v or {}).get("kind") or "model" for h, v in (self.meta.get("serving") or {}).items()}
+
+    def served(self, h: int) -> str:
+        return self.serving.get(int(h), "model")
 
     @classmethod
     def load(cls, root: str | Path, version: str | None = None) -> "SegmentForecaster":
@@ -77,11 +92,13 @@ class SegmentForecaster:
     def seg_ids(self) -> np.ndarray:
         return self.art.seg_ids
 
-    def refresh_profile(self, store, end: pd.Timestamp, window_days: int, chunk_rows: int = 3000) -> dict:
+    def refresh_profile(self, store, end: pd.Timestamp, window_days: int, chunk_rows: int = 1500,
+                        min_day_hours: int | None = None) -> dict:
         """Modeli yeniden eğitmeden haftalık profili son `window_days` günlük veriyle yenile.
 
-        Segmentler parça parça okunur (bellek ~ chunk_rows × gün × 96 × 4 bayt).
-        Döner: kullanılan gün sayısı ve kapsama.
+        Segmentler parça parça okunur (bellek ~ chunk_rows × gün × 96 × 4 bayt, medyan kopyalarıyla birkaç
+        katı). Depoda min_day_hours'tan az saati olan günler (varsayılan eğitimdeki değer) profile girmez.
+        Döner: kullanılan gün sayısı, dışarıda kalan gün sayısı ve kapsama.
         """
         from src.segment_forecast.profile import _finalize, _raw_profile
         from src.segment_forecast.store import load_panel
@@ -90,6 +107,9 @@ class SegmentForecaster:
         per_day = 1440 // bm
         end = pd.Timestamp(end)
         start = end - pd.Timedelta(days=window_days)
+        min_hours = min_day_hours if min_day_hours is not None else int(
+            (self.meta.get("config") or {}).get("min_day_hours", 20))
+        excluded = partial_days(store, start.date(), (end - pd.Timedelta(microseconds=1)).date(), min_hours)
         seg = self.art.seg_ids
         S = len(seg)
         P = per_day
@@ -101,6 +121,9 @@ class SegmentForecaster:
         for r0 in range(0, S, chunk_rows):
             r1 = min(S, r0 + chunk_rows)
             panel = load_panel(store, start, end, bm, seg_ids=seg[r0:r1])
+            for d in excluded:
+                lo = panel.index_of(pd.Timestamp(d, tz="UTC"))
+                panel.speed[:, max(lo, 0):lo + P] = np.nan
             if cal is None:
                 cal = calendar_arrays(panel.times(), bm)
             R = to_ratio(panel.speed, self.art.statics.ff[r0:r1])
@@ -111,7 +134,8 @@ class SegmentForecaster:
         if coverage < 0.05:
             raise ValueError(f"Profil yenileme için yetersiz veri (kapsama %{100 * coverage:.1f})")
         self.art.profile = _finalize(prof_dow, prof_dt, seg_slot)
-        return {"window_days": window_days, "coverage": round(coverage, 4), "end": str(end)}
+        return {"window_days": window_days, "excluded_days": len(excluded), "coverage": round(coverage, 4),
+                "end": str(end)}
 
     def save_profile(self, root: str | Path) -> Path:
         d = Path(root) / self.version
@@ -127,6 +151,7 @@ class SegmentForecaster:
         if target.exists():
             target.replace(d / "profile.prev.npz")
         tmp.replace(target)
+        update_manifest_entry(d, "profile.npz")
         return target
 
     def history_bins_needed(self) -> int:
@@ -150,12 +175,19 @@ class SegmentForecaster:
         si = np.arange(S)
         o = T - 1
         oi = np.full(S, o)
-        speeds, ratios, classes = {}, {}, {}
-        prof_idx = self.features.index("prof_t")
+        speeds, ratios, classes, served = {}, {}, {}, {}
         for h in self.horizons:
             k = h // bm
-            X = ctx.matrix(si, oi, k, self.features)
-            r = np.clip(X[:, prof_idx] + self.art.boosters[h].predict(X), 0.02, RATIO_MAX).astype(np.float32)
+            f = ctx.build(si, oi, k, use_weather=self.use_weather)
+            served[h] = kind = self.served(h)
+            if kind == "model":
+                X = np.column_stack([f[n] for n in self.features]).astype(np.float32)
+                r = model_ratio(f, self.art.boosters[h].predict(X))
+            elif kind == "persistence":
+                r = persistence_ratio(f)
+            else:
+                r = profile_ratio(f)
+            r = r.astype(np.float32)
             ratios[h] = r
             speeds[h] = (r * self.art.statics.ff).astype(np.float32)
             classes[h] = ratio_to_class(r, self.art.statics.thresholds)
@@ -172,4 +204,5 @@ class SegmentForecaster:
             ratio=ratios,
             congestion_class=classes,
             has_recent_data=recent,
+            served=served,
         )

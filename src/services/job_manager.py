@@ -55,7 +55,16 @@ from src.services.location_worker import (
     materialize_location_measurements,
     sync_location_segments,
 )
-from src.services.segment_forecast_worker import aggregate_segment_bins, export_daily_segment_bins
+from src.services.segment_forecast_worker import (
+    aggregate_segment_bins,
+    backup_segment_artifact,
+    enqueue_segment_forecast_startup,
+    evaluate_segment_forecasts,
+    export_daily_segment_bins,
+    generate_segment_forecasts,
+    refresh_segment_profile,
+    segment_forecast_startup,
+)
 from src.services.job_heartbeat import mark_worker_started, with_heartbeat
 from src.services.monitor_worker import daily_summary, monitor_system
 from src.services.model_worker import compute_forecast_metrics, retrain_location_models
@@ -287,6 +296,33 @@ _JOBS = [
         hour=5,
         minute=15,
     ),
+    # ── Segment tahmini (Faz 6a) ──────────────────────────────────────────────
+    _job(
+        "Tüm segmentler × 8 ufuk tahmini (model ya da ufkun backtest'te seçilen baseline'ı) → Redis segfc:*; "
+        "model artefaktı yoksa sessizce atlar (monitor: segment modeli yok).",
+        "Her 15 dakikada (:03, :18, :33, :48; toplamadan 2 dk sonra)",
+        generate_segment_forecasts,
+        timedelta(minutes=45),
+        minute={3, 18, 33, 48},
+    ),
+    _job(
+        "Önceki saatin segment tahminlerini gerçekleşen 15 dk özetleriyle karşılaştırır → "
+        "segment_forecast_metrics (saat × ufuk toplu satır, 90 gün).",
+        "Her saat :52",
+        evaluate_segment_forecasts,
+        timedelta(hours=3),
+        minute=52,
+    ),
+    _job(
+        "Segment haftalık profilini son 56 günün bin deposuyla yeniler (model yeniden eğitilmez; parça günler hariç).",
+        "Pazartesi 02:40 (Pazar 02:00–04:00 kümesinden sonra)",
+        refresh_segment_profile,
+        _WEEKLY,
+        weekday=0,
+        hour=2,
+        minute=40,
+        timeout=1800,
+    ),
 ]
 
 JOB_REGISTRY: dict[str, JobDefinition] = {job.name: job for job in _JOBS}
@@ -304,6 +340,7 @@ async def _unified_startup(ctx: dict) -> None:
     except Exception:
         logger.exception("Unified worker startup failed; continuing without startup tasks")
     await enqueue_startup_catchup(ctx)
+    await enqueue_segment_forecast_startup(ctx)
     logger.info("Worker açılışı %.1fs sürdü; cron'lar başlıyor", time.monotonic() - t0)
 
 async def _monitoring_startup() -> None:
@@ -333,7 +370,10 @@ class UnifiedWorkerSettings:
     Çalıştırma: arq src.services.job_manager.UnifiedWorkerSettings
     """
 
-    functions = [job.fn for job in JOB_REGISTRY.values()] + [location_startup_catchup]
+    # Cron olmayan, kuyruğa atılan job'lar: açılış catch-up'ları ve segment artefaktı B2 yedeği
+    functions = [job.fn for job in JOB_REGISTRY.values()] + [
+        location_startup_catchup, segment_forecast_startup, backup_segment_artifact,
+    ]
     cron_jobs = [job.cron_job for job in JOB_REGISTRY.values()]
     on_startup = _unified_startup
     on_shutdown = _unified_shutdown

@@ -97,6 +97,16 @@ class BinStore:
                          pc.less(col, pa.scalar(lo + timedelta(days=1), col.type)))
         return {int(h) for h in pc.unique(pc.hour(pc.filter(col, inside))).to_pylist()}
 
+    def segment_ids(self, start: pd.Timestamp, end: pd.Timestamp) -> np.ndarray:
+        """[start, end) günlerinde görülen segmentler (artan sıralı; yalnız segment_id kolonu okunur)."""
+        seen: set[int] = set()
+        for d in _days_between(_utc(start), _utc(end)):
+            p = self.day_path(d)
+            if p.exists():
+                col = pq.read_table(p, columns=["segment_id"]).column("segment_id")
+                seen.update(pc.unique(col).to_pylist())
+        return np.array(sorted(seen), dtype=np.int64)
+
     def day_rows(self, day: date) -> int:
         path = self.day_path(day)
         return pq.ParquetFile(path).metadata.num_rows if path.exists() else 0
@@ -179,6 +189,14 @@ def _utc(ts) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tz is None else ts.tz_convert("UTC")
 
 
+def _days_between(start: pd.Timestamp, end: pd.Timestamp) -> list[date]:
+    """[start, end) aralığının değdiği UTC günleri."""
+    if end <= start:
+        return []
+    first, last = start.date(), (end - pd.Timedelta(microseconds=1)).date()
+    return [first + timedelta(days=i) for i in range((last - first).days + 1)]
+
+
 @dataclass
 class Panel:
     """Yoğun (segment × zaman) matrisleri. Eksik değer: speed=NaN, cc=0."""
@@ -211,6 +229,40 @@ class Panel:
         return float(np.isfinite(self.speed).mean()) if self.speed.size else 0.0
 
 
+def empty_panel(seg_ids: np.ndarray, start: pd.Timestamp, end: pd.Timestamp, bin_minutes: int) -> Panel:
+    seg_ids = np.asarray(seg_ids, dtype=np.int64)
+    if len(seg_ids) > 1 and not (np.diff(seg_ids) > 0).all():
+        raise ValueError("seg_ids artan sıralı olmalı")
+    start = _utc(start)
+    T = max(0, int((_utc(end) - start) // pd.Timedelta(minutes=bin_minutes)))
+    S = len(seg_ids)
+    return Panel(seg_ids=seg_ids, t0=start, bin_minutes=bin_minutes,
+                 speed=np.full((S, T), np.nan, dtype=np.float32), cc=np.zeros((S, T), dtype=np.int8))
+
+
+def fill_panel(panel: Panel, df: pd.DataFrame) -> int:
+    """Uzun formatlı bin satırlarını panele yazar (listede olmayan segment / aralık dışı zaman atılır).
+    Gün gün çağrılabilsin diye: bellek tüm aralığın değil tek çerçevenin boyutuna bağlı. Yazılan satır sayısı."""
+    S, T = panel.S, panel.T
+    if not len(df) or not S or T <= 0:
+        return 0
+    seg_ids = panel.seg_ids
+    sid = df["segment_id"].to_numpy().astype(np.int64)
+    row = np.searchsorted(seg_ids, sid)
+    row_ok = (row < S) & (seg_ids[np.minimum(row, S - 1)] == sid)
+    bs = pd.DatetimeIndex(df["bin_start"])
+    if bs.tz is None:
+        bs = bs.tz_localize("UTC")
+    col = ((bs - panel.t0) // panel.bin_delta).to_numpy()
+    ok = row_ok & (col >= 0) & (col < T)
+    r, c = row[ok], col[ok]
+    panel.speed[r, c] = df["speed_kmh"].to_numpy(dtype=np.float32, na_value=np.nan)[ok]
+    if "congestion_class" in df.columns:
+        ccv = pd.to_numeric(df["congestion_class"], errors="coerce").fillna(0).to_numpy()
+        panel.cc[r, c] = np.clip(ccv[ok], 0, 127).astype(np.int8)
+    return int(ok.sum())
+
+
 def panel_from_frame(
     df: pd.DataFrame,
     start: pd.Timestamp,
@@ -223,36 +275,11 @@ def panel_from_frame(
     seg_ids verilirse panel satırları bu sırayla olur (artefakttaki segment listesi);
     listede olmayan segmentler atılır, veride olmayanlar NaN kalır.
     """
-    start = _utc(start)
-    end = _utc(end)
-    delta = pd.Timedelta(minutes=bin_minutes)
-    T = int((end - start) // delta)
     if seg_ids is None:
         seg_ids = np.unique(df["segment_id"].to_numpy()).astype(np.int64)
-    else:
-        seg_ids = np.asarray(seg_ids, dtype=np.int64)
-    order = np.argsort(seg_ids)
-    if not np.array_equal(order, np.arange(len(seg_ids))):
-        raise ValueError("seg_ids artan sıralı olmalı")
-
-    S = len(seg_ids)
-    speed = np.full((S, T), np.nan, dtype=np.float32)
-    cc = np.zeros((S, T), dtype=np.int8)
-    if len(df) and S and T > 0:
-        sid = df["segment_id"].to_numpy().astype(np.int64)
-        row = np.searchsorted(seg_ids, sid)
-        row_ok = (row < S) & (seg_ids[np.minimum(row, S - 1)] == sid)
-        bs = pd.DatetimeIndex(df["bin_start"])
-        if bs.tz is None:
-            bs = bs.tz_localize("UTC")
-        col = ((bs - start) // delta).to_numpy()
-        ok = row_ok & (col >= 0) & (col < T)
-        r, c = row[ok], col[ok]
-        speed[r, c] = df["speed_kmh"].to_numpy(dtype=np.float32, na_value=np.nan)[ok]
-        if "congestion_class" in df.columns:
-            ccv = pd.to_numeric(df["congestion_class"], errors="coerce").fillna(0).to_numpy()
-            cc[r, c] = np.clip(ccv[ok], 0, 127).astype(np.int8)
-    return Panel(seg_ids=seg_ids, t0=start, bin_minutes=bin_minutes, speed=speed, cc=cc)
+    panel = empty_panel(seg_ids, start, end, bin_minutes)
+    fill_panel(panel, df)
+    return panel
 
 
 def load_panel(
@@ -263,9 +290,14 @@ def load_panel(
     seg_ids: np.ndarray | None = None,
     min_coverage: float = 0.0,
 ) -> Panel:
-    """Depodan panel oku. min_coverage > 0 ise çok az verisi olan segmentleri at."""
-    df = store.read_range(start, end, segment_ids=seg_ids)
-    panel = panel_from_frame(df, start, end, bin_minutes, seg_ids)
+    """Depodan panel oku (gün gün; bellek panel + tek gün). min_coverage > 0 ise çok az verisi olan
+    segmentleri at."""
+    start, end = _utc(start), _utc(end)
+    panel = empty_panel(store.segment_ids(start, end) if seg_ids is None else seg_ids, start, end, bin_minutes)
+    for d in _days_between(start, end):
+        lo = max(start, pd.Timestamp(d, tz="UTC"))
+        hi = min(end, pd.Timestamp(d + timedelta(days=1), tz="UTC"))
+        fill_panel(panel, store.read_range(lo, hi, segment_ids=seg_ids))
     if seg_ids is None and min_coverage > 0 and panel.S:
         cov = np.isfinite(panel.speed).mean(axis=1)
         keep = cov >= min_coverage

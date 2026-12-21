@@ -10,7 +10,8 @@ src/
   api/              # Presentation layer (FastAPI)
     main.py         # App init, lifespan, CORS, routes
     dependencies.py # Dependency injection (all DI wiring)
-    v1/routes/      # health.py, predictions.py, traffic.py
+    v1/routes/      # health.py, predictions.py, traffic.py, segments.py, segment_forecast.py (yalnız Redis +
+                    #   segment_forecast_metrics okur), admin.py
     v1/schemas/     # Request/response DTOs
   core/             # Domain layer (zero dependencies)
     entities/models.py    # Pydantic domain models (TrafficMeasurement, WeatherData, Prediction, etc.)
@@ -71,9 +72,12 @@ src/
                            #   günlük takas kontrolü); referans reference/detector_profiles_2025.json (commit'li)
     worker.py              # ARQ job fonksiyonları: generate_predictions, collect_weather
     segment_worker.py      # ARQ job fonksiyonları: collect_segment_traffic, sync_tunnel_segments
-    segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins + export_daily_segment_bins
-                           #   bağlı (Faz 3a; export son 20 günde depoda eksik saatleri 15m'den merge_day ile
-                           #   onarır); tahmin/profil/doğrulama job'ları henüz bağlı değil (Faz 6)
+    segment_forecast_worker.py # Segment tahmini job'ları: aggregate_segment_bins, export_daily_segment_bins (son 20
+                           #   günde depoda eksik saatleri 15m'den merge_day ile onarır), generate_segment_forecasts
+                           #   (15 dk; panel bellekte, son 2 saat 15m'den, 6 sa'te bir tam; ufkun sunulan tahmincisi →
+                           #   Redis segfc:*, hepsi TTL'li), evaluate_segment_forecasts (:52 → segment_forecast_metrics,
+                           #   saat × ufuk), refresh_segment_profile (Pzt 02:40), segment_forecast_startup (açılış +2 dk),
+                           #   backup_segment_artifact (B2 models/segment/<sürüm>/, boyut + SHA-1, b2_backup.json)
     location_measurements.py # TKM 15 dk bin → lokasyon saatlik ölçümü (source='tkm_segment'), eksik saat
                            #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL;
                            #   fetcher'lar depoyu yalnız birleştirir, oturmamış günü yazmaz, yerel kopya yalnız
@@ -109,12 +113,18 @@ src/
                            #   archive_recovery_pending, archive_chunks (en eski chunk > retention + 48 sa),
                            #   b2_access (6 sa'de bir; yetki critical, kota warning →
                            #   2 sıfırlamada critical, ağ warning), restore_drill_stale (8 gün), disk,
-                           #   predictions_stale, predictions_degraded, secret_expiry, calendar_package
+                           #   predictions_stale, predictions_degraded, secret_expiry, calendar_package,
+                           #   segfc_model (segment artefaktı yok), redis_memory (used_memory > %70 maxmemory)
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
                      # (arşiv → 15 dk bin deposu, profil, graf, özellikler, ufuk başına
-                     #  LightGBM, backtest, inference, sentetik veri, CLI). Faz 0'da eklendi.
+                     #  LightGBM, backtest, inference, sentetik veri, CLI). Faz 0'da eklendi, Faz 6a'da canlı.
+                     # Backtest her ufukta model / persistence / profil; model en iyi baseline'dan ≥ %2 iyi değilse
+                     #  o ufukta baseline sunulur (meta.json serving). Profilde tatil + dini arife = Pazar.
+                     #  < 20 saatli günler eğitim/profil/backtest dışı (baş/son kırpılır, aradakiler maskelenir).
+                     #  Artefakt manifest.json (boyut + sha256); cli verify-artifact / activate (LATEST atomik);
+                     #  booster'lar ilk kullanımda yüklenir (baseline sunulan ufkun modeli belleğe girmez)
                      # ingest.aggregate_files: saat dosyası başına bir DuckDB sorgusu, Arrow'da birleşir (tam gün tek
                      #  sorguda Pi'de OOM veriyordu); threads ≤ 2, preserve_insertion_order=false, taşma spill_dir'e
   infrastructure/   # Infrastructure concerns
@@ -157,7 +167,7 @@ config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, Tk
                     #                    SegmentForecast, Retrain)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0021)
+migrations/         # Alembic migrations (0001→0022)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -229,12 +239,13 @@ pytest tests/integration -m integration
 cd docker && docker compose -f docker-compose.dev.yml -f docker-compose.dev.redis6380.yml up -d timescaledb redis
 # ve komutları REDIS_PORT=6380 ile çalıştır
 
-# Segment tahmini CLI (job'lara bağlı değil; tüm alt komutlar: --help)
+# Segment tahmini CLI (eğitim/ingest elle; tüm alt komutlar: --help)
 python -m src.segment_forecast.cli synth --out /tmp/synth --days 63 --segments 500
 python -m src.segment_forecast.cli ingest --archive-root /tmp/synth --from 2026-09-20 --to 2026-11-22 --store /tmp/synth_bins
 python -m src.segment_forecast.cli train --store /tmp/synth_bins --geometry /tmp/synth/segment_geometry.json --models-dir /tmp/synth_models
 # Gerçek veri: ingest-b2 (indirme remote'undan gün gün; --threads/--memory-limit), export-geometry, predict
 # Bin deposunun gün/saat/satır durumu (eksik saatli günler işaretli): store-status --store <dir> [--incomplete]
+# Artefakt: verify-artifact --version <v> (manifest), activate --version <v> (doğrularsa LATEST); Pi'ye kopyalama docs/ops.md
 
 # Arşiv kurtarma (recover_archive job'unun elle hali; önce --dry-run; ARCHIVE_RECOVERY_ENABLED=false iken de çalışır)
 python -m src.scripts.archive.recover --dry-run
@@ -279,17 +290,24 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - `GET/POST /api/v1/admin/calendar-overrides`, `DELETE /api/v1/admin/calendar-overrides/{YYYY-MM-DD}` —
   elle takvim istisnaları (admin JWT; kind = holiday | half_day | workday). Yazma sonrası API
   cache'i anında, worker cache'i saatlik yenilenir. Admin panelinde "Ayarlar → Takvim istisnaları"
+- `GET /api/v1/segments/forecast?horizon=60` (Redis segfc:h:{dk} ham JSON; yoksa 404, desteklenmeyen ufuk 422),
+  `/segments/forecast/meta` (sürüm, sunulan tahminci, backtest), `/segments/forecast/segment/{id}`,
+  `/segments/forecast/metrics?hours=24` (segment_forecast_metrics n-ağırlıklı + backtest)
 
 ## Configuration
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
-- SEGFC_* (segment tahmini; BIN_MINUTES/BINS_DIR/TMP_DIR/DUCKDB_* Faz 3a job'larınca kullanılıyor) → `.env.example`
+- SEGFC_* (segment tahmini) → `.env.example`; prod'da compose worker'a ARTIFACTS_DIR / BINS_DIR / GEOMETRY_PATH'i
+  volume altına sabitler (/var/lib/traffic-archive/segment_forecast/models, …/segment_bins, …/segment_geometry.json)
 - PREDICTION_MAX_DATA_AGE_HOURS=3 (bundan eski gerçek ölçümle tahmin degraded)
 - LOCATION_GUARD_MIN_COVERAGE=0.80, LOCATION_GUARD_MAX_REMAPS=3 (sync_location_segments; .env.example)
 - RETRAIN_* (yeniden eğitim; .env.example). MODELS_DIR: prod'da compose sabitler
   (/var/lib/traffic-archive/models, api'de salt okunur); retrain imajdaki models_saved/'e yazmayı reddeder.
   Registry boşsa tahmin imajdaki 1.0.0 modeline düşer; ilk retrain 12 modeli 1.0.0 / detector-2025 kaydeder
-- Prod bellek: worker `mem_limit: 2560m` + `MALLOC_ARENA_MAX=2` (compose); worker süreci, retrain alt süreci ve
-  DuckDB (SEGFC_DUCKDB_MEMORY_LIMIT) bu sınırı paylaşır. Bütçe tablosu docs/ops.md "Bellek bütçesi (Pi)"
+- Prod bellek: worker `mem_limit: 2560m` + `MALLOC_ARENA_MAX=2` + `ARROW_DEFAULT_MEMORY_POOL=system` (compose;
+  mimalloc havuzu parquet okumasından sonra ~230 MB tutuyordu); worker süreci, segment tahmini (+378 MB kalıcı),
+  retrain alt süreci ve DuckDB (SEGFC_DUCKDB_MEMORY_LIMIT) bu sınırı paylaşır. Bütçe docs/ops.md "Bellek bütçesi (Pi)"
+- Redis: maxmemory 512mb + volatile-lru (compose); yalnız TTL'li anahtarlar atılır, yeni cache anahtarı TTL'siz
+  yazılmaz. monitor redis_memory %70'te warning (docs/ops.md "Redis belleği")
 - Bin deposu (`BinStore`) gün başına bir parquet; `merge_day` mevcut satırı korur, depoyu yalnız açık
   `--overwrite` (ingest / ingest-b2 CLI) kısaltabilir
 - ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)
@@ -390,7 +408,11 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
       şampiyon yalnız train_to sonrasında değerlendirilir, yeni aday (challenger/profil, yakınsa profil) şampiyondan
       ≥ %2 iyi olmalı, parça günler
       eğitimden çıkar, derin B2 günü indirmeden önce listelenir, metriklerde model_name (migration 0021)
-- [ ] Faz 6–8: plan dosyasında; her fazın raporu dosyanın sonundaki "Faz Raporları"nda
+- [x] Faz 6a — segment tahmini canlı: ilk eğitim (14.246 segment, report.md Faz Raporu'nda), ufuk başına sunum seçimi
+      (model / persistence / profil, %2 kuralı), job'lar + Redis (volatile-lru, 512mb) + API, saatlik toplu
+      segment_forecast_metrics (migration 0022, 90 gün), artefakt manifest + activate + B2 yedeği, monitor
+      segfc_model / segfc_backup / redis_memory
+- [ ] Faz 6b (frontend ufuk seçici), 6c (aylık trainer), Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

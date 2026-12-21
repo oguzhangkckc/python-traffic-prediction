@@ -146,6 +146,7 @@ def test_registry_names_unchanged_and_wrapped():
         "backfill_location_measurements", "export_daily_segment_bins",
         "enforce_retention_backstop", "recover_archive", "sync_location_segments", "restore_drill",
         "retrain_location_models", "compute_forecast_metrics",
+        "generate_segment_forecasts", "evaluate_segment_forecasts", "refresh_segment_profile",
     ]
     for name, job in JOB_REGISTRY.items():
         assert job.name == name
@@ -154,10 +155,13 @@ def test_registry_names_unchanged_and_wrapped():
         assert job.cron_job.coroutine is job.fn
         assert hasattr(job.fn, "__wrapped__"), f"{name} heartbeat ile sarılmamış"
         assert job.max_silence > timedelta(0)
-    # cron olmayan, açılışta kuyruğa atılan tek job
+    # cron olmayan, kuyruğa atılan job'lar (açılış toparlamaları + segment artefakt yedeği)
     from src.services.location_worker import STARTUP_CATCHUP_JOB
+    from src.services.segment_forecast_worker import BACKUP_JOB, STARTUP_JOB
 
-    assert [f.__qualname__ for f in UnifiedWorkerSettings.functions] == [*names, STARTUP_CATCHUP_JOB]
+    assert [f.__qualname__ for f in UnifiedWorkerSettings.functions] == [
+        *names, STARTUP_CATCHUP_JOB, STARTUP_JOB, BACKUP_JOB,
+    ]
     assert [c.name for c in UnifiedWorkerSettings.cron_jobs] == [f"cron:{n}" for n in names]
 
 
@@ -180,6 +184,9 @@ def test_max_silence_values():
     assert silence["restore_drill"] == timedelta(hours=26)
     assert silence["retrain_location_models"] == timedelta(days=8)
     assert silence["compute_forecast_metrics"] == timedelta(hours=26)
+    assert silence["generate_segment_forecasts"] == timedelta(minutes=45)
+    assert silence["evaluate_segment_forecasts"] == timedelta(hours=3)
+    assert silence["refresh_segment_profile"] == timedelta(days=8)
 
 
 def test_location_jobs_schedule():
@@ -213,6 +220,21 @@ def test_model_jobs_schedule():
     metrics = JOB_REGISTRY["compute_forecast_metrics"].cron_job
     summary = JOB_REGISTRY["daily_summary"].cron_job
     assert (metrics.hour, metrics.minute) == (5, 15) and metrics.hour < summary.hour
+
+
+def test_segment_forecast_jobs_schedule():
+    from src.services.job_manager import JOB_REGISTRY
+
+    generate = JOB_REGISTRY["generate_segment_forecasts"].cron_job
+    aggregate = JOB_REGISTRY["aggregate_segment_bins"].cron_job
+    assert generate.minute == {3, 18, 33, 48}
+    # tahmin, bin'i yazan aggregate'ten 2 dk sonra koşar
+    assert {m - 2 for m in generate.minute} == aggregate.minute
+    assert JOB_REGISTRY["evaluate_segment_forecasts"].cron_job.minute == 52
+    profile = JOB_REGISTRY["refresh_segment_profile"].cron_job
+    assert (profile.weekday, profile.hour, profile.minute) == (0, 2, 40)
+    retrain = JOB_REGISTRY["retrain_location_models"].cron_job
+    assert profile.weekday != retrain.weekday
 
 
 # ── TKM metrikleri ────────────────────────────────────────────────────────────

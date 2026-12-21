@@ -567,7 +567,8 @@ hız + TKM yoğunluk sınıfı (1–4) tahmini üretir. Ufuk başına global Lig
 değil), zaman sızıntısı olmayan profil ve özellikler, persistence + profil baseline'larına karşı
 backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker.py`'de hazır.
 
-- [ ] 6.1 **İlk eğitim (gerçek veriyle):** RAM ≥ 8 GB bir makinede:
+- [x] 6.1 **İlk eğitim (gerçek veriyle):** *(Faz 6a: Mac'te, 2026-11-15 → 12-20, 14.246 segment; report.md
+      aşağıda "Faz 6a" raporunda; Pi'ye kopyalama kullanıcıda)* RAM ≥ 8 GB bir makinede:
       ```
       python -m src.segment_forecast.cli ingest-b2 --from <arşivin ilk günü> --store /data/segment_bins
       python -m src.segment_forecast.cli export-geometry --out /data/segment_geometry.json
@@ -577,14 +578,14 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
       gerekirse hiperparametre/özellik ayarı istenecek). Bin deposu ve artefaktı Pi'deki
       `traffic_archive` volume'üne kopyala (`/var/lib/traffic-archive/segment_bins`,
       `/var/lib/traffic-archive/segment_forecast/models`).
-- [ ] 6.2 **Compose:** worker'a `SEGFC_ARTIFACTS_DIR`, `SEGFC_BINS_DIR`, `SEGFC_GEOMETRY_PATH`
+- [x] 6.2 **Compose:** *(Faz 6a)* worker'a `SEGFC_ARTIFACTS_DIR`, `SEGFC_BINS_DIR`, `SEGFC_GEOMETRY_PATH`
       (hepsi volume altında). API yalnızca Redis okur.
-- [ ] 6.3 **Job'ları bağla:** `generate_segment_forecasts` (`{3,18,33,48}`, max_silence 45 dk),
+- [x] 6.3 **Job'ları bağla:** *(Faz 6a)* `generate_segment_forecasts` (`{3,18,33,48}`, max_silence 45 dk),
       `evaluate_segment_forecasts` (her saat :52), `export_daily_segment_bins` (00:40 UTC),
       `refresh_segment_profile` (Pazartesi 02:40 UTC), startup'ta `segment_forecast_startup`.
       Model artefaktı yoksa job'lar sessizce atlamalı (bu zaten böyle yazıldı) ama `monitor_system`
       "segment modeli yok" `warning`'i versin.
-- [ ] 6.4 **API:** `src/api/v1/routes/segment_forecast.py`, `main.py`'de include:
+- [x] 6.4 **API:** *(Faz 6a)* `src/api/v1/routes/segment_forecast.py`, `main.py`'de include:
   - `GET /api/v1/segments/forecast?horizon=60` → Redis `segfc:h:{dk}` (ham JSON geçir; yoksa 404;
     desteklenmeyen ufuk 422).
   - `GET /api/v1/segments/forecast/meta` → `segfc:meta`.
@@ -602,7 +603,19 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
       `evaluate-artifact` CLI komutu ekle; yeni model daha iyiyse `LATEST`'i günceller, değilse
       bırakır; sonucu Telegram'a gönderir. systemd unit/timer dosyalarını `deploy/systemd/` altına koy
       ve `docs/ops.md`'ye kurulumunu yaz.
-- [ ] 6.7 Patch'teki worker kodu Postgres'e karşı henüz çalıştırılmadı: dev'de her job'u en az bir kez
+      **Pi kısıtları (2026-12-21 kullanıcı notu; kod 6c'de):**
+      - Pi'de swap yok; RAM 7,8 GiB (DB sınırı 2 GB, worker 2,5 GB). Trainer `mem_limit` en çok 3 GB.
+      - Trainer süreci `oom_score_adj=1000`. Başlamadan önce `MemAvailable` ≥ 3,5 GiB değilse atla + warning.
+      - Eğitim örneği sayısı (`sample_pairs` n_max / `--max-train-rows`) 3 GB'a sığacak şekilde. İlk eğitim
+        Mac'te varsayılan 1,5 M satırla tepe RSS 3,4 GB ölçtü (14.246 segment, 36 gün; `/usr/bin/time`
+        footprint 4,6 GiB). Pi'de daha az satır ve `ARROW_DEFAULT_MEMORY_POOL=system` gerekecek.
+      - `evaluate-artifact` şampiyonu yalnız `train_to` sonrası saatlerde ölçsün. Bu aralık 6 günden kısaysa
+        karar yok (Faz 5b dersi).
+      - Zamanlama Pazar 02:00–04:00 job kümesinden (retrain, tablo yedeği, restore drill) ve Pazartesi 02:40
+        `refresh_segment_profile`'dan uzak olsun.
+      - Bin deposu Nisan–Temmuz günleri eklenince trainer bunları kendiliğinden kullanır (< 20 saatli günler
+        dışarıda).
+- [x] 6.7 *(Faz 6a: `tests/integration/test_segment_forecast_integration.py`)* Patch'teki worker kodu Postgres'e karşı henüz çalıştırılmadı: dev'de her job'u en az bir kez
       çalıştır ve sorunları düzelt (özellikle `_AGG_SQL`, `_LivePanelCache`, Redis pipeline boyutu).
 
 **Kabul kriterleri:** dev/Pi'de her 15 dk Redis anahtarları yenileniyor; `generate_segment_forecasts`
@@ -620,7 +633,8 @@ tetiklenip champion/challenger kararını vermiş.
 - [ ] 7.2 `timescale/timescaledb:latest-pg16` → Pi'de çalışan sürüme sabitle
       (`SELECT extversion FROM pg_extension WHERE extname='timescaledb'`); yükseltme prosedürünü
       `docs/ops.md`'ye yaz. `redis:7-alpine` de minör sürüme sabitlensin.
-- [ ] 7.3 Redis `maxmemory-policy allkeys-lru` → `volatile-lru` (ARQ kuyruk anahtarları
+- [x] 7.3 *(Faz 6a'da yapıldı: 512mb + volatile-lru + `redis_memory` warning; heartbeat / alarm / kesici
+      anahtarları da TTL'li, ayrıntı Faz 6a raporunda)* Redis `maxmemory-policy allkeys-lru` → `volatile-lru` (ARQ kuyruk anahtarları
       atılmasın); tüm cache anahtarlarının TTL'li olduğunu kontrol et.
 - [ ] 7.4 Production açılış kontrolü: `APP_ENV=production` iken `ADMIN_PASSWORD` veya
       `ADMIN_JWT_SECRET` varsayılan değerdeyse `critical` alarm + admin login'i reddet.
@@ -3674,4 +3688,382 @@ Reviewer: engelleyici bulgu yok; aşağıdaki 5 madde aynı branch'te yapıldı.
     `ingest` raporlar.
   - **Profil hava ve son ölçüm görmez:** yağışlı ya da olağandışı günlerde model daha iyi olabilir. Karar
     14 günlük ortalamaya bakar.
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 6a — Segment tahmini canlı (Redis + API)
+- **Branch / PR:** `faz-6a-segment-tahmin` (`main` @ `64dca16`'dan) ·
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/18
+- **Kapsam:**
+  - Plan maddeleri 6.1, 6.2, 6.3, 6.4 ve 6.7; frontend (6.5) ve aylık trainer (6.6) yok.
+  - Faz 5/5b'den taşınan 9 şart (kullanıcının 2026-12-21 talimatı).
+  - 7.3 (Redis volatile-lru) bu fazda yapıldı.
+- **Yapılanlar:**
+  - **Veri ve parça günler (şart 1):**
+    - `train` baştaki ve sondaki < 20 saatli UTC günleri kırpar, aradakileri maskeler (hız NaN, sınıf 0,
+      `origin_ok=False`). Bu günler ne eğitim/doğrulama/test origin'i ne profil girdisi olur.
+    - `TrainConfig.min_day_hours = 20`, CLI `--min-day-hours`. `refresh_profile` aynı kuralı uygular.
+    - Meta'ya yazılan alanlar: `excluded_days`, `train_start`, `train_days`, `train_origin_days`,
+      `min_history_days`.
+    - `load_panel` depoyu gün gün okur; bellek panel + tek gündür (`empty_panel` / `fill_panel`).
+  - **Baseline ve sunum seçimi (şart 2):**
+    - Backtest her ufukta model, persistence ve profil ölçer.
+    - Profil takviminde resmi tatil ∪ dini arife (`holiday_calendar.is_holiday`, 28 Ekim hariç) ∪
+      `SEGFC_EXTRA_HOLIDAYS` → dow 6 (Pazar).
+    - `select_serving`: model en iyi baseline'dan MAE'de en az %2 iyi değilse o ufukta baseline sunulur.
+    - Seçim `meta.json` → `serving`'e yazılır. `SegmentForecaster.predict` ufka göre model / persistence /
+      profil oranı üretir; persistence ve profil backtest'le aynı fonksiyonlardan geçer
+      (`persistence_ratio`, `profile_ratio`, `model_ratio`).
+    - Canlıda seçim `/segments/forecast/meta` → `serving` / `served`'da ve her ufuk yanıtında `served`'da.
+    - Booster'lar ilk kullanımda yüklenir (`BoosterSet`): baseline sunulan ufkun modeli belleğe girmez.
+  - **Rapor (şart 3):** `format_report` şunları yazar:
+    - MAE, kazanç ve sunulan tahminci;
+    - model / persistence / profil için sınıf doğruluğu ve makro-F1;
+    - yoğun saat kırılımı (hafta içi 07–10 ve 17–20 TR; tatil/arife dow 6 olduğu için dışarıda);
+    - serbest akış (gerçek sınıf 1–2) / yoğun (3–4) MAE'si ve yoğun payı;
+    - tarihler, gün sayıları, çıkarılan günler, segment sayısı, süre, tepe RSS.
+  - **Job'lar (6.3):**
+    - `generate_segment_forecasts` (:03/:18/:33/:48, max_silence 45 dk), `evaluate_segment_forecasts`
+      (:52, 3 sa), `refresh_segment_profile` (Pazartesi 02:40, 8 gün, timeout 30 dk).
+    - Kuyruktan `segment_forecast_startup` (açılış +2 dk) ve `backup_segment_artifact`.
+    - `export_daily_segment_bins` Faz 3a'dan beri bağlı. Toplam 25 cron job.
+    - Artefakt yoksa job'lar sessizce atlar (şart 7).
+  - **Panel ve bellek (şart 4):**
+    - Panel worker'da tutulur. Geçmiş günler bin deposundan, bugün ve depoda olmayan saatler
+      `segment_traffic_15m`'den gelir; DB sorguları 2 saatlik parçalar halinde.
+    - Her tur son 8 bin (2 sa) 15m'den yenilenir; 6 saatte bir, segment listesi değişince ya da boşlukta tam
+      yüklenir.
+    - Model yükleme lazy ve önbellekli (sürüm + profil mtime). `predict` thread'de, kilitli (önceki tur
+      sürüyorsa atlar).
+    - Profil yenileme 500 segmentlik parçalarla. Worker'a `ARROW_DEFAULT_MEMORY_POOL=system` eklendi
+      (aşağıda ölçüm).
+  - **Redis (şart 5):**
+    - Bütün `segfc:*` anahtarları TTL'li. `segfc:seg` geçici anahtara parça parça (2000 alan) yazılıp RENAME
+      edilir (TTL taşınır, okuyucu boş hash görmez).
+    - Compose: `maxmemory 512mb`, `volatile-lru`, Redis `mem_limit` 384m → 768m.
+    - Monitor `redis_memory`: `used_memory` > %70 → warning; `monitor:status` → `redis_used_pct`.
+  - **Canlı doğruluk (şart 6):**
+    - `segment_forecast_metrics` saat × ufuk tek satır (`target_bin` = saat başı); persistence aynı
+      segmentlerde origin bin'inin gerçek hızı. Segment başına satır yok.
+    - 90 günden eskisi her turda silinir. Migration 0022 kolonları ekler: `served`, `macro_f1`, `jam_n`,
+      `jam_mae_kmh`, `persistence_jam_mae_kmh`.
+  - **Monitor (şart 7):** `segfc_model` → "Segment tahmin modeli yok" warning; `monitor:status` →
+    `segfc_version`.
+  - **Artefakt ve yedek (şart 8):**
+    - Her sürümde `manifest.json` (dosya başına boyut + sha256). Profil yenilenince manifest güncellenir.
+    - `cli verify-artifact` / `cli activate` (doğrularsa `LATEST` atomik).
+    - `backup_segment_artifact`, `model_store.backup_version` → `upload_dir` ile yükleme remote'una
+      `models/segment/<sürüm>/` yükler.
+    - Sıra: önce yerel manifest, sonra listelemeden boyut + B2 SHA-1. Staging volume'de (artefakt kökü).
+    - Doğrulanınca `b2_backup.json` yazılır. Hata `segfc_backup` warning'i verir; deneme 6 saatte en çok bir
+      kez.
+  - **API (6.4):** `src/api/v1/routes/segment_forecast.py`:
+    - `?horizon=` → ham JSON; yoksa 404, desteklenmeyen ufuk 422.
+    - `/meta`, `/segment/{id}`.
+    - `/metrics?hours=` (1–2160) → n-ağırlıklı MAE / sınıf doğruluğu / makro-F1 / persistence / yoğun dilim
+      ve `backtest`.
+    - Redis hatası 503.
+  - **6.7:**
+    - Her job dev DB + Redis'te çalıştı: aggregate, generate (tam + artımlı), startup, evaluate, export,
+      profil, yedek ve API.
+    - `_AGG_SQL` Faz 3a'da Postgres'e karşı doğrulanmıştı; burada yeniden koştu.
+    - `_LivePanelCache` yeniden yazıldı. Redis pipeline hash'i parçalı yazıyor.
+  - **Belgeler:**
+    - `docs/ops.md`: yeni "Segment tahmini" ve "Redis belleği" bölümleri, alarm tablosu, bellek bütçesi.
+    - `.env.example`, `CLAUDE.md`, bu plan (6.1–6.4, 6.7, 7.3 işaretli; 6.6'ya Pi notu).
+    - `segment_forecast.patch` silindi (commit'te değildi).
+- **İlk eğitim (6.1):**
+  - Komut: `train --store segment_bins --geometry segfc_models/segment_geometry.json --threads 6`. Mac'te,
+    diğer işlerle sırayla.
+  - Bin deposu: `b2s3` ile salt okunur `ingest-b2 --from 2026-12-17 --to 2026-12-20` (izinli 4 gün; 4.629.141
+    satır, eksik saat yok). Önceki günler yerel depodan.
+  - 2026-11-14 (13 saat) parça gün olarak çıkarıldı; 11-10 → 11-13 yerel depoda hiç yok.
+  - Eğitim 22 gün (ilk 7 gün yalnız profil geçmişi, örnekler 15 günden), doğrulama 7, test 7 gün.
+  - Kaynak tüketimi: süre 19,4 dk, tepe RSS 3378 MB (`/usr/bin/time`: maximum resident 3,54 GB), artefakt
+    76 MB.
+  - Geometri dev DB'den (13.534 segment). Panelin 14.246 segmentinden 13.200'ünün geometrisi var; kalan
+    1.046 segmentte komşuluk özellikleri boş, uzunluk NaN (log: "Graf: 13200/14246 segmentin geometrisi var").
+  - Eğitimden sonra `format_report`'a 5. sınıf notu eklendi. `report.md` aynı `meta.json`'dan yeniden
+    üretildi; manifest güncel, model aynı.
+
+`report.md` (aynen; başlıklar plan yapısına uysun diye üç seviye aşağıda):
+
+#### Segment Trafik Tahmini — Backtest Raporu
+
+- Model sürümü: `v20261221_1122`
+- Veri: 2026-11-15 → 2026-12-20 (UTC günleri) · 14246 segment · panel kapsaması %84.5
+- Eğitim: 2026-11-15 → 2026-12-06 — 22 gün; ilk 7 gün yalnız profil geçmişi, eğitim örnekleri 15 günden (hedefi doğrulamadan önce biten origin'ler)
+- Doğrulama (erken durdurma): 2026-12-07 → 2026-12-13 · test: 2026-12-14 → 2026-12-20 (eğitimde görülmedi)
+- Çıkarılan parça günler (< 20 saat; eğitim, profil ve backtest dışı): 2026-11-14 (13 saat)
+- Üretim modeli: aynı ayarlarla tüm veriyle yeniden eğitildi (test iterasyon sayısı × 1,1)
+- Süre: 19.4 dk · tepe bellek (RSS): 3378 MB · hava özelliği: yok
+- Bin: 15 dk · ufuklar: 15 dk, 30 dk, 1 sa, 2 sa, 3 sa, 6 sa, 12 sa, 24 sa
+- Sunum kuralı: model, en iyi baseline'dan MAE'de en az %2 iyi değilse o ufukta baseline sunulur (seçim artefakt meta'sında, `/segments/forecast/meta` → `serving`).
+
+##### Ufuk bazında MAE (km/s, test dönemi)
+
+| Ufuk | Model | Persistence | Profil | Model kazancı* | Sunulan |
+|---|---|---|---|---|---|
+| 15 dk | 2.77 | 3.00 | 3.79 | %7.7 | model |
+| 30 dk | 3.38 | 4.31 | 3.78 | %10.8 | model |
+| 1 sa | 3.52 | 4.96 | 3.79 | %6.9 | model |
+| 2 sa | 3.60 | 5.63 | 3.78 | %4.7 | model |
+| 3 sa | 3.64 | 6.22 | 3.78 | %3.7 | model |
+| 6 sa | 3.70 | 7.44 | 3.79 | %2.6 | model |
+| 12 sa | 3.76 | 8.41 | 3.82 | %1.5 | profil |
+| 24 sa | 3.75 | 4.86 | 3.84 | %2.2 | model |
+
+\* 1 − MAE_model / en iyi baseline MAE'si.
+
+##### Sınıf doğruluğu ve makro-F1 (TKM sınıfı 1–4, test dönemi)
+
+| Ufuk | Doğruluk model | Doğruluk persistence | Doğruluk profil | Makro-F1 model | Makro-F1 persistence | Makro-F1 profil |
+|---|---|---|---|---|---|---|
+| 15 dk | %81.0 | %79.6 | %76.3 | 0.737 | 0.732 | 0.676 |
+| 30 dk | %78.0 | %73.2 | %76.3 | 0.692 | 0.651 | 0.675 |
+| 1 sa | %77.5 | %70.5 | %76.3 | 0.686 | 0.616 | 0.676 |
+| 2 sa | %77.3 | %68.3 | %76.4 | 0.683 | 0.584 | 0.677 |
+| 3 sa | %77.2 | %66.5 | %76.4 | 0.682 | 0.559 | 0.676 |
+| 6 sa | %77.0 | %62.6 | %76.3 | 0.679 | 0.508 | 0.676 |
+| 12 sa | %76.8 | %60.1 | %76.2 | 0.676 | 0.473 | 0.675 |
+| 24 sa | %76.9 | %71.3 | %76.2 | 0.678 | 0.625 | 0.674 |
+
+##### Yoğun saatler (hafta içi 07–10 ve 17–20, TR) — MAE km/s
+
+| Ufuk | Model | Persistence | Profil | Örnek |
+|---|---|---|---|---|
+| 15 dk | 2.60 | 2.88 | 3.54 | 196.562 |
+| 30 dk | 3.13 | 4.12 | 3.52 | 197.648 |
+| 1 sa | 3.30 | 5.01 | 3.53 | 197.814 |
+| 2 sa | 3.41 | 6.17 | 3.53 | 198.552 |
+| 3 sa | 3.45 | 7.15 | 3.52 | 199.772 |
+| 6 sa | 3.48 | 8.03 | 3.53 | 189.929 |
+| 12 sa | 3.55 | 7.93 | 3.53 | 191.284 |
+| 24 sa | 3.44 | 4.25 | 3.50 | 183.924 |
+
+##### Serbest akış (gerçek sınıf 1–2) ve yoğun (gerçek sınıf 3–4) — MAE km/s
+
+| Ufuk | Serbest model | Serbest persistence | Serbest profil | Yoğun model | Yoğun persistence | Yoğun profil | Yoğun payı |
+|---|---|---|---|---|---|---|---|
+| 15 dk | 2.80 | 2.96 | 3.80 | 2.75 | 3.04 | 3.79 | %55.4 |
+| 30 dk | 3.38 | 4.14 | 3.79 | 3.37 | 4.45 | 3.78 | %55.5 |
+| 1 sa | 3.52 | 4.73 | 3.79 | 3.53 | 5.15 | 3.79 | %55.5 |
+| 2 sa | 3.63 | 5.36 | 3.78 | 3.57 | 5.84 | 3.78 | %55.6 |
+| 3 sa | 3.70 | 5.96 | 3.79 | 3.60 | 6.42 | 3.77 | %55.6 |
+| 6 sa | 3.77 | 7.22 | 3.78 | 3.64 | 7.62 | 3.80 | %55.6 |
+| 12 sa | 3.91 | 8.20 | 3.84 | 3.64 | 8.57 | 3.80 | %55.4 |
+| 24 sa | 3.92 | 4.85 | 3.86 | 3.62 | 4.87 | 3.82 | %55.4 |
+
+MAE: ortalama mutlak hata (km/s, 15 dk'lık medyan hız). Persistence: origin bin'inin hızı (yoksa son 1 saatteki son değer, o da yoksa profil). Profil: son 56 günün haftalık profili (sızıntısız, blok blok).
+Sınıf: TKM yoğunluk sınıfı (1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun); tahmin edilen hız segmentin öğrenilmiş eşikleriyle sınıfa çevrilir. Makro-F1: sınıf başına F1'in ortalaması (az görülen yoğun sınıflar doğrulukta kaybolmasın diye). TKM nadiren 5. sınıf da döndürür: model en çok 4 tahmin eder, 5 doğrulukta yanlış, makro-F1'de yok, yoğun kırılımında yoğun sayılır.
+Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf doğruluğu.
+
+- **Plandan sapmalar ve nedenleri:**
+  - **Panel worker'da tutulur:** plan her turda 7 günlük paneli bin deposundan okumayı öngörüyordu.
+    - Her tur yalnız son 8 bin (2 sa) `segment_traffic_15m`'den yenilenir.
+    - Tam yükleme 6 saatte bir, segment listesi değişince ya da boşlukta yapılır.
+    - Nedeni: tam yükleme her 15 dk'da parquet okuması ve pyarrow havuzu demekti. Artımlı tur Linux'ta ~1 sn.
+    - Bedeli: 2 saatten eski geç gelen veri en geç bir sonraki tam yüklemede (≤ 6 sa) panele girer.
+  - **`segment_forecast_metrics` saatlik:** her 15 dk origin'i yerine saat × ufuk tek satır (`target_bin` saat
+    başı); turdaki dört origin birleşir. Boyut ~3,7 MB / 90 gün (şart 6).
+  - **Migration 0022 fazladan kolon ekler:** `served`, `macro_f1`, `jam_n`, `jam_mae_kmh`,
+    `persistence_jam_mae_kmh`. Amaç: canlı ölçüm backtest raporundaki kırılımlarla karşılaştırılabilsin.
+    Hepsi `ADD COLUMN IF NOT EXISTS`, nullable; eski satırlar NULL kalır.
+  - **Açılış turu +2 dk ertelenir (`segment_forecast_startup`):** `on_startup`'ı bloklamaz, açılıştaki
+    catch-up job'larıyla aynı anda belleğe binmez.
+  - **predict thread'de, kilitli:** ARQ event loop'u ~1 sn bloklanmasın diye `asyncio.to_thread`. Önceki tur
+    sürüyorsa yeni tur atlar ("önceki tur sürüyor"); turlar üst üste binip bellek ikiye katlanmaz.
+  - **Yedek staging'i volume'de:** `backup_version(..., staging_root=artefakt kökü)`. Konteynerin `/tmp`'si
+    76 MB'lık kopyayı overlay'e yazardı.
+  - **`ARROW_DEFAULT_MEMORY_POOL=system` (compose, worker):**
+    - Şart 4'ün 1,2 GB kabulü varsayılan havuzla tutmuyordu: mimalloc parquet okumasından sonra ~230 MB
+      tutuyor, job worker'a +625 MB kalıcı ekliyordu.
+    - System havuzuyla +378 MB. Değişken pyarrow'un resmi ayarı (`jemalloc` / `mimalloc` / `system`).
+  - **Profil yenileme 500 segmentlik parçalarla (`PROFILE_CHUNK_ROWS`):** modül varsayılanı 1500 tepe +635 MB
+    veriyordu; 500'le +271 MB, süre 19,6 → 28 sn.
+  - **Redis `mem_limit` 384m → 768m:** `maxmemory 512mb` değerinin üstünde AOF yeniden yazma fork'u ve
+    parçalanma payı kalsın diye. Toplam sınır 6528 MiB; işletim sistemine ~1,4 GiB kalıyor
+    (`docs/ops.md` "Bellek bütçesi").
+  - **`SEGFC_GEOMETRY_PATH` yalnız eğitimde kullanılır:** inference artefakttaki `graph.npz`'i okur.
+    Compose'daki yol 6c trainer'ı için şimdiden sabit.
+  - **Makro-F1 sınıf 1–4 üzerinden:** TKM 5. sınıfı (%1,3) model üretmez; makro ortalamaya girseydi her
+    tahminci için sabit bir 0 F1 eklerdi. Doğrulukta 5 yanlış sayılır, yoğun kırılımında yoğun.
+  - **`report.md` eğitimden sonra yeniden üretildi:** yalnız 5. sınıf notu eklendi. Kaynak aynı `meta.json`,
+    model dosyaları aynı; manifest güncellendi ve doğrulandı.
+- **Bulgular (karar kullanıcıda):**
+  - **volatile-lru kritik anahtarları korumaz:**
+    - Şart 5'in öncülü, heartbeat / alarm durumu / indirme kesicisi / backfill işaretlerinin TTL'siz olduğu.
+      Kodda hepsi TTL'li:
+      - `job:last_ok/last_err:*` 30 gün;
+      - `alert:state:*` 7 gün;
+      - `b2dl:*` açık kalma süresi + 7 gün;
+      - backfill işaretleri 6 sa – `BACKFILL_DAYS + 2` gün.
+    - `volatile-lru` bunları da silebilir. Şu an tek koruma pay: 512 MB'a karşı ~36 MB segfc ve monitor'ün %70
+      warning'i.
+    - Seçenekler (bu PR'da yapılmadı):
+      - (a) `volatile-ttl`: en kısa ömürlüyü atar, segfc:h:* önce gider;
+      - (b) kritik anahtarları TTL'siz yazıp ayrı bir temizleyici;
+      - (c) olduğu gibi bırakmak.
+  - **TKM 5. sınıf ve 3. sınıfın anlamı:**
+    - 12-15 → 12-19 bin'lerinde sınıf dağılımı:
+
+      | Sınıf | Satır | Ortalama hız |
+      |---|---|---|
+      | 1 | 1,32 M | 56,8 km/s |
+      | 2 | 1,19 M | 50,2 km/s |
+      | 3 | 2,90 M | 25,7 km/s |
+      | 4 | 0,29 M | 13,1 km/s |
+      | 5 | 72 K | 9,1 km/s |
+
+    - 3. sınıf gece de yaygın: 05:00 TR'de satırların %37'si (13,8 K / 37,7 K). TKM'de 3 "yoğun" değil, düşük
+      hız limitli ya da sinyalli segmentlerin olağan hali gibi görünüyor.
+    - Frontend'in `CONGESTION_LABELS` yalnız 1–4'ü tanır; 6b'de 5 için etiket gerekir.
+  - **Serbest akış ile yoğun MAE'si yakın:**
+    - Şart 3'teki beklentinin aksine genel MAE serbest akış saatleri yüzünden iyimser değil.
+    - Yoğun pay %55, yoğun MAE'si serbest akışınkine eşit ya da biraz düşük (1 sa: 3,53 / 3,52).
+    - Hata km/s cinsinden; yoğun segmentlerde hız düşük olduğu için göreli hata daha büyük.
+- **Yeni env değişkenleri:** `.env`'e eklenecek bir şey yok.
+  - Compose worker'a sabitlenenler:
+    - `ARROW_DEFAULT_MEMORY_POOL=system`;
+    - `SEGFC_ARTIFACTS_DIR=/var/lib/traffic-archive/segment_forecast/models`;
+    - `SEGFC_BINS_DIR=/var/lib/traffic-archive/segment_bins`;
+    - `SEGFC_GEOMETRY_PATH=/var/lib/traffic-archive/segment_forecast/segment_geometry.json`.
+  - Redis: `--maxmemory 512mb --maxmemory-policy volatile-lru`, `mem_limit: 768m`.
+  - `.env.example`'daki `SEGFC_*` açıklamaları güncellendi.
+- **Migration 0022** (`0022_segment_forecast_metrics_hourly`): `segment_forecast_metrics`'e 5 nullable kolon,
+  `src` import etmez.
+  - Dev'de denendi: `upgrade head` → 0022; `downgrade 0021` → kolonlar düştü; `upgrade head` → geri geldi.
+  - İkinci `python -m src.scripts.migrate` → "Şema güncel.".
+  - Prod'da yalnız upgrade koşar.
+- **Testler:**
+  - `pytest tests/unit -q` → **504 passed**. Yeni dosya `tests/unit/test_segment_forecast_live.py` (29 test).
+    Güncellenenler: `test_job_heartbeat`, `test_monitor_worker`, `test_location_worker`, `conftest`
+    (FakeRedis `setex` / `hget` / `info`).
+  - `pytest tests/integration -m integration` (dev compose, `REDIS_PORT=6380`) → **36 passed**. Yeni dosya
+    `tests/integration/test_segment_forecast_integration.py` (6.7), DB transaction'ı geri alınır, Redis db 15:
+    - sentetik eğitim;
+    - `generate` tam → `aggregate_segment_bins` (ham satırdan) → `generate` artımlı;
+    - `segment_forecast_startup`;
+    - `evaluate` (DB'deki satırlardan n, 90 gün silme);
+    - `export_daily_segment_bins` → `refresh_segment_profile` → `backup_segment_artifact` (rclone sahte);
+    - API (httpx ASGITransport, 4 uç);
+    - bütün `segfc:*` anahtarlarında TTL > 0, 3 run anahtarı.
+  - `ruff check --select F,E9,B` değişen 22 .py dosyasında → All checks passed. Repo genelindeki E501/UP
+    bulguları önceden vardı; `graph.py`'deki B905 değişmedi.
+  - `python -m src.services.job_manager` → 25 cron job.
+- **Kabul kanıtları:**
+  - **Süre (şart 4, < 60 sn):** gerçek artefakt (14.246 segment × 8 ufuk), gerçek bin deposu.
+
+    | Ortam | Tam yükleme turu | Artımlı tur |
+    |---|---|---|
+    | Mac, yerel | 3,4 sn (panel 0,9 + tahmin 2,2) | 1,2 sn |
+    | Linux arm64 konteyner (`--memory 2560m`) | panel 2,5 sn | ~1,0 sn |
+
+    Pi 5 ölçülmedi. 3–4 kat yavaş varsayımıyla tam ≤ ~10 sn, artımlı ≤ ~4 sn.
+  - **Bellek (şart 4, toplam < 1,2 GB):**
+    - Ortam: Linux arm64 konteyner, `--memory 2560m`, `MALLOC_ARENA_MAX=2`, gerçek artefakt.
+    - Ölçülen: import sonrası RSS, 4 turdan sonra kalıcı RSS, tepe (VmHWM).
+
+      | | Import | Kalıcı | Tepe | Job'un eklediği (kalıcı / tepe) |
+      |---|---|---|---|---|
+      | Varsayılan (mimalloc) havuz | 141 MB | 767 MB | 985 MB | +625 MB / +845 MB |
+      | `ARROW_DEFAULT_MEMORY_POOL=system` | 141 MB | 519 MB | 665 MB | **+378 MB / +524 MB** |
+
+    - Aşamalar (system havuzu): artefakt +100 MB, panel +86 MB (mimalloc'la +286 MB), 7 booster +125 MB,
+      tahmin anında geçici +209 MB. Booster'lar lazy: 12 sa ufkunun modeli (profil sunuluyor) yüklenmez.
+    - Worker boşta ~625 MB ile Pi'de tahmin: **~1,0 GB kalıcı, ~1,15 GB tepe** (< 1,2 GB).
+    - Profil yenileme (haftada bir, 56 gün):
+
+      | `chunk_rows` | Tepe ek | Süre |
+      |---|---|---|
+      | 1500 | +635 MB | 19,6 sn |
+      | **500 (seçilen)** | +271 MB | 28 sn |
+      | 3000 | HWM 1317 MB | 18,5 sn |
+
+  - **Redis boyutu (şart 5, `MEMORY USAGE`, gerçek artefakt):**
+
+    | Anahtar | Boyut | TTL |
+    |---|---|---|
+    | `segfc:h:{dk}` × 8 | 229.432 B her biri | 3600 sn |
+    | `segfc:seg` | 2.183.040 B | 3600 sn |
+    | `segfc:meta` | 5.176 B | 3600 sn |
+    | `segfc:run:{origin}` | 327.760 B | 93.600 sn |
+
+    - Kalıcı durumda (104 run anahtarı) **36,35 MB**, `maxmemory`'nin %7'si. `h60` JSON gövdesi 200 KB.
+  - **Metrik tablosu (şart 6):** 90 gün = 8 × 24 × 90 = 17.280 satır. Geri alınan transaction'da ölçüldü:
+    toplam 3,7 MB, heap 2,2 MB.
+  - **API (gerçek artefakt, uvicorn + dev Redis):**
+    - `GET /api/v1/segments/forecast?horizon=60` → 200, 204.890 B, 6,7 ms (gzip'le 62.864 B).
+    - `?horizon=45` → 422; `horizon` yok → 422.
+    - `/meta` → `serving` = 15–360 ve 1440 model, 720 profil.
+    - `/segment/{id}` ve `/metrics?hours=24` → 200.
+  - **Artefakt:** `verify-artifact --version v20261221_1122` → sorun yok; `activate` → `LATEST`.
+    Boyut 76 MB.
+- **Canlıya alırken yapılacak tek seferlik işler:** merge'den sonra deploy migration 0022'yi kendiliğinden
+  koşar; Redis yeni ayarla yeniden oluşturulur.
+  1. Şema ve Redis:
+     ```bash
+     docker exec traffic_timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"'   # 0022
+     docker exec traffic_redis redis-cli CONFIG GET maxmemory-policy   # volatile-lru
+     docker exec traffic_redis redis-cli CONFIG GET maxmemory          # 536870912
+     docker exec traffic_worker env | grep ARROW_DEFAULT_MEMORY_POOL   # system
+     ```
+  2. Artefaktı Pi'ye koyma (Mac'te repo kökünde, sonra Pi'de):
+     ```bash
+     scp -r segfc_models/v20261221_1122 <pi>:/tmp/                                              # Mac'te
+     docker exec traffic_worker mkdir -p /var/lib/traffic-archive/segment_forecast/models        # Pi'de
+     docker cp /tmp/v20261221_1122 traffic_worker:/var/lib/traffic-archive/segment_forecast/models/
+     docker exec traffic_worker python -m src.segment_forecast.cli verify-artifact --version v20261221_1122
+     docker exec traffic_worker python -m src.segment_forecast.cli activate --version v20261221_1122
+     rm -rf /tmp/v20261221_1122
+     ```
+     - O ana kadar monitor `segfc_model` warning'i ("Segment tahmin modeli yok") beklenir.
+     - Etkinleştirince worker bir sonraki turda (≤ 15 dk) restart'sız yükler; warning düzelir.
+  3. Bin deposu (tam yükleme 7 gün okur; eksik günler 15m'den tamamlanır):
+     ```bash
+     docker exec traffic_worker python -m src.segment_forecast.cli store-status --store /var/lib/traffic-archive/segment_bins --from 2026-11-15 --incomplete
+     ```
+     - Eksik gün çoksa yerel depodan kopyalanabilir (`docs/ops.md` "Bin deposunu Pi dışında üretip kopyalama").
+     - `date=2026-11-14` (13 saat, parça gün) kopyalanmaz.
+  4. Geometri (isteğe bağlı, 6c trainer'ı için):
+     ```bash
+     docker exec traffic_worker mkdir -p /var/lib/traffic-archive/segment_forecast
+     docker exec traffic_worker python -m src.segment_forecast.cli export-geometry --out /var/lib/traffic-archive/segment_forecast/segment_geometry.json
+     ```
+  5. Doğrulama:
+     ```bash
+     docker logs traffic_worker 2>&1 | grep -E "Segment tahmin modeli yüklendi|generate_segment_forecasts"   # toplam X s, RSS Y MB
+     docker exec traffic_redis redis-cli TTL segfc:meta                                                     # ≤ 3600
+     curl -s https://traffic.oguzhangokcekoca.com/api/v1/segments/forecast/meta
+     curl -s -o /dev/null -w '%{http_code} %{size_download}\n' 'https://traffic.oguzhangokcekoca.com/api/v1/segments/forecast?horizon=60'
+     docker stats --no-stream traffic_worker                                                                # < 1,2 GB
+     ```
+     - Kabul ölçütü: logda `toplam` < 60 sn. Pi süresi ve belleği bu PR'da ölçülmedi; ilk turların logu
+       kanıttır.
+  6. Bir saat sonra canlı doğruluk:
+     ```sql
+     SELECT horizon_min, served, sum(n) n, round((sum(n * mae_kmh) / sum(n))::numeric, 2) mae,
+            round((sum(n * persistence_mae_kmh) / sum(n))::numeric, 2) persistence
+     FROM segment_forecast_metrics WHERE target_bin > now() - interval '24 hours' GROUP BY 1, 2 ORDER BY 1;
+     ```
+  7. B2 yedeği: worker etkin sürümü kendiliğinden `models/segment/v20261221_1122/` altına yükler.
+     ```bash
+     docker exec traffic_worker cat /var/lib/traffic-archive/segment_forecast/models/v20261221_1122/b2_backup.json
+     docker exec traffic_worker rclone lsf b2s3:traffic-archive/models/segment/v20261221_1122/
+     ```
+     Hata olursa `segfc_backup` warning'i gelir, 6 saat sonra yeniden denenir.
+- **Açık kalan riskler:**
+  - **Pi'de ölçülmedi:** süre ve bellek Linux arm64 konteynerde (Mac üzerinde) ölçüldü. İlk turların logu
+    (`toplam`, `RSS`) ve `docker stats` kabulün asıl kanıtı.
+  - **AOF büyümesi:** her tur ~4,3 MB yazar, günde ~0,4 GB. Redis AOF dosya boyutu ikiye katlanınca yeniden
+    yazılır; diski `disk` kontrolü izler.
+  - **Geç gelen veri:** 2 saatten eski bir bin sonradan dolarsa en geç 6 sa'teki tam yüklemede panele girer.
+  - **Test haftasında tatil yok:** 12-14 → 12-20 arasında resmi tatil ya da arife yok. Tatil = Pazar kuralı
+    backtest'te değil, yalnız birim testte doğrulandı.
+  - **12 sa profil sunuluyor:** model %1,45 iyi, %2'nin altında. Geçmiş uzayınca (Nisan–Temmuz deposu) 6c
+    trainer'ı yeniden karar verir.
+  - **Model eskimesi:** 6c'ye kadar model elle yeniden eğitilmezse sabit. Profil haftalık yenilenir; canlı MAE
+    `segment_forecast_metrics`'te izlenir.
+  - **B2'ye otomatik yükleme Pi'den:** ilk etkinleştirmede 76 MB yüklenir (yükleme remote'u, B2 indirme kotasını
+    tüketmez).
+  - **Kritik Redis anahtarları:** yukarıdaki volatile-lru bulgusu, karar verilene kadar açık.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

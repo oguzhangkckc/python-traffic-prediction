@@ -31,6 +31,9 @@ PREDICTIONS_STALE_AFTER = timedelta(hours=2)
 SECRET_WARNING_DAYS = 30
 SECRET_CRITICAL_DAYS = 7
 SECRET_ENV_PREFIX = "SECRET_EXPIRY_"
+# volatile-lru yalnız TTL'li anahtarları atar; TTL'siz olanlar (ARQ kuyruğu, heartbeat, alarm durumu,
+# indirme kesicisi) maxmemory'yi doldurursa yazmalar reddedilir — dolmadan haber ver
+REDIS_MEMORY_WARNING_RATIO = 0.70
 
 
 @dataclass(frozen=True)
@@ -280,6 +283,32 @@ def check_disk(used_pct: float, path: str, db_size_bytes: int | None = None) -> 
         return CheckResult(key, Level.CRITICAL, title, detail)
     if used_pct >= DISK_WARNING_PCT:
         return CheckResult(key, Level.WARNING, title, detail)
+    return _ok(key, title)
+
+
+def check_segment_model(enabled: bool, version: str | None, artifacts_dir: str) -> CheckResult:
+    key, title = "segfc_model", "Segment tahmin modeli yok"
+    if not enabled or version:
+        return _ok(key, title)
+    return CheckResult(
+        key, Level.WARNING, title,
+        f"{artifacts_dir}/LATEST yok ya da gösterdiği sürümün meta.json'u yok; segment tahmini üretilmiyor "
+        "(job'lar atlıyor). Artefaktı kopyalayıp etkinleştirin: docs/ops.md \"Segment tahmini\".",
+    )
+
+
+def check_redis_memory(used: int | None, maxmemory: int | None, policy: str | None) -> CheckResult:
+    key, title = "redis_memory", "Redis belleği dolmak üzere"
+    if not used or not maxmemory:
+        return _ok(key, title)
+    ratio = used / maxmemory
+    if ratio > REDIS_MEMORY_WARNING_RATIO:
+        return CheckResult(
+            key, Level.WARNING, title,
+            f"used_memory {used / 2**20:.0f} MB / maxmemory {maxmemory / 2**20:.0f} MB (%{100 * ratio:.0f}, "
+            f"eşik %{100 * REDIS_MEMORY_WARNING_RATIO:.0f}); politika {policy or '?'}: yalnız TTL'li anahtarlar "
+            "atılır, TTL'sizler dolarsa yazmalar reddedilir. Büyük anahtarlar: redis-cli --bigkeys (docs/ops.md).",
+        )
     return _ok(key, title)
 
 

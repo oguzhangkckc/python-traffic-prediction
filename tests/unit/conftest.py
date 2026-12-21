@@ -34,6 +34,18 @@ class FakeRedis:
             self.ttl[key] = ex
         return True
 
+    async def setex(self, key: str, seconds: int, value: Any) -> bool | None:
+        return await self.set(key, value, ex=seconds)
+
+    async def hget(self, key: str, field: str) -> str | None:
+        self._check()
+        value = self.data.get(key)
+        return value.get(field) if isinstance(value, dict) else None
+
+    async def info(self, section: str | None = None) -> dict:
+        self._check()
+        return dict(self.data.get("__info__", {}))
+
     async def exists(self, *keys: str) -> int:
         self._check()
         return sum(key in self.data for key in keys)
