@@ -4597,7 +4597,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 6c — Aylık segment trainer'ı (compose + systemd, bellek kapısı, şampiyon/aday kararı)
-- **Branch / PR:** `faz-6c-trainer` (`main` @ `cdcfdb2`'den) · PR_LINK
+- **Branch / PR:** `faz-6c-trainer` (`main` @ `cdcfdb2`'den) · 
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/21
 - **Kapsam:**
   - Kullanıcının 2026-12-21 Faz 6c talimatındaki 7 madde (plan 6.6 ve Pi notları).
   - Migration yok. Yeni env değişkenleri `SEGFC_TRAINER_*` (`.env.example`).
