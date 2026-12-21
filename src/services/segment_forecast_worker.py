@@ -618,19 +618,20 @@ async def backup_segment_artifact(ctx: dict, version: str | None = None, backup:
 def metrics_row(j: pd.DataFrame, pj: pd.DataFrame, classes: tuple[int, ...] | None = None) -> dict:
     """Saatin (hedef bin'ler birleşik) toplu doğruluğu. j: speed, cls, speed_kmh, congestion_class;
     pj: persistence (p = origin bin'inin gerçek hızı) + speed_kmh, congestion_class. classes: artefaktın
-    üretebildiği sınıflar (makro-F1 bunlar üzerinden; verilmezse 1–4)."""
-    from src.segment_forecast.evaluate import CLASSES, class_metrics, regression_metrics
+    üretebildiği sınıflar (makro-F1 bunlar üzerinden; verilmezse 1–4). jam_*: gerçek sınıf ≥ JAM_MIN_CLASS
+    (2026-12-21'den beri 4; önceki satırlar ≥ 3, docs/ops.md)."""
+    from src.segment_forecast.evaluate import CLASSES, JAM_MIN_CLASS, class_metrics, regression_metrics
 
     true_cls = j["congestion_class"].fillna(0).to_numpy(int)
     pred, true = j["speed"].to_numpy(np.float32), j["speed_kmh"].to_numpy(np.float32)
     m = regression_metrics(pred, true)
     c = class_metrics(j["cls"].to_numpy(int), true_cls, classes or CLASSES)
-    jam = true_cls >= 3
+    jam = true_cls >= JAM_MIN_CLASS
     mj = regression_metrics(pred[jam], true[jam])
     pm, pmj = {}, {}
     if len(pj):
         p, pt = pj["p"].to_numpy(np.float32), pj["speed_kmh"].to_numpy(np.float32)
-        pjam = pj["congestion_class"].fillna(0).to_numpy(int) >= 3
+        pjam = pj["congestion_class"].fillna(0).to_numpy(int) >= JAM_MIN_CLASS
         pm, pmj = regression_metrics(p, pt), regression_metrics(p[pjam], pt[pjam])
     return {
         "n": m.get("n", 0), "mae": m.get("mae_kmh"), "rmse": m.get("rmse_kmh"),

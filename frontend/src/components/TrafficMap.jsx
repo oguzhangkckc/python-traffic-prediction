@@ -1,16 +1,22 @@
 /* eslint-disable react/prop-types */
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { MapContainer, TileLayer, GeoJSON, Circle, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet'
+import { MapContainer, TileLayer, GeoJSON, Circle, CircleMarker, Pane, Popup, useMap, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { fetchSegmentForecast, fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
 import {
+  CASING_COLOR,
+  CASING_EXTRA_WEIGHT,
   CONGESTION_CLASSES,
+  DARK_CASED_CLASSES,
   NO_DATA,
   congestionBarPct,
+  congestionChipHtml,
+  congestionChipStyle,
   congestionColor,
   congestionLabel,
-  densityColor,
+  locationClass,
+  locationSpeed,
 } from '../utils/congestion'
 import { getIbbMinVisibleZoom } from '../utils/ibbZoomSegments'
 import { getAutomaticLayerForMode } from '../utils/istanbulSunTheme'
@@ -431,35 +437,56 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
   }, [horizon])
 
   const predSegmentId = predResult?.segmentId ?? null
+  const predCls = predResult ? locationClass(predResult.result?.density_index, predResult.freeFlowKmh) : null
   const multiBySegmentId = multiPredResult?.bySegmentId ?? null
   const showForecast = viewMode === 'live' && horizon > 0 && forecast?.horizon === horizon
   const forecastBySeg = showForecast ? forecast.bySeg : null
 
-  const styleFeature = useCallback((feature) => {
+  // Segmentin çizilen sınıfı ve kalınlığı; null → gizli
+  const lineFor = useCallback((feature) => {
     const isPred = viewMode === 'prediction'
     const segId  = feature.properties.segment_id
 
     // Tek lokasyon highlight
     if (isPred && predSegmentId !== null && segId === predSegmentId) {
-      return { color: densityColor(predResult?.result?.density_index), weight: 7, opacity: 1 }
+      return { cls: predCls, weight: 7, opacity: 1 }
     }
     // Çoklu tahmin highlight'ı (tüm bilinen segment'ler)
     if (isPred && multiBySegmentId && multiBySegmentId[segId]) {
-      return { color: densityColor(multiBySegmentId[segId].density), weight: 7, opacity: 1 }
+      const e = multiBySegmentId[segId]
+      return { cls: locationClass(e.density, e.freeFlowKmh), weight: 7, opacity: 1 }
     }
     // Tahmin modunda highlight olmayan canlı veri tamamen gizlensin
-    if (isPred) {
-      return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
-    }
+    if (isPred) return null
     // Zoom-bağlı render: bu zoom için fazla "ince" olan yollar gizlensin
-    if ((feature.properties.min_zoom ?? 0) > zoom) {
-      return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
-    }
+    if ((feature.properties.min_zoom ?? 0) > zoom) return null
     const cls = forecastBySeg
       ? (forecastBySeg.get(segId)?.cls ?? null)
       : feature.properties.congestion_class
-    return { color: congestionColor(cls), weight: 3, opacity: 0.85 }
-  }, [viewMode, predResult, predSegmentId, multiBySegmentId, zoom, forecastBySeg])
+    return { cls, weight: 3, opacity: 0.85 }
+  }, [viewMode, predCls, predSegmentId, multiBySegmentId, zoom, forecastBySeg])
+
+  const styleFeature = useCallback((feature) => {
+    const line = lineFor(feature)
+    if (!line) return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
+    return { color: congestionColor(line.cls), weight: line.weight, opacity: line.opacity }
+  }, [lineFor])
+
+  const casingActive = activeLayer !== 'standard'
+  const casing = useMemo(() => {
+    if (!casingActive || !geojson) return null
+    const features = []
+    for (const f of geojson.features) {
+      const line = lineFor(f)
+      if (line && DARK_CASED_CLASSES.has(line.cls)) {
+        features.push({ ...f, properties: { ...f.properties, casingWeight: line.weight + CASING_EXTRA_WEIGHT } })
+      }
+    }
+    if (!features.length) return null
+    // react-leaflet GeoJSON data değişince yeniden çizmez; küme değişince key ile yeniden kurulur
+    const key = `${viewMode}:${features.map(f => f.properties.segment_id).join(',')}`
+    return { key, data: { type: 'FeatureCollection', features } }
+  }, [casingActive, geojson, lineFor, viewMode])
 
   // Hover handler'ları onEachFeature'da stale closure yakalıyor → ref ile her zaman güncel oku
   const viewModeRef    = useRef(viewMode)
@@ -496,12 +523,10 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
     const multiPred = (viewMode === 'prediction' && multiBySegmentId)
       ? multiBySegmentId[segment_id]
       : null
-    const color = isPredSegment
-      ? densityColor(predResult?.result?.density_index)
-      : multiPred
-        ? densityColor(multiPred.density)
-        : congestionColor(congestion_class)
-    const label  = congestionLabel(congestion_class)
+    const predSegCls = isPredSegment
+      ? predCls
+      : multiPred ? locationClass(multiPred.density, multiPred.freeFlowKmh) : null
+    const color = congestionColor(isPredSegment || multiPred ? predSegCls : congestion_class)
     const speed  = speed_kmh != null ? `~${speed_kmh.toFixed(0)} km/h` : '—'
     const segForecast = forecastBySeg ? forecastBySeg.get(segment_id) : null
 
@@ -518,7 +543,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Yoğunluk</span>
-            <span style="color:${color};font-weight:600;font-size:0.8rem">%${pct}</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${congestionChipHtml(predSegCls)} %${pct}</span>
           </div>
           ${r.predicted_count != null ? `
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
@@ -530,14 +555,15 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
             <span style="color:#a78bfa;font-size:0.8rem">%${Math.round((r.confidence ?? 0) * 100)}</span>
           </div>
           <div style="height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
-            <div style="height:100%;border-radius:3px;background:${color};width:${pct}%"></div>
+            <div style="height:100%;border-radius:3px;background:${color};width:${congestionBarPct(predSegCls)}%"></div>
           </div>
         </div>
       `, { autoClose: false, closeOnClick: false })
       leafletLayer.openPopup()
     } else if (multiPred && multiPredResult) {
       const pct = Math.round((multiPred.density ?? 0) * 100)
-      const speedTxt = multiPred.predictedSpeed != null ? `~${Math.round(multiPred.predictedSpeed)} km/h` : '—'
+      const spd = multiPred.predictedSpeed ?? locationSpeed(multiPred.density)
+      const speedTxt = spd != null ? `~${Math.round(spd)} km/h` : '—'
       leafletLayer.bindPopup(`
         <div style="font-family:-apple-system,sans-serif;min-width:190px">
           <div style="font-weight:700;margin-bottom:4px;color:var(--popup-title);font-size:0.9rem">📊 Tahmin</div>
@@ -548,14 +574,14 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Yoğunluk</span>
-            <span style="color:${color};font-weight:600;font-size:0.8rem">%${pct}</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${congestionChipHtml(predSegCls)} %${pct}</span>
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:8px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Hız tahmini</span>
             <span style="color:var(--popup-body);font-size:0.8rem">${speedTxt}</span>
           </div>
           <div style="height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
-            <div style="height:100%;border-radius:3px;background:${color};width:${pct}%"></div>
+            <div style="height:100%;border-radius:3px;background:${color};width:${congestionBarPct(predSegCls)}%"></div>
           </div>
         </div>
       `)
@@ -573,7 +599,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Durum</span>
-            <span style="color:${fColor};font-weight:600;font-size:0.8rem">${congestionLabel(fCls)}</span>
+            <span>${congestionChipHtml(fCls)}</span>
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Hız tahmini</span>
@@ -595,7 +621,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           ${district ? `<div style="color:var(--popup-muted);font-size:0.78rem;margin-bottom:8px">${district}</div>` : ''}
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Durum</span>
-            <span style="color:${color};font-weight:600;font-size:0.8rem">${label}</span>
+            <span>${congestionChipHtml(congestion_class)}</span>
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:4px">
             <span style="color:var(--popup-muted);font-size:0.8rem">Hız</span>
@@ -654,8 +680,10 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
 
   function renderFloatingPredictionMarker(entry, horizon, center) {
     const pct = Math.round((entry.density ?? 0) * 100)
-    const color = densityColor(entry.density)
-    const speedTxt = entry.predictedSpeed != null ? `~${Math.round(entry.predictedSpeed)} km/h` : '—'
+    const cls = locationClass(entry.density, entry.freeFlowKmh)
+    const color = congestionColor(cls)
+    const spd = entry.predictedSpeed ?? locationSpeed(entry.density)
+    const speedTxt = spd != null ? `~${Math.round(spd)} km/h` : '—'
     const isDonus = entry.code.endsWith('_DONUS')
     const directionLabel = isDonus ? 'Dönüş' : 'Gidiş'
 
@@ -687,7 +715,9 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
               <span style={{ color: 'var(--popup-muted)', fontSize: '0.8rem' }}>Yoğunluk</span>
-              <span style={{ color, fontWeight: 600, fontSize: '0.8rem' }}>%{pct}</span>
+              <span style={{ color: 'var(--popup-body)', fontSize: '0.8rem' }}>
+                <span style={{ ...congestionChipStyle(cls), fontSize: '0.78rem' }}>{congestionLabel(cls)}</span> %{pct}
+              </span>
             </div>
             {entry.predictedCount != null && (
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
@@ -700,7 +730,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
               <span style={{ color: 'var(--popup-body)', fontSize: '0.8rem' }}>{speedTxt}</span>
             </div>
             <div style={{ height: 5, borderRadius: 3, background: 'var(--popup-track)', overflow: 'hidden' }}>
-              <div style={{ height: '100%', borderRadius: 3, background: color, width: `${pct}%` }} />
+              <div style={{ height: '100%', borderRadius: 3, background: color, width: `${congestionBarPct(cls)}%` }} />
             </div>
           </div>
         </Popup>
@@ -754,7 +784,13 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           <div id={legendBodyId} className="legend-body">
             {[...CONGESTION_CLASSES, NO_DATA].map(c => (
               <div key={c.label} className="legend-row">
-                <span className="legend-dot" style={{ background: c.color }} />{c.label}
+                <span
+                  className="legend-dot"
+                  style={{
+                    background: c.color,
+                    boxShadow: casingActive && DARK_CASED_CLASSES.has(c.cls) ? `0 0 0 2px ${CASING_COLOR}` : undefined,
+                  }}
+                />{c.label}
               </div>
             ))}
             {updatedAt && (
@@ -838,6 +874,17 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
       <MaxBoundsController bounds={mapBounds} />
       <ZoomWatcher onZoomChange={setZoom} />
 
+      <Pane name="segment-casing" style={{ zIndex: 399 }}>
+        {casing && (
+          <GeoJSON
+            key={casing.key}
+            data={casing.data}
+            interactive={false}
+            style={f => ({ color: CASING_COLOR, weight: f.properties.casingWeight, opacity: 0.9 })}
+          />
+        )}
+      </Pane>
+
       {geojson && (
         <GeoJSON
           key={geojsonKey}
@@ -855,6 +902,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           lat: predResult.lat ?? null,
           lon: predResult.lon ?? null,
           density: predResult.result?.density_index ?? null,
+          freeFlowKmh: predResult.freeFlowKmh ?? null,
           predictedSpeed: predResult.result?.predicted_speed ?? null,
           predictedCount: predResult.result?.predicted_count ?? null,
         }

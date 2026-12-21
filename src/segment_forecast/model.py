@@ -41,7 +41,13 @@ import numpy as np
 import pandas as pd
 
 from src.segment_forecast.calendar import calendar_arrays
-from src.segment_forecast.evaluate import SERVE_MIN_GAIN, evaluate_horizon, format_report, select_serving
+from src.segment_forecast.evaluate import (
+    JAM_MIN_CLASS,
+    SERVE_MIN_GAIN,
+    evaluate_horizon,
+    format_report,
+    select_serving,
+)
 from src.segment_forecast.features import (
     CATEGORICAL_FEATURES,
     FeatureContext,
@@ -583,6 +589,7 @@ def train(
         "excluded_days": [{"day": d.isoformat(), "hours": n} for d, n in sorted(excluded.items())],
         "n_segments": int(panel.S),
         "classes": list(classes_of(ctx.st.thresholds)),
+        "jam_min_class": JAM_MIN_CLASS,
         "coverage": round(panel.coverage(), 4),
         "best_iterations": {str(h): v for h, v in best_iters.items()},
         "serving": serving,

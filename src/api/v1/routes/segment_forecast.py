@@ -4,7 +4,8 @@ Segment tahmini endpoint'leri (yalnız okur; tahminleri worker'ın generate_segm
   GET /segments/forecast/meta                  segfc:meta: sürüm, issued_at, ufuk başına sunulan tahminci, backtest
   GET /segments/forecast/segment/{segment_id}  segfc:seg hash'inden tek segmentin tüm ufukları
   GET /segments/forecast/metrics?hours=24      segment_forecast_metrics: ufuk başına n-ağırlıklı canlı doğruluk
-                                               + meta.backtest
+                                               + meta.backtest; jam_* = gerçek sınıf ≥ 4 (Yoğun + Çok Yoğun;
+                                               2026-12-21'den önceki satırlarda ≥ 3)
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from sqlalchemy import text
 from config.settings import get_settings
 from src.infrastructure.cache.redis_manager import get_redis
 from src.infrastructure.database.connection import AsyncSessionLocal
+from src.segment_forecast.evaluate import JAM_MIN_CLASS
 
 router = APIRouter(prefix="/segments/forecast", tags=["segment-forecast"])
 
@@ -122,7 +124,12 @@ async def get_segment_forecast_for_segment(segment_id: int):
 
 @router.get("/metrics")
 async def get_segment_forecast_metrics(hours: int = Query(24, ge=1, le=MAX_METRIC_HOURS)):
-    """Son `hours` saatin canlı doğruluğu (ufuk başına, örnek sayısıyla ağırlıklı) ve eğitimdeki backtest."""
+    """Son `hours` saatin canlı doğruluğu (ufuk başına, örnek sayısıyla ağırlıklı) ve eğitimdeki backtest.
+
+    jam_n / jam_mae_kmh / persistence_jam_mae_kmh: gerçek TKM sınıfı ≥ `jam_min_class` (4 Yoğun + 5 Çok Yoğun)
+    olan bin'ler. Tanım 2026-12-21'de ≥ 3'ten ≥ 4'e değişti; o tarihten önceki satırlar ≥ 3'le yazıldı, aralık
+    tarihi kapsıyorsa ikisi karışık toplanır (docs/ops.md "Segment tahmini").
+    """
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     async with AsyncSessionLocal() as session:
         rows = (await session.execute(text(_METRICS_SQL), {"since": since})).mappings().all()
@@ -145,5 +152,5 @@ async def get_segment_forecast_metrics(hours: int = Query(24, ge=1, le=MAX_METRI
             "model_versions": sorted(r["versions"] or []),
         })
     meta = await _meta() or {}
-    return {"hours": hours, "since": since.isoformat(), "horizons": horizons,
+    return {"hours": hours, "since": since.isoformat(), "jam_min_class": JAM_MIN_CLASS, "horizons": horizons,
             "version": meta.get("version"), "backtest": meta.get("backtest")}

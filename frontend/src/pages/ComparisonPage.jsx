@@ -1,7 +1,7 @@
 /* eslint-disable react/prop-types */
 import { useState, useEffect, useRef } from 'react'
-import { fetchComparison } from '../api'
-import { densityColor, densityLabel } from '../utils/congestion'
+import { fetchComparison, fetchLocations } from '../api'
+import { congestionChipStyle, congestionLabel, locationClass } from '../utils/congestion'
 
 const LOCATION_CODE = 'FSM_AVRUPA'
 const LOCATION_NAME = 'FSM Boğaz Köprüsü – Avrupa Girişi'
@@ -39,6 +39,7 @@ export default function ComparisonPage({ onBack }) {
   const [error, setError]     = useState(null)
   const [loading, setLoading] = useState(true)
   const [tooltip, setTooltip] = useState(null)
+  const [freeFlowKmh, setFreeFlowKmh] = useState(null)
   const svgRef = useRef(null)
 
   useEffect(() => {
@@ -46,7 +47,20 @@ export default function ComparisonPage({ onBack }) {
       .then(setData)
       .catch(e => setError(e.message))
       .finally(() => setLoading(false))
+    // Alınamazsa sınıf eski yoğunluk eşiklerine düşer
+    fetchLocations()
+      .then(locs => setFreeFlowKmh(locs.find(l => l.code === LOCATION_CODE)?.free_flow_kmh ?? null))
+      .catch(() => {})
   }, [])
+
+  const densityText = density => {
+    const cls = locationClass(density, freeFlowKmh)
+    return (
+      <>
+        {Math.round(density * 100)}% <span style={congestionChipStyle(cls)}>{congestionLabel(cls)}</span>
+      </>
+    )
+  }
 
   const actual    = data?.actual    ?? []
   const predicted = data?.predicted ?? []
@@ -181,18 +195,14 @@ export default function ComparisonPage({ onBack }) {
                     <div>
                       <span className="tt-label" style={{ color: '#60a5fa' }}>Gerçek</span>
                       <span>{formatFull(tooltip.a.time)}</span>
-                      <span className="tt-val" style={{ color: densityColor(tooltip.a.density) }}>
-                        {Math.round(tooltip.a.density * 100)}% — {densityLabel(tooltip.a.density)}
-                      </span>
+                      <span className="tt-val">{densityText(tooltip.a.density)}</span>
                     </div>
                   )}
                   {tooltip.pr && (
                     <div>
                       <span className="tt-label" style={{ color: '#fb923c' }}>Tahmin</span>
                       <span>{formatFull(tooltip.pr.time)}</span>
-                      <span className="tt-val" style={{ color: densityColor(tooltip.pr.density) }}>
-                        {Math.round(tooltip.pr.density * 100)}% — {densityLabel(tooltip.pr.density)}
-                      </span>
+                      <span className="tt-val">{densityText(tooltip.pr.density)}</span>
                     </div>
                   )}
                 </div>

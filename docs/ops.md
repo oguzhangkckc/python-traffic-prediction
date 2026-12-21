@@ -765,7 +765,7 @@ ve dini bayram arifelerinde Pazar sayılır (28 Ekim hariç; lokasyon modelleriy
   (`classes`), backtest MAE / sınıf metrikleri, son bin kapsaması, panel / tahmin süreleri.
 - `/segment/{id}`: tek segmentin 8 ufku (hedef bin başlangıcıyla).
 - `/metrics?hours=24`: son N saatin canlı doğruluğu (ufuk başına n-ağırlıklı MAE, sınıf doğruluğu, makro-F1,
-  persistence MAE, yoğun dilim MAE'si) ve `backtest`.
+  persistence MAE, yoğun dilim MAE'si) ve `backtest`. `jam_min_class` yoğun kümesinin alt sınırını yazar (4).
 
 **Redis anahtarları** (hepsi TTL'li):
 
@@ -816,6 +816,12 @@ docker compose -f docker-compose.prod.yml run --rm worker python -m src.segment_
   persistence_jam_mae_kmh)`.
 - Segment başına satır yok. 90 günden eskisi her turda silinir: 8 ufuk × 24 × 90 = 17.280 satır, ~3,7 MB (indeksler dahil).
 - Persistence, aynı saatte aynı segmentlerde origin bin'inin gerçek hızıdır.
+- **Yoğun tanımı değişti (2026-12-21, Faz 6b2; migration yok).** `jam_*` kolonları gerçek sınıfı ≥ 4 olan
+  (4 Yoğun + 5 Çok Yoğun, İBB canlı haritasının eşlemesi) segment-binleri sayar. Bu sürüm Pi'ye deploy edilene
+  kadar yazılan satırlar ≥ 3'le (3 Akıcı da yoğun) hesaplandı. Kolon adları korundu, eski satırlar yeniden
+  hesaplanmaz: geçiş anını (deploy zamanı) bilerek karşılaştırın, `jam_*` ortalamasını geçişin iki yanından
+  karıştırmayın. Backtest raporu (`format_report`) kırılımı artefakt meta'sındaki `jam_min_class`'tan okur;
+  alanı olmayan eski artefakt ≥ 3'le eğitildiği için başlığı "1–2 / 3–5" yazar.
 
 ```sql
 SELECT horizon_min, served, sum(n) n, round((sum(n * mae_kmh) / sum(n))::numeric, 2) mae,
@@ -832,14 +838,24 @@ FROM segment_forecast_metrics WHERE target_bin > now() - interval '24 hours' GRO
   eşikle yalnız 1–4 üretir. Artefaktın `meta.json` → `classes` alanı (ve `/meta` → `classes`) üretilebilen
   sınıfları yazar; makro-F1 yalnız bunlar üzerinden hesaplanır. `classes` alanı olmayan eski artefaktta küme
   eşik sayısından çıkarılır. 5. sınıf için 4. eşik booster'ları yeniden eğitmeyi gerektirmez:
-  `cli train --n-classes 5` (Faz 6c trainer'ı, sınıf etiketi kararından sonra). Canlı metriklerde 5, yoğun
-  (≥ 3) kümesinde sayılır.
+  `cli train --n-classes 5` (Faz 6c trainer'ı). Canlı metriklerde 4 ve 5 yoğun (≥ 4) kümesinde sayılır.
 
 **Harita (frontend).** Canlı haritanın altındaki ufuk seçici: "Şimdi" (canlı) + 8 ufuk. Seçilen ufkun
 `/segments/forecast?horizon=` yanıtı 5 dk'da bir yenilenir. Bilgi şeridi "Tahmin: HH:MM için · sürüm · son
 güncelleme · tahminci" gösterir. Ufukta tahmin yoksa (404: Redis kopyası 1 saatten eski) ya da istek hata verirse
 harita canlı veriyi gösterir, şerit "… · canlı gösteriliyor" der. Sınıf → renk / etiket eşlemesinin tek kaynağı
-`frontend/src/utils/congestion.js`: canlı harita, tahmin ufukları ve karşılaştırma sayfası buradan okur.
+`frontend/src/utils/congestion.js`: canlı harita, tahmin ufukları, lokasyon tahminleri (harita + panel) ve
+karşılaştırma sayfası buradan okur. Etiketler ve renkler İBB canlı haritasının eşlemesi (Faz 6b2):
+1 Serbest `#77b791` · 2 Açık `#4d8463` · 3 Akıcı `#f9a346` · 4 Yoğun `#d85050` · 5 Çok Yoğun `#842320`.
+Popup çubuğu sınıf / 5. Etiketler sınıf renginde çip (metin sınıf rengiyle yazılmaz: koyu temada 5, açık temada
+1 ve 3 okunmuyordu). Koyu ve uydu katmanında Çok Yoğun segmentlerin altına açık kontur (`#ffe4e1`, ayrı
+`segment-casing` pane'i) çizilir; bordo koyu yolda görünmüyordu. "Veri yok" `#8b93a1`.
+
+**Lokasyon tahminlerinin sınıfı.** Lokasyon modeli yoğunluk endeksi verir (`density_index = 1 − hız / 120`).
+Frontend hızı lokasyonun serbest akış hızına böler ve oranı `RATIO_BOUNDS` (0,96 / 0,84 / 0,365 / 0,20;
+congestion.js) ile 5 sınıfa çevirir. Serbest akış `/api/v1/locations` → `free_flow_kmh`: son 28 günün
+`tkm_segment` saatlik ölçülmüş hızının p90'ı (en az 50 saat). Az veride `null` → eski yoğunluk eşikleri
+(0,25 / 0,5 / 0,75 → 1–4). Kontrol: `curl -s https://traffic.oguzhangokcekoca.com/api/v1/locations | jq '.[] | {code, free_flow_kmh}'`.
 
 ### Redis belleği
 

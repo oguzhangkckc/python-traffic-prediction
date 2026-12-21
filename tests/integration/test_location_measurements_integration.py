@@ -276,6 +276,7 @@ async def test_api_reads_mapping_from_db(session_factory):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
         loc = (await client.get("/api/v1/locations/FSM_AVRUPA")).json()
         assert loc["segment_id"] == 990010 and loc["segment_ids"] == [990010, 472]
+        assert loc["free_flow_kmh"] is None or loc["free_flow_kmh"] > 0  # gerçek percentile_cont sorgusu
         kumkapi = (await client.get("/api/v1/locations/KUMKAPI")).json()
         assert kumkapi["segment_id"] is None and kumkapi["segment_ids"] == []
 

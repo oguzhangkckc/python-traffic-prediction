@@ -77,6 +77,7 @@ export default function App() {
           segmentId: loc?.segment_id ?? null,
           lat: loc?.lat ?? null,
           lon: loc?.lon ?? null,
+          freeFlowKmh: loc?.free_flow_kmh ?? null,
         })
         setViewMode('prediction')
       } else {
@@ -104,6 +105,7 @@ export default function App() {
             lon: loc.lon,
             segmentId: loc.segment_id ?? null,
             density: result.density_index,
+            freeFlowKmh: loc.free_flow_kmh ?? null,
             predictedSpeed: result.predicted_speed ?? null,
             predictedCount: result.predicted_count ?? null,
             confidence: result.confidence ?? null,
@@ -306,6 +308,7 @@ export default function App() {
           <PredictionPanel
             result={predResult.result}
             locationName={predResult.locationName}
+            freeFlowKmh={predResult.freeFlowKmh}
             onClose={handlePanelClose}
           />
         )}

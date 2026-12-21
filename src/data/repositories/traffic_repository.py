@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.entities.models import TrafficLocation, TrafficMeasurement
@@ -104,3 +104,17 @@ class TrafficRepository(ITrafficRepository):
         if record:
             return TrafficMeasurement.model_validate(record)
         return None
+
+    async def get_free_flow_speeds(
+        self, since: datetime, quantile: float = 0.9, min_hours: int = 50
+    ) -> dict[int, float]:
+        m = TrafficMeasurementDB
+        # Segment sınıf tablosundaki oran da serbest akışı p90 sayar; yalnız tkm_segment, model de onunla eğitiliyor
+        stmt = (
+            select(m.location_id, func.percentile_cont(quantile).within_group(m.average_speed))
+            .where(m.time >= since, m.source == "tkm_segment", m.average_speed.is_not(None))
+            .group_by(m.location_id)
+            .having(func.count() >= min_hours)
+        )
+        result = await self._session.execute(stmt)
+        return {int(loc_id): float(v) for loc_id, v in result.all() if v and v > 0}
