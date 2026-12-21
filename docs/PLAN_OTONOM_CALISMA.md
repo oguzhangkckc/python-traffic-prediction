@@ -4400,7 +4400,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 6b2 — Sınıf etiketleri ve paleti (İBB eşlemesi), yoğun = sınıf ≥ 4, lokasyon tahminleri 5 sınıf
-- **Branch / PR:** `faz-6b2-sinif-etiketleri` (`main` @ `a3ea8b0`'dan) · PR_BAGLANTISI
+- **Branch / PR:** `faz-6b2-sinif-etiketleri` (`main` @ `a3ea8b0`'dan) · 
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/20
 - **Kapsam:**
   - Kullanıcının 2026-12-21 Faz 6b2 talimatındaki 5 madde. Etiket kararı Faz 6b raporundaki öneriyle onaylandı.
   - Migration yok, yeni env değişkeni yok.
