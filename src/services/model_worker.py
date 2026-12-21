@@ -15,6 +15,7 @@ import signal
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 CHILD_POLL_SECONDS = 2.0
 CHILD_STOP_GRACE_SECONDS = 15.0
 CHILD_FAILURE_TITLE = "Model yeniden eğitimi alt süreci sonuçsuz bitti"
+OOM_SCORE_ADJ_PATH = Path("/proc/self/oom_score_adj")
+CHILD_OOM_SCORE_ADJ = 1000
 
 
 def _utcnow() -> datetime:
@@ -97,11 +100,25 @@ async def _retrain_in_child(now: datetime) -> dict[str, Any]:
         await engine.dispose()
 
 
+def _prefer_oom_kill(path: Path = OOM_SCORE_ADJ_PATH) -> bool:
+    """Konteyner belleği biterse çekirdek önce bu alt süreci seçsin, worker'ı (diğer job'lar) değil.
+    Değeri yükseltmek yetki istemez; Linux dışında dosya yoktur."""
+    try:
+        path.write_text(str(CHILD_OOM_SCORE_ADJ))
+    except OSError:
+        return False
+    return True
+
+
 def _retrain_child(conn: Any, now_iso: str) -> None:
     """Spawn edilen alt süreç: yeniden eğitim turu + bildirim; tepe bellek (ru_maxrss) bu sürecin kendisi."""
     from src.infrastructure.logging.setup import setup_logging
 
     setup_logging()
+    if _prefer_oom_kill():
+        logger.info("retrain alt süreci: oom_score_adj=%d", CHILD_OOM_SCORE_ADJ)
+    else:
+        logger.warning("retrain alt süreci: oom_score_adj yazılamadı (%s)", OOM_SCORE_ADJ_PATH)
     try:
         result: dict[str, Any] = asyncio.run(_retrain_in_child(datetime.fromisoformat(now_iso)))
     except Exception as exc:

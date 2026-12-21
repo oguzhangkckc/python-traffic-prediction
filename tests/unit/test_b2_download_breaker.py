@@ -125,6 +125,38 @@ async def test_processing_errors_never_trip_the_breaker(fake_redis, tmp_path, mo
     assert [title for _, title, _ in events.sent] == [lw.INGEST_ERROR_TITLE] * 3
 
 
+async def test_duckdb_out_of_memory_is_reported_as_memory_and_never_trips_the_breaker(
+    fake_redis, tmp_path, monkeypatch
+):
+    """Pi 2026-12-20: tam gün tek sorguda aggregate_files → duckdb.OutOfMemoryException (ağ hatası değil)."""
+    import duckdb
+
+    archive, seg = _settings(tmp_path)
+    events = Events()
+
+    def oom_ingest(*args, **kwargs):
+        try:
+            raise duckdb.OutOfMemoryException("could not allocate block of size 256.0 KiB (488.5 MiB/488.2 MiB used)")
+        except duckdb.OutOfMemoryException as exc:
+            raise RuntimeError("ingest_local başarısız") from exc
+
+    _all_hours_listed(monkeypatch)
+    monkeypatch.setattr("src.segment_forecast.ingest.ingest_from_b2", oom_ingest)
+    breaker = DownloadBreaker(fake_redis, NOW, events)
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=_EmptyStore(), now=NOW, breaker=breaker,
+                                  notify=events)
+    for day in (date(2026, 12, 13), date(2026, 12, 12), date(2026, 12, 11)):
+        assert await fetcher.can_fetch(day, {0})
+        await fetcher.fetch(day)
+
+    assert not await breaker.is_open() and FAILURES_KEY not in fake_redis.data
+    assert [(level, title) for level, title, _ in events.sent] == [("warning", lw.INGEST_ERROR_TITLE)] * 3
+    detail = events.sent[0][2]
+    assert "Hata (bellek)" in detail and "DuckDB bellek sınırı" in detail and "Hata (ağ)" not in detail
+    assert fake_redis.data[lw.B2_TRIED_KEY.format(day="2026-12-13")] == "error:RuntimeError"
+    assert lw._is_duckdb_oom(duckdb.OutOfMemoryException("x")) and not lw._is_duckdb_oom(TimeoutError("x"))
+
+
 async def test_b2_fetcher_success_resets_breaker(fake_redis, tmp_path, monkeypatch):
     archive, seg = _settings(tmp_path)
     monkeypatch.setattr("src.segment_forecast.ingest.ingest_from_b2",

@@ -44,6 +44,10 @@ B2_RETRY_AFTER_ERROR = timedelta(hours=6)
 # Kesiciyi açmayan işleme hatasında aynı gün günde birden çok indirilip B2 indirme kotasını yemesin
 B2_RETRY_AFTER_INGEST_ERROR = timedelta(hours=24)
 INGEST_ERROR_TITLE = "B2 günü işlenemedi (rclone dışı hata)"
+DUCKDB_OOM_HINT = (
+    "DuckDB bellek sınırı (SEGFC_DUCKDB_MEMORY_LIMIT) aşıldı; toplama saat saat yapılır, tekrarlıyorsa "
+    "sınırı ve worker belleğini docs/ops.md \"Bellek bütçesi\"ne göre kontrol edin"
+)
 B2_TRIED_KEY = "backfill:b2_tried:{day}"
 B2_IN_PROGRESS = "in_progress"
 # Derin geçmişte (yeniden eğitim) indirmeden önce günün saat dosyaları listelenir; azsa gün indirilmez
@@ -56,6 +60,18 @@ STARTUP_CATCHUP_JOB = "location_startup_catchup"
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _is_duckdb_oom(exc: BaseException) -> bool:
+    """duckdb.OutOfMemoryException (sınıf adıyla: duckdb burada import edilmez), zincirin herhangi bir halkasında."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        if type(cur).__name__ == "OutOfMemoryException":
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _ingest_day(archive: Any, seg: Any, store: Any, day: date, base: Path) -> dict:
@@ -222,12 +238,15 @@ class ArchiveB2Fetcher:
 
         if self._notify is None:
             return
-        kind = classify_exception(exc)
-        hint = exception_hint(exc)
+        if _is_duckdb_oom(exc):
+            label, hint = "bellek", DUCKDB_OOM_HINT
+        else:
+            kind = classify_exception(exc)
+            label, hint = KIND_LABELS.get(kind, kind), exception_hint(exc)
         detail = (
             f"{day}: rclone indirmesi dışında bir adım (özetleme / depoya yazma) başarısız; B2 indirme yolu "
             f"kapatılmadı, gün {B2_RETRY_AFTER_INGEST_ERROR.total_seconds() / 3600:.0f} saat sonra yeniden "
-            f"denenir. Hata ({KIND_LABELS.get(kind, kind)}): {type(exc).__name__}: {str(exc)[:300]}"
+            f"denenir. Hata ({label}): {type(exc).__name__}: {str(exc)[:300]}"
             + (f" — {hint}" if hint else "")
         )
         try:

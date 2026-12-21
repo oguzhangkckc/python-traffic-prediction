@@ -197,9 +197,16 @@ oturmamış gün depoya hiç yazılmaz; elle koşulan `backfill_location_measure
   özetlenir; yalnız hâlâ eksik saatlerden biri yerel kopyada olup depoda yoksa denenir (yerel
   kopyalar Faz 4a'dan beri var ve çoğu gün kısmi). Redis işareti `backfill:local_tried:<YYYY-MM-DD>`.
 - B2 yolu yalnız `ARCHIVE_ENABLED=true` ve indirme remote'u (`ARCHIVE_DOWNLOAD_REMOTE`, boşsa
-  `ARCHIVE_B2_REMOTE`) doluyken açıktır. Ham parquet'ler `SEGFC_TMP_DIR` altına iner (DuckDB
-  `SEGFC_DUCKDB_MEMORY_LIMIT`, `SEGFC_DUCKDB_THREADS`), iş bitince klasör silinir. rclone indirmesi
-  gün başına en fazla 120 sn sürer.
+  `ARCHIVE_B2_REMOTE`) doluyken açıktır. Ham parquet'ler `SEGFC_TMP_DIR` altına iner, iş bitince klasör
+  silinir. rclone indirmesi gün başına en fazla 120 sn sürer.
+- **DuckDB saat saat toplar:** her saat dosyası ayrı sorgu, sonuçlar Arrow'da birleşir (15 dk bin'ler saat
+  sınırını aşmaz). Bellek günün değil tek saatin hacmine bağlıdır. Sınır `SEGFC_DUCKDB_MEMORY_LIMIT`
+  (512MB), iş parçacığı `SEGFC_DUCKDB_THREADS` (en çok 2; fazlası 2'ye indirilir), taşma
+  `<gün klasörü>/duckdb_spill`'e. 2026-12-20'de tam gün (24 dosya, ~16M satır) tek sorguda
+  `OutOfMemoryException: could not allocate block … (488.5 MiB/488.2 MiB used)` veriyordu: medyan tüm
+  değerleri bellekte tutar, diske taşamaz. Mac'te gerçekçi boyutlu sentetik gün (12K segment, 3,5M satır):
+  64 MB sınırda tek sorgu OOM, saat saat 32 MB'ta bile 1,1 sn. Saat dosyaları bin aralığında çakışırsa
+  (exporter dışı bir dosya) warning log'u ve tek sorgu.
 - **Önce listeleme:** indirmeden önce günün saat dosyaları `rclone lsf -R --fast-list` ile listelenir (gün
   başına tek Class C). Gün yalnız hâlâ eksik bir lokasyon saati B2'de olup bin deposunda hiç bin'i yoksa
   indirilir: bekleyen saatler ∩ (B2'deki saatler − depodaki saatler) boş değilse. Değilse gün indirilmeden
@@ -216,7 +223,8 @@ oturmamış gün depoya hiç yazılmaz; elle koşulan `backfill_location_measure
   warning gider (Redis `b2dl:open_until`; `monitor:status` → `b2_access.download_closed_until`). Süre dolunca
   tek deneme yapılır; yine başarısızsa 24 saat daha kapanır. İndirilmiş günü özetleme / depoya yazma hatası
   kesiciyi açmaz: error log + `B2 günü işlenemedi (rclone dışı hata)` warning'i (kapanan kesici geri yükleme
-  tatbikatını da atlatıyordu). Elle açmak için:
+  tatbikatını da atlatıyordu). DuckDB bellek hatası bu warning'de `Hata (bellek)` ve "DuckDB bellek sınırı
+  (SEGFC_DUCKDB_MEMORY_LIMIT) aşıldı" diye yazılır; tekrarlarsa "Bellek bütçesi"ne bakın. Elle açmak için:
   `docker exec traffic_redis redis-cli DEL b2dl:open_until b2dl:consecutive_failures`.
 - B2 yolunda Python'dan doğrudan HTTPS yok: tek ağ çağrısı indirme remote'una giden rclone; DuckDB'nin eklenti
   otomatik kurma/yükleme ayarları kapalı. `tests/unit/test_archive_uploader.py` bu modüllerde doğrudan HTTP
@@ -639,10 +647,11 @@ kapalıyken 12 lokasyon × 3 deneme 1 saatlik job süresini yemez. Bir başarı 
 
 **Bellek.** Tur worker sürecinin içinde değil, spawn edilen bir alt süreçte çalışır
 (`model_worker.run_in_child`). Özetteki "tepe bellek" alt sürecin kendi `ru_maxrss`'idir. Eskiden worker'ın
-ömür boyu tepesiydi: 2026-12-20'de 1419 MB raporlanmıştı, worker sınırı 1536 MB. İş bitince alt süreç kapanır
-ve belleği işletim sistemine döner. Alt sürecin kendi import tabanı birkaç yüz MB'tır (macOS'ta ~257 MB
-ölçüldü). Konteyner sınırı worker + alt süreç toplamına uygulanır. Aşılırsa OOM killer en büyük süreci, yani
-alt süreci seçer: worker ayakta kalır, `Model yeniden eğitimi alt süreci sonuçsuz bitti` warning'i gider.
+ömür boyu tepesiydi: 2026-12-20'de 1419 MB raporlanmıştı, worker sınırı o zaman 1536 MB'tı (şimdi 2560 MB,
+"Bellek bütçesi"). İş bitince alt süreç kapanır ve belleği işletim sistemine döner. Alt sürecin kendi import
+tabanı birkaç yüz MB'tır (macOS'ta ~257 MB ölçüldü). Konteyner sınırı worker + alt süreç toplamına uygulanır.
+Alt süreç açılışta `oom_score_adj` değerini 1000'e çeker: sınır aşılırsa çekirdek boyuttan bağımsız önce onu
+seçer. Worker ayakta kalır, `Model yeniden eğitimi alt süreci sonuçsuz bitti` warning'i gider.
 Job zaman aşımında (1 sa) alt süreç sonlandırılır. Elle koşulan `retrain_models` CLI'ı zaten ayrı süreçtir.
 Bellek değeri: `docker exec traffic_redis redis-cli GET retrain:last_report` → `peak_rss_mb`.
 
@@ -696,3 +705,38 @@ SELECT f.date, l.code, f.horizon_hours, f.model_version, f.model_name, f.n, roun
 FROM location_forecast_metrics f JOIN traffic_locations l ON l.id = f.location_id
 WHERE f.date > current_date - 14 ORDER BY 1 DESC, 2, 3;
 ```
+
+## Bellek bütçesi (Pi)
+
+Pi 5'te 7,8 GiB RAM var; 2026-12-20'de worker sınırı 1536m iken 4,1 GiB boştaydı. `mem_limit` bir tavandır,
+ayrılmış bellek değildir: konteyner sınırı aşarsa çekirdek o konteynerin içinden süreç öldürür.
+
+| Bileşen | Sınır / ayar | Not |
+|---|---|---|
+| `traffic_timescaledb` | `mem_limit: 2g` | shared_buffers 384MB, maintenance_work_mem 192MB, work_mem 12MB (sorgu düğümü başına, en çok 40 bağlantı); effective_cache_size 1GB yalnız planlayıcı ipucu |
+| `traffic_redis` | `mem_limit: 384m` | maxmemory 256mb (allkeys-lru) + AOF yeniden yazma payı |
+| `traffic_api` | `mem_limit: 1g` | modelleri okur; önbellekte olmayan tahmini istekte üretir |
+| `traffic_frontend` | `mem_limit: 128m` | nginx |
+| `traffic_migrate` | `mem_limit: 512m` | tek seferlik; api ve worker başlamadan biter, toplama girmez |
+| `traffic_worker` | `mem_limit: 2560m` (eskiden 1536m) | aşağıdaki üç kalem aynı sınırı paylaşır; `MALLOC_ARENA_MAX=2` |
+| ├ worker süreci | — | ARQ + 22 job; tabanı deploy sonrası retrain dışı bir saatte `docker stats` ile ölçülür |
+| ├ DuckDB (backfill, her saat :25) | `SEGFC_DUCKDB_MEMORY_LIMIT=512MB`, `SEGFC_DUCKDB_THREADS` ≤ 2 | saat dosyası başına sorgu; gerçek kullanım sınırın çok altında (Mac: 3,5M satırlık gün 32 MB sınırla toplandı) |
+| └ retrain alt süreci (Pazar 02:00) | `oom_score_adj=1000` | import tabanı ~257 MB (Mac); derin backfill'in DuckDB'si de bu süreçte, eğitimden önce (≤ 512MB); tepe `retrain:last_report` → `peak_rss_mb`. Eskiden worker içinde toplam tepe 1419 MB'tı |
+| Toplam sınır | 6144 MiB (6,0 GiB) | 2048 + 384 + 1024 + 2560 + 128; işletim sistemi, Docker ve sayfa önbelleğine ~1,8 GiB kalır |
+
+En kötü durum Pazar 02:00–03:00: retrain alt süreci tepedeyken :25 backfill'i de DuckDB çalıştırır. Worker
+sınırı aşılırsa çekirdek `oom_score_adj=1000` yüzünden alt süreci öldürür. Worker ve diğer job'lar sürer,
+`Model yeniden eğitimi alt süreci sonuçsuz bitti` warning'i gider (exit -9). `MALLOC_ARENA_MAX=2`, glibc'nin
+iş parçacığı başına açtığı arena sayısını 2 ile sınırlar. LightGBM, DuckDB ve `asyncio.to_thread`
+iş parçacıklarının bıraktığı bellek dağınık arenalarda kalıp RSS'i şişirmez; karşılığında biraz CPU harcanır.
+Alt süreç bu değişkeni worker'dan miras alır.
+
+```bash
+docker stats --no-stream traffic_worker traffic_timescaledb traffic_api traffic_redis traffic_frontend
+docker inspect traffic_worker --format '{{.HostConfig.Memory}}'     # 2684354560 (= 2560m)
+docker exec traffic_worker env | grep MALLOC_ARENA_MAX                # MALLOC_ARENA_MAX=2
+# retrain sırasında (Pazar 02:00–03:00): alt sürecin pid'i ve oom_score_adj'i (1000 beklenir)
+docker exec traffic_worker sh -c 'for p in /proc/[0-9]*; do grep -aq "spawn_mai[n]" "$p/cmdline" 2>/dev/null && echo "$(basename "$p") $(cat "$p/oom_score_adj")"; done'
+```
+Sınırı değiştirmeden önce `free -h` ile Pi'nin boş belleğine bakın; konteyner sınırlarının toplamı 7,8 GiB'ı
+geçmemeli.

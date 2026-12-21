@@ -98,6 +98,80 @@ def test_aggregate_files_with_pi_limits_matches_default(tmp_path):
     assert spill.is_dir()
 
 
+def _write_raw_day(root, day: date, segments: int = 150, per_hour: int = 12, seed: int = 0) -> None:
+    rng = np.random.default_rng(seed)
+    n = segments * per_hour
+    for hour in range(24):
+        h = pd.Timestamp(day.isoformat(), tz="UTC") + pd.Timedelta(hours=hour)
+        coll = (h + pd.to_timedelta(rng.integers(0, 3600, n), unit="s")).tolist()
+        sid = np.repeat(np.arange(1, segments + 1), per_hour).tolist()
+        spd = rng.uniform(-5.0, 190.0, n).round(1).tolist()  # bir kısmı geçerli aralığın dışında
+        cc = [None if c == 0 else int(c) for c in rng.integers(0, 5, n)]
+        _write_raw(root, h, list(zip(coll, sid, spd, cc, strict=True)))
+
+
+def test_aggregate_files_by_hour_matches_single_query_under_small_memory_limit(tmp_path, monkeypatch):
+    """Pi'de tam gün tek sorguda DuckDB OOM veriyordu: her saat ayrı sorgu, sonuç tek sorguyla aynı."""
+    from src.segment_forecast import ingest
+
+    day = date(2026, 12, 20)
+    _write_raw_day(tmp_path / "arch", day)
+    files = ingest.day_files(tmp_path / "arch", day)
+    assert len(files) == 24
+
+    con = ingest._connect(None, None, None)
+    try:
+        single = ingest._aggregate(con, files, BM * 60)
+    finally:
+        con.close()
+
+    queried: list[list] = []
+    real = ingest._aggregate
+    monkeypatch.setattr(ingest, "_aggregate", lambda c, fs, bin_s: queried.append(list(fs)) or real(c, fs, bin_s))
+    by_hour = ingest.aggregate_files(files, BM, threads=2, memory_limit="64MB", spill_dir=tmp_path / "spill")
+
+    assert queried == [[f] for f in files]
+    assert by_hour.schema == single.schema and by_hour.num_rows == single.num_rows > 24 * 4 * 100
+    a, b = by_hour.to_pandas(), single.to_pandas()
+    for col in ("bin_start", "segment_id", "speed_kmh", "congestion_class", "n_obs"):
+        assert a[col].equals(b[col]), col
+    np.testing.assert_allclose(a["speed_mean"], b["speed_mean"], rtol=1e-6)
+
+
+def test_aggregate_files_falls_back_to_single_query_when_hour_files_overlap(tmp_path, caplog):
+    import logging
+
+    from src.segment_forecast import ingest
+
+    h = pd.Timestamp("2026-11-05T13:00Z")
+    _write_raw(tmp_path / "arch", h, [("2026-11-05T13:01Z", 7, 40.0, 1), ("2026-11-05T13:05Z", 7, 50.0, 1)])
+    # 13:xx satırı hour=14 dizinine düşmüş: saat başına toplama aynı bin'i iki kez üretirdi
+    _write_raw(tmp_path / "arch", h + pd.Timedelta(hours=1), [("2026-11-05T13:09Z", 7, 10.0, 3)])
+    files = ingest.day_files(tmp_path / "arch", date(2026, 11, 5))
+
+    with caplog.at_level(logging.WARNING, logger="src.segment_forecast.ingest"):
+        df = ingest.aggregate_files(files, BM).to_pandas()
+
+    assert len(df) == 1
+    assert df.speed_kmh[0] == pytest.approx(40.0) and df.n_obs[0] == 3  # medyan(40, 50, 10)
+    assert "çakışıyor" in caplog.text
+
+
+def test_duckdb_connection_caps_threads_and_spills_to_dir(tmp_path):
+    from src.segment_forecast import ingest
+
+    con = ingest._connect(8, "64MB", tmp_path / "spill")
+    try:
+        threads, order, temp = con.execute(
+            "SELECT current_setting('threads'), current_setting('preserve_insertion_order'), "
+            "current_setting('temp_directory')"
+        ).fetchone()
+    finally:
+        con.close()
+    assert (int(threads), order, temp) == (2, False, str(tmp_path / "spill"))
+    assert ingest._duckdb_threads(None) == 2 and ingest._duckdb_threads(1) == 1
+
+
 # ── profil / eşikler ────────────────────────────────────────────────────────
 
 def test_class_thresholds_recovered():

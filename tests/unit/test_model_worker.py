@@ -116,3 +116,27 @@ async def test_retrain_job_skipped_when_disabled(monkeypatch):
 
     monkeypatch.setattr(mw, "run_in_child", boom)
     assert await mw.retrain_location_models({}) is None
+
+
+def test_prefer_oom_kill_writes_score_and_tolerates_missing_proc(tmp_path):
+    target = tmp_path / "oom_score_adj"
+    target.write_text("0")
+    assert mw._prefer_oom_kill(target) is True
+    assert target.read_text() == "1000"
+    assert mw._prefer_oom_kill(tmp_path / "yok" / "oom_score_adj") is False
+
+
+def test_retrain_child_raises_oom_score_before_the_round(monkeypatch):
+    order: list[str] = []
+    monkeypatch.setattr("src.infrastructure.logging.setup.setup_logging", lambda: None)
+    monkeypatch.setattr(mw, "_prefer_oom_kill", lambda: order.append("oom") or True)
+
+    async def fake_round(now):
+        order.append("round")
+        return {"failed": False}
+
+    monkeypatch.setattr(mw, "_retrain_in_child", fake_round)
+    sent: list = []
+    conn = SimpleNamespace(send=sent.append, close=lambda: order.append("close"))
+    mw._retrain_child(conn, "2026-12-20T02:00:00+00:00")
+    assert order == ["oom", "round", "close"] and sent == [{"failed": False}]
