@@ -58,6 +58,7 @@ from src.services.model_store import (
 )
 from src.services.training_data import (
     Calendar,
+    RetryingWeatherFetch,
     WeatherFetch,
     archive_weather,
     build_features,
@@ -66,6 +67,7 @@ from src.services.training_data import (
     history_days,
     hourly_grid,
     load_series,
+    load_weather_rows,
     local_index,
     prune_weather_cache,
     weather_frame,
@@ -159,6 +161,7 @@ class LocationResult:
     evaluation: dict[str, Any] | None = None
     backup: str | None = None
     seconds: float = 0.0
+    notes: list[str] = field(default_factory=list)
 
     def line(self) -> str:
         ev = self.evaluation or {}
@@ -180,6 +183,7 @@ class LocationResult:
             pairs = [f"{label} {pair}" for label, sc in whole if (pair := _pair(sc))]
             if pairs:
                 parts.append("tam pencere: " + ", ".join(pairs))
+        parts += self.notes
         if self.backup:
             parts.append(f"B2 yedeği {self.backup}")
         text_ = " · ".join(parts)
@@ -218,9 +222,11 @@ class RetrainReport:
         statuses = (PROMOTED, WOULD_PROMOTE, KEPT, SKIPPED, ERROR)
         counts = {s: sum(r.status == s for r in self.results) for s in statuses}
         promoted = (f"terfi ederdi {counts[WOULD_PROMOTE]}" if self.dry_run else f"terfi {counts[PROMOTED]}")
+        weather_gaps = sum(any(n.startswith("hava eksik") for n in r.notes) for r in self.results)
         head = (f"{len(self.results)} lokasyon: {promoted}, şampiyon kaldı {counts[KEPT]}, "
-                f"atlandı {counts[SKIPPED]}, hata {counts[ERROR]} · {self.seconds / 60:.1f} dk, "
-                f"tepe bellek {self.peak_rss_mb:.0f} MB")
+                f"atlandı {counts[SKIPPED]}, hata {counts[ERROR]}"
+                + (f", hava eksik {weather_gaps}" if weather_gaps else "")
+                + f" · {self.seconds / 60:.1f} dk, tepe bellek {self.peak_rss_mb:.0f} MB")
         lines = [head] + [r.line() for r in self.results]
         backfill = self.backfill_line()
         if backfill:
@@ -485,7 +491,7 @@ async def run_backfill(session_factory: Any, settings: Any, redis: Any, now: dat
     breaker = DownloadBreaker(redis, now, notify)
     local = LocalArchiveFetcher(redis, settings.archive, settings.segment_forecast, store, now)
     b2 = ArchiveB2Fetcher(redis, settings.archive, settings.segment_forecast, store, now, breaker,
-                          old_day_ttl=DEEP_B2_TRIED_TTL)
+                          old_day_ttl=DEEP_B2_TRIED_TTL, notify=notify)
     lo = datetime.combine(settings.retrain.history_start, datetime.min.time(), tzinfo=timezone.utc)
     report = await backfill_missing(session_factory, lo, floor_hour(now), store, b2,
                                     settings.retrain.b2_days_per_run, local=local, local_budget=LOCAL_DAYS_PER_RUN)
@@ -522,6 +528,7 @@ async def run_retrain(
 
         version = new_version(now)
         make = make_model or _default_make_model(model_name, version)
+        weather_fetch = fetch if isinstance(fetch, RetryingWeatherFetch) else RetryingWeatherFetch(fetch)
         cache_dir = Path(settings.segment_forecast.tmp_dir) / "weather_cache"
         prune_weather_cache(cache_dir)
         lo = datetime.combine(cfg.history_start, datetime.min.time(), tzinfo=timezone.utc)
@@ -537,7 +544,7 @@ async def run_retrain(
 
         for loc in locations:
             result = await _retrain_one(
-                session_factory, loc, model_name, models_dir, cfg, lo, hi, version, cache_dir, fetch, make,
+                session_factory, loc, model_name, models_dir, cfg, lo, hi, version, cache_dir, weather_fetch, make,
                 load_champion, loc.code in suspects, dry_run,
             )
             report.results.append(result)
@@ -565,6 +572,7 @@ async def _retrain_one(
     try:
         async with session_factory() as session:
             speed = await load_series(session, loc.id, lo, hi)
+            weather_db = await load_weather_rows(session, loc.id, lo, hi)
             repo = ModelRegistryRepository(session, model_name)
             active = await repo.active(loc.id)
             registry = {v.version: v for v in await repo.versions(loc.id)}
@@ -591,7 +599,8 @@ async def _retrain_one(
         today = pd.Timestamp(hi).tz_convert("Europe/Istanbul").date()
 
         def weather_for(grid: pd.DatetimeIndex) -> tuple[pd.DataFrame, int]:
-            return weather_frame(loc.lat, loc.lon, grid, today, cache_dir, fetch)
+            return weather_frame(loc.lat, loc.lon, grid, today, cache_dir, fetch, fallback_db=weather_db,
+                                 notes=result.notes)
 
         evaluation, final = await asyncio.to_thread(
             evaluate_location, speed, weather_for, champion, cfg, end, make, swap_suspect, not dry_run,

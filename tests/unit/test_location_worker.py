@@ -21,7 +21,37 @@ def _settings(tmp_path, enabled=True, remote="b2:traffic-archive"):
     return archive, seg
 
 
-async def test_can_fetch_rules(fake_redis, tmp_path):
+def _hour_files(hours, extra=()):
+    return [f"hour={h:02d}/segment_traffic_2026-08-20_{h:02d}.parquet" for h in hours] + [
+        f"hour={h:02d}/manifest.json" for h in hours] + list(extra)
+
+
+class _Store:
+    def __init__(self, hours_by_day=None):
+        self.hours_by_day = hours_by_day or {}
+
+    def day_hours(self, day):
+        return set(self.hours_by_day.get(day, ()))
+
+
+class _Breaker:
+    def __init__(self):
+        self.failures: list[tuple[str, str]] = []
+        self.successes = 0
+
+    async def is_open(self):
+        return False
+
+    async def record_failure(self, error, kind="other"):
+        self.failures.append((error, kind))
+        return False
+
+    async def record_success(self):
+        self.successes += 1
+
+
+async def test_can_fetch_rules(fake_redis, tmp_path, monkeypatch):
+    monkeypatch.setattr("src.infrastructure.rclone.list_paths", lambda *a, **k: _hour_files(range(24)))
     archive, seg = _settings(tmp_path)
     fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=None, now=NOW)
     assert await fetcher.can_fetch(date(2026, 12, 14), {0})
@@ -75,11 +105,6 @@ async def test_deep_history_days_marked_longer_for_retrain(fake_redis, tmp_path,
     assert fake_redis.ttl[lw.B2_TRIED_KEY.format(day="2026-07-01")] == 120 * 86400
 
 
-def _hour_files(hours, extra=()):
-    return [f"hour={h:02d}/segment_traffic_2026-08-20_{h:02d}.parquet" for h in hours] + [
-        f"hour={h:02d}/manifest.json" for h in hours] + list(extra)
-
-
 async def test_deep_day_listed_before_download_and_skipped_when_b2_has_under_twenty_hours(
         fake_redis, tmp_path, monkeypatch):
     archive, seg = _settings(tmp_path)
@@ -110,14 +135,13 @@ async def test_deep_day_listed_before_download_and_skipped_when_b2_has_under_twe
 
     assert await fetcher.can_fetch(date(2026, 8, 21), {0})                              # 24 saat: indirilebilir
     assert not await fetcher.can_fetch(date(2026, 8, 22), {0})                          # 19 saat
-    assert await fetcher.can_fetch(date(2026, 8, 23), {0})                              # listeleme hatası: dene
+    # listeleme hatası: bu turda indirilmez, B2_RETRY_AFTER_ERROR sonra yeniden listelenir
+    assert not await fetcher.can_fetch(date(2026, 8, 23), {0})
+    key23 = lw.B2_TRIED_KEY.format(day="2026-08-23")
+    assert fake_redis.data[key23] == "error:listing:RuntimeError"
+    assert fake_redis.ttl[key23] == int(lw.B2_RETRY_AFTER_ERROR.total_seconds())
     assert fetcher.missing_days == [{"day": "2026-08-20", "hours": 3}, {"day": "2026-08-22", "hours": 19}]
     assert lw.B2_TRIED_KEY.format(day="2026-08-21") not in fake_redis.data
-
-    # saatlik backfill'in penceresi (ve old_day_ttl'siz fetcher): listeleme yok
-    assert await fetcher.can_fetch(date(2026, 12, 13), {0})
-    hourly = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=None, now=NOW)
-    assert await hourly.can_fetch(date(2026, 8, 25), {0})
     assert len(listed) == 4
 
 
@@ -131,20 +155,98 @@ async def test_deep_listing_is_capped_per_run(fake_redis, tmp_path, monkeypatch)
     assert lw.B2_TRIED_KEY.format(day="2026-08-03") not in fake_redis.data          # sonraki turda listelenir
 
 
-async def test_fetch_error_is_retried_later_and_does_not_raise(fake_redis, tmp_path, monkeypatch):
+async def test_rclone_download_error_feeds_breaker_and_is_retried_later(fake_redis, tmp_path, monkeypatch):
+    from src.infrastructure.rclone import NETWORK, RcloneError
+
     archive, seg = _settings(tmp_path)
 
     def boom(*args, **kwargs):
         (tmp_path / "tmp" / "segfc_ingest" / "x").mkdir(parents=True)
-        raise RuntimeError("rclone 403")
+        raise RcloneError("rclone copy başarısız (exit 1): dial tcp: i/o timeout", 1, "dial tcp: i/o timeout")
 
     monkeypatch.setattr("src.segment_forecast.ingest.ingest_from_b2", boom)
-    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=object(), now=NOW)
+    breaker, events = _Breaker(), []
+
+    async def notify(level, title, detail):
+        events.append((level, title, detail))
+
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=object(), now=NOW, breaker=breaker, notify=notify)
     await fetcher.fetch(date(2026, 12, 14))
     key = lw.B2_TRIED_KEY.format(day="2026-12-14")
-    assert fake_redis.data[key] == "error:RuntimeError"
+    assert fake_redis.data[key] == "error:RcloneError"
     assert fake_redis.ttl[key] == int(lw.B2_RETRY_AFTER_ERROR.total_seconds())
+    assert [kind for _, kind in breaker.failures] == [NETWORK]
+    assert "2026-12-14 indirme" in breaker.failures[0][0]
+    assert events == []
     assert not (tmp_path / "tmp" / "segfc_ingest").exists()
+
+
+async def test_processing_error_warns_without_opening_breaker(fake_redis, tmp_path, monkeypatch, caplog):
+    """Pi, 2026-12-20: rclone bitti, ingest_from_b2 içinden ssl el sıkışma zaman aşımı → kesici 'other' ile
+    açılıyordu. Artık yalnız error log + warning; kesiciye yazılmaz, gün 24 saat sonra yeniden denenir."""
+    archive, seg = _settings(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise TimeoutError("_ssl.c:1001: The handshake operation timed out")
+
+    monkeypatch.setattr("src.segment_forecast.ingest.ingest_from_b2", boom)
+    breaker, events = _Breaker(), []
+
+    async def notify(level, title, detail):
+        events.append((level, title, detail))
+
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=object(), now=NOW, breaker=breaker, notify=notify)
+    with caplog.at_level("ERROR", logger=lw.logger.name):
+        await fetcher.fetch(date(2026, 12, 18))
+    key = lw.B2_TRIED_KEY.format(day="2026-12-18")
+    assert fake_redis.data[key] == "error:TimeoutError"
+    assert fake_redis.ttl[key] == int(lw.B2_RETRY_AFTER_INGEST_ERROR.total_seconds())
+    assert breaker.failures == [] and breaker.successes == 0
+    assert [(lvl, title) for lvl, title, _ in events] == [("warning", lw.INGEST_ERROR_TITLE)]
+    assert "Hata (ağ): TimeoutError" in events[0][2] and "kapatılmadı" in events[0][2]
+    assert any("rclone dışı hata" in r.getMessage() for r in caplog.records)
+
+
+async def test_hourly_day_downloaded_only_for_pending_hours_in_b2_but_not_in_store(fake_redis, tmp_path, monkeypatch):
+    listed: list[str] = []
+    b2 = {"day=18": range(24), "day=17": range(24), "day=16": range(21)}
+
+    def fake_list(settings, remote_dir, **kwargs):
+        listed.append(remote_dir)
+        return _hour_files(b2[remote_dir.rsplit("/", 1)[1]])
+
+    monkeypatch.setattr("src.infrastructure.rclone.list_paths", fake_list)
+    archive, seg = _settings(tmp_path)
+    store = _Store({date(2026, 12, 18): range(24), date(2026, 12, 17): range(23), date(2026, 12, 16): range(21)})
+    now = datetime(2026, 12, 20, 18, 25, tzinfo=UTC)
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=store, now=now)
+
+    # Pi'deki 12-18: depoda 24/24; bekleyen saat (lokasyonun segmentleri o saat veri vermemiş) B2'den gelmez
+    assert not await fetcher.can_fetch(date(2026, 12, 18), {6, 7})
+    key = lw.B2_TRIED_KEY.format(day="2026-12-18")
+    assert '"store_hours": 24' in fake_redis.data[key] and '"pending_hours": [6, 7]' in fake_redis.data[key]
+    assert fake_redis.ttl[key] == int(lw.B2_TRIED_TTL.total_seconds())
+    assert not await fetcher.can_fetch(date(2026, 12, 18), {6, 7}) and len(listed) == 1    # işaretli
+
+    assert await fetcher.can_fetch(date(2026, 12, 17), {23})                     # B2'de var, depoda yok
+    assert lw.B2_TRIED_KEY.format(day="2026-12-17") not in fake_redis.data
+    assert not await fetcher.can_fetch(date(2026, 12, 16), {22})                 # TKM boşluğu: kaynakta da yok
+    assert len(listed) == 3
+
+
+async def test_listing_rclone_error_feeds_breaker(fake_redis, tmp_path, monkeypatch):
+    from src.infrastructure.rclone import QUOTA, RcloneError
+
+    def fake_list(settings, remote_dir, **kwargs):
+        raise RcloneError("rclone lsf başarısız (exit 1): download cap exceeded", 1, "download cap exceeded")
+
+    monkeypatch.setattr("src.infrastructure.rclone.list_paths", fake_list)
+    archive, seg = _settings(tmp_path)
+    breaker = _Breaker()
+    fetcher = lw.ArchiveB2Fetcher(fake_redis, archive, seg, store=_Store(), now=NOW, breaker=breaker)
+    assert not await fetcher.can_fetch(date(2026, 12, 14), {3})
+    assert [kind for _, kind in breaker.failures] == [QUOTA]
+    assert "2026-12-14 listeleme" in breaker.failures[0][0]
 
 
 async def test_cancelled_fetch_keeps_day_marked_and_thread_cleans_tmp(fake_redis, tmp_path, monkeypatch):

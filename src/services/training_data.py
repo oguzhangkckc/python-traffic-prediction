@@ -12,6 +12,8 @@ birkaç saatlik günler) tamamen çıkarır: ne örnek, ne lag/rolling girdisi, 
 from __future__ import annotations
 
 import logging
+import math
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -35,6 +37,15 @@ MIN_ROLL_COVERAGE = 0.75
 MIN_DAY_HOURS = 20
 HOUR = pd.Timedelta(hours=1)
 WEATHER_CACHE_KEEP = timedelta(days=21)
+WEATHER_FETCH_ATTEMPTS = 3
+WEATHER_RETRY_DELAYS = (15.0, 45.0)
+_CACHE_NAME = re.compile(r"^weather_(-?\d+\.\d+)_(-?\d+\.\d+)_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.csv$")
+
+_WEATHER_ROWS_SQL = text("""
+    SELECT time, precipitation, snowfall FROM weather_data
+    WHERE location_id = :id AND time >= :lo AND time < :hi
+    ORDER BY time
+""")
 
 _SERIES_SQL = text("""
     SELECT time, average_speed FROM traffic_measurements
@@ -152,12 +163,97 @@ def prune_weather_cache(cache_dir: Path, now: float | None = None, keep: timedel
     return removed
 
 
+class RetryingWeatherFetch:
+    """Open-Meteo arşivi: attempts deneme, aralarda artan bekleme. Bir lokasyonda denemeler tükenince aynı
+    turdaki sonraki lokasyonlar tek deneme yapar (arşiv kapalıyken 12 lokasyon × 3 deneme job süresini
+    yemesin); bir başarı bunu sıfırlar."""
+
+    def __init__(self, fetch: WeatherFetch = archive_weather, attempts: int = WEATHER_FETCH_ATTEMPTS,
+                 delays: tuple[float, ...] = WEATHER_RETRY_DELAYS, sleep: Callable[[float], Any] = time.sleep):
+        self.fetch = fetch
+        self.attempts = attempts
+        self.delays = delays
+        self.sleep = sleep
+        self.exhausted = False
+
+    def __call__(self, lat: float, lon: float, start: str, end: str, cache_dir: Path) -> pd.DataFrame:
+        attempts = 1 if self.exhausted else self.attempts
+        for i in range(attempts):
+            try:
+                raw = self.fetch(lat, lon, start, end, cache_dir)
+            except Exception as exc:
+                if i + 1 >= attempts:
+                    self.exhausted = True
+                    raise
+                delay = self.delays[min(i, len(self.delays) - 1)] if self.delays else 0.0
+                logger.warning("hava arşivi %d/%d başarısız (%s: %s), %.0f sn sonra yeniden",
+                               i + 1, attempts, type(exc).__name__, str(exc)[:200], delay)
+                self.sleep(delay)
+            else:
+                self.exhausted = False
+                return raw
+        raise RuntimeError("hava arşivi: deneme yok")
+
+
+def _raw_to_utc(raw: pd.DataFrame) -> pd.DataFrame:
+    """Arşiv/önbellek CSV'si (yerel naive datetime_hour) → UTC indeksli RAIN_MM / SNOWFALL_CM."""
+    times = pd.DatetimeIndex(pd.to_datetime(raw["datetime_hour"])).tz_localize(LOCAL_TZ).tz_convert("UTC")
+    return pd.DataFrame({"RAIN_MM": pd.to_numeric(raw["RAIN_MM"], errors="coerce").to_numpy(),
+                         "SNOWFALL_CM": pd.to_numeric(raw["SNOWFALL_CM"], errors="coerce").to_numpy()}, index=times)
+
+
+def nearest_cached_weather(cache_dir: Path | None, lat: float, lon: float) -> tuple[pd.DataFrame, str] | None:
+    """Önbellekteki en yakın arşiv CSV'si: önce aynı (ya da en yakın) koordinat, eşitse en geç biten aralık."""
+    if cache_dir is None or not Path(cache_dir).is_dir():
+        return None
+    ranked = []
+    for path in Path(cache_dir).glob("weather_*.csv"):
+        m = _CACHE_NAME.match(path.name)
+        if m:
+            dist = round(math.hypot(float(m[1]) - lat, float(m[2]) - lon), 4)
+            ranked.append(((dist, -date.fromisoformat(m[4]).toordinal()), path))
+    for _, path in sorted(ranked):
+        try:
+            return _raw_to_utc(pd.read_csv(path)), path.name
+        except Exception as exc:
+            logger.warning("hava önbelleği okunamadı: %s (%s)", path.name, exc)
+    return None
+
+
+async def load_weather_rows(session: Any, location_id: int, lo: datetime, hi: datetime) -> pd.DataFrame:
+    """weather_data (collect_weather'ın son tahmini) → UTC indeksli RAIN_MM / SNOWFALL_CM; arşiv yedeği."""
+    rows = (await session.execute(_WEATHER_ROWS_SQL, {"id": location_id, "lo": lo, "hi": hi})).all()
+    index = pd.DatetimeIndex([pd.Timestamp(r.time) for r in rows], tz="UTC") if rows else pd.DatetimeIndex(
+        [], tz="UTC")
+    return pd.DataFrame({"RAIN_MM": [r.precipitation for r in rows], "SNOWFALL_CM": [r.snowfall for r in rows]},
+                        index=index, dtype=float)
+
+
+def _fallback_weather(cache_dir: Path | None, lat: float, lon: float, db: pd.DataFrame | None,
+                      exc: BaseException) -> tuple[pd.DataFrame, str]:
+    frame = pd.DataFrame({"RAIN_MM": [], "SNOWFALL_CM": []}, index=pd.DatetimeIndex([], tz="UTC"), dtype=float)
+    used = []
+    cached = nearest_cached_weather(cache_dir, lat, lon)
+    if cached is not None:
+        frame = frame.combine_first(cached[0][~cached[0].index.duplicated()])
+        used.append(f"önbellek {cached[1]}")
+    if db is not None and not db.empty:
+        frame = frame.combine_first(db[~db.index.duplicated()])
+        used.append(f"weather_data {len(db)} saat")
+    return frame, (f"Open-Meteo arşivi yanıt vermedi ({type(exc).__name__}); "
+                   f"{' + '.join(used) or 'yedek kaynak yok'}")
+
+
 def weather_frame(
     lat: float, lon: float, index: pd.DatetimeIndex, today: date, cache_dir: Path,
-    fetch: WeatherFetch = archive_weather,
+    fetch: WeatherFetch = archive_weather, *, fallback_db: pd.DataFrame | None = None,
+    notes: list[str] | None = None,
 ) -> tuple[pd.DataFrame, int]:
     """Izgaraya hizalı RAIN_MM / SNOWFALL_CM; arşivde olmayan saat 0. Dönüş: (frame, ızgaranın dün dahil
-    kısmında arşivde bulunmayan saat sayısı)."""
+    kısmında arşivde bulunmayan saat sayısı).
+
+    notes verilirse arşiv hatası yükseltilmez: önbellekteki en yakın CSV, onun boşlukları fallback_db
+    (weather_data) ile doldurulur, kalan saatler eksik sayılır; notes'a "hava eksik: …" eklenir."""
     out = pd.DataFrame({"RAIN_MM": 0.0, "SNOWFALL_CM": 0.0}, index=index)
     if index.empty:
         return out, 0
@@ -166,13 +262,21 @@ def weather_frame(
     end = min(local.max().date(), today - timedelta(days=1))
     if end < start:
         return out, 0
-    raw = fetch(round(float(lat), 2), round(float(lon), 2), start.isoformat(), end.isoformat(), cache_dir)
-    times = pd.DatetimeIndex(pd.to_datetime(raw["datetime_hour"])).tz_localize(LOCAL_TZ).tz_convert("UTC")
-    w = pd.DataFrame({"RAIN_MM": pd.to_numeric(raw["RAIN_MM"], errors="coerce").to_numpy(),
-                      "SNOWFALL_CM": pd.to_numeric(raw["SNOWFALL_CM"], errors="coerce").to_numpy()}, index=times)
+    lat2, lon2 = round(float(lat), 2), round(float(lon), 2)
+    source = None
+    try:
+        w = _raw_to_utc(fetch(lat2, lon2, start.isoformat(), end.isoformat(), cache_dir))
+    except Exception as exc:
+        if notes is None:
+            raise
+        logger.warning("hava arşivi alınamadı (%s, %s): %s: %s — önbellek + weather_data ile devam",
+                       lat2, lon2, type(exc).__name__, str(exc)[:200])
+        w, source = _fallback_weather(cache_dir, lat2, lon2, fallback_db, exc)
     w = w[~w.index.duplicated()].reindex(index)
     archived = pd.Series(local.date, index=index) <= end
     missing = int((w["RAIN_MM"].isna() & archived.to_numpy()).sum())
+    if source is not None:
+        notes.append(f"hava eksik: {source}; {missing} saat yine eksik (0 kabul)")
     return w.fillna(0.0), missing
 
 

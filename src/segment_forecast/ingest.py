@@ -68,6 +68,9 @@ def aggregate_files(
         return pa.table({})
     con = duckdb.connect()
     try:
+        # Eksik eklentiyi DuckDB kendi HTTPS istemcisiyle indirmesin: tek ağ yolu rclone (indirme remote'u)
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
         con.execute("SET TimeZone='UTC'")
         if threads:
             con.execute(f"SET threads={int(threads)}")

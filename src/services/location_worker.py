@@ -18,6 +18,7 @@ import logging
 import re
 import shutil
 import time
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,9 @@ LOCAL_DAYS_PER_RUN = 2
 LOCAL_TRIED_KEY = "backfill:local_tried:{day}"
 B2_TRIED_TTL = timedelta(days=BACKFILL_DAYS + 2)
 B2_RETRY_AFTER_ERROR = timedelta(hours=6)
+# Kesiciyi açmayan işleme hatasında aynı gün günde birden çok indirilip B2 indirme kotasını yemesin
+B2_RETRY_AFTER_INGEST_ERROR = timedelta(hours=24)
+INGEST_ERROR_TITLE = "B2 günü işlenemedi (rclone dışı hata)"
 B2_TRIED_KEY = "backfill:b2_tried:{day}"
 B2_IN_PROGRESS = "in_progress"
 # Derin geçmişte (yeniden eğitim) indirmeden önce günün saat dosyaları listelenir; azsa gün indirilmez
@@ -111,15 +115,18 @@ class LocalArchiveFetcher:
 
 
 class ArchiveB2Fetcher:
-    """Bir günün ham arşivini indirme remote'undan indirip bin deposuna özetler. Her gün en fazla bir
-    kez denenir (Redis işareti); hata olursa B2_RETRY_AFTER_ERROR sonra tekrar. Devre kesici açıkken
-    hiç denenmez. Derin günde (old_day_ttl verilmiş, saatlik pencerenin dışında) önce saat dosyaları
-    --fast-list ile listelenir (gün başına tek Class C); < DEEP_MIN_HOUR_FILES ise gün indirilmez, işaret
-    old_day_ttl kadar kalır, missing_days'e yazılır."""
+    """Bir günün ham arşivini indirme remote'undan indirip bin deposuna özetler. Önce günün saat dosyaları
+    --fast-list ile listelenir (gün başına tek Class C): yalnız bekleyen saatlerden biri B2'de olup depoda
+    yoksa indirilir; değilse (TKM boşluğu: saat kaynakta da yok) gün işaretlenir, indirme yok. Derin günde
+    (old_day_ttl verilmiş, saatlik pencerenin dışında) B2'de < DEEP_MIN_HOUR_FILES saat varsa gün indirilmez,
+    işaret old_day_ttl kadar kalır, missing_days'e yazılır. Her gün en fazla bir kez denenir (Redis işareti).
+    Devre kesiciyi yalnız rclone hataları (listeleme / indirme) besler, açıkken B2 hiç denenmez; indirilmiş
+    günü işleme hatası error log + warning (kesici açılmaz)."""
 
     def __init__(
         self, redis: Any, archive_settings: Any, seg_settings: Any, store: Any, now: datetime,
         breaker: Any = None, old_day_ttl: timedelta | None = None,
+        notify: Callable[[str, str, str], Awaitable[Any]] | None = None,
     ) -> None:
         self._redis = redis
         self._archive = archive_settings
@@ -128,6 +135,7 @@ class ArchiveB2Fetcher:
         self._now = now
         self._breaker = breaker
         self._old_day_ttl = old_day_ttl
+        self._notify = notify
         self._listings = 0
         self.missing_days: list[dict[str, Any]] = []
 
@@ -141,16 +149,22 @@ class ArchiveB2Fetcher:
             return self._old_day_ttl
         return B2_TRIED_TTL
 
-    async def _hour_files(self, day: date) -> int | None:
-        """B2'deki saat dosyası sayısı; listeleme hatasında None (indirme yine denenir)."""
+    async def _mark(self, key: str, day: date, info: dict[str, Any]) -> None:
+        await self._redis.set(key, json.dumps(info), ex=int(self._tried_ttl(day).total_seconds()))
+
+    async def _b2_hours(self, day: date, key: str) -> set[int] | None:
+        """B2'deki saat dosyalarının UTC saatleri; listeleme hatasında None (gün bu turda indirilmez)."""
         from src.infrastructure.rclone import list_paths
 
         try:
             paths = await asyncio.to_thread(list_paths, self._archive, self._day_dir(day))
         except Exception as exc:
-            logger.warning("backfill: %s B2 listelemesi başarısız, indirme denenecek: %s", day, exc)
+            logger.warning("backfill: %s B2 listelemesi başarısız, indirilmedi: %s", day, exc)
+            await self._redis.set(key, f"error:listing:{type(exc).__name__}",
+                                  ex=int(B2_RETRY_AFTER_ERROR.total_seconds()))
+            await self._record_rclone_failure(day, exc, "listeleme")
             return None
-        return len({m.group(1) for p in paths if (m := _HOUR_FILE.match(p))})
+        return {int(m.group(1)) for p in paths if (m := _HOUR_FILE.match(p))}
 
     async def can_fetch(self, day: date, hours: set[int]) -> bool:
         from src.infrastructure.rclone import download_remote
@@ -164,19 +178,29 @@ class ArchiveB2Fetcher:
         key = B2_TRIED_KEY.format(day=day.isoformat())
         if await self._redis.exists(key):
             return False
-        if not self._is_deep(day):
-            return True
-        if self._listings >= DEEP_LISTINGS_PER_RUN:
+        deep = self._is_deep(day)
+        if deep:
+            if self._listings >= DEEP_LISTINGS_PER_RUN:
+                return False
+            self._listings += 1
+        b2_hours = await self._b2_hours(day, key)
+        if b2_hours is None:
             return False
-        self._listings += 1
-        found = await self._hour_files(day)
-        if found is None or found >= DEEP_MIN_HOUR_FILES:
+        if deep and len(b2_hours) < DEEP_MIN_HOUR_FILES:
+            await self._mark(key, day, {"listed_hours": len(b2_hours), "skipped": "B2'de eksik gün"})
+            self.missing_days.append({"day": day.isoformat(), "hours": len(b2_hours)})
+            logger.warning("backfill: %s B2'de eksik gün (%d saat dosyası < %d), indirilmedi",
+                           day, len(b2_hours), DEEP_MIN_HOUR_FILES)
+            return False
+        stored = await asyncio.to_thread(self._store.day_hours, day) if self._store is not None else set()
+        if hours & (b2_hours - stored):
             return True
-        await self._redis.set(key, json.dumps({"listed_hours": found, "skipped": "B2'de eksik gün"}),
-                              ex=int(self._tried_ttl(day).total_seconds()))
-        self.missing_days.append({"day": day.isoformat(), "hours": found})
-        logger.warning("backfill: %s B2'de eksik gün (%d saat dosyası < %d), indirilmedi",
-                       day, found, DEEP_MIN_HOUR_FILES)
+        await self._mark(key, day, {
+            "listed_hours": len(b2_hours), "store_hours": len(stored), "pending_hours": sorted(hours),
+            "skipped": "bekleyen saatler B2'de yok ya da depoda",
+        })
+        logger.info("backfill: %s indirilmedi: bekleyen saatler %s B2'de yok ya da depoda (B2 %d, depo %d saat)",
+                    day, sorted(hours), len(b2_hours), len(stored))
         return False
 
     def _day_dir(self, day: date) -> str:
@@ -185,8 +209,34 @@ class ArchiveB2Fetcher:
         return (f"{download_remote(self._archive)}/segment_traffic/year={day.year}/month={day.month:02d}"
                 f"/day={day.day:02d}")
 
+    async def _record_rclone_failure(self, day: date, exc: BaseException, step: str) -> None:
+        from src.infrastructure.rclone import RcloneError, classify_failure
+
+        if self._breaker is None or not isinstance(exc, RcloneError):
+            return
+        kind = await asyncio.to_thread(classify_failure, self._archive, exc, self._day_dir(day))
+        await self._breaker.record_failure(f"{day} {step}: {exc}", kind)
+
+    async def _report_ingest_error(self, day: date, exc: BaseException) -> None:
+        from src.infrastructure.rclone import KIND_LABELS, classify_exception, exception_hint
+
+        if self._notify is None:
+            return
+        kind = classify_exception(exc)
+        hint = exception_hint(exc)
+        detail = (
+            f"{day}: rclone indirmesi dışında bir adım (özetleme / depoya yazma) başarısız; B2 indirme yolu "
+            f"kapatılmadı, gün {B2_RETRY_AFTER_INGEST_ERROR.total_seconds() / 3600:.0f} saat sonra yeniden "
+            f"denenir. Hata ({KIND_LABELS.get(kind, kind)}): {type(exc).__name__}: {str(exc)[:300]}"
+            + (f" — {hint}" if hint else "")
+        )
+        try:
+            await self._notify("warning", INGEST_ERROR_TITLE, detail)
+        except Exception:
+            logger.exception("backfill: işleme hatası bildirimi gönderilemedi")
+
     async def fetch(self, day: date) -> None:
-        from src.infrastructure.rclone import classify_failure
+        from src.infrastructure.rclone import RcloneError
 
         key = B2_TRIED_KEY.format(day=day.isoformat())
         base = Path(self._seg.tmp_dir) / "segfc_ingest"
@@ -196,12 +246,16 @@ class ArchiveB2Fetcher:
         await self._redis.set(key, B2_IN_PROGRESS, ex=int(B2_RETRY_AFTER_ERROR.total_seconds()))
         try:
             stats = await asyncio.to_thread(_ingest_day, self._archive, self._seg, self._store, day, base)
-        except Exception as exc:
-            logger.exception("backfill: %s B2'den özetlenemedi", day)
+        except RcloneError as exc:
+            logger.error("backfill: %s B2'den indirilemedi: %s", day, exc)
             await self._redis.set(key, f"error:{type(exc).__name__}", ex=int(B2_RETRY_AFTER_ERROR.total_seconds()))
-            if self._breaker is not None:
-                kind = await asyncio.to_thread(classify_failure, self._archive, exc, self._day_dir(day))
-                await self._breaker.record_failure(f"{day}: {type(exc).__name__}: {exc}", kind)
+            await self._record_rclone_failure(day, exc, "indirme")
+            return
+        except Exception as exc:
+            logger.exception("backfill: %s B2 günü işlenemedi (rclone dışı hata; indirme yolu kapatılmadı)", day)
+            await self._redis.set(key, f"error:{type(exc).__name__}",
+                                  ex=int(B2_RETRY_AFTER_INGEST_ERROR.total_seconds()))
+            await self._report_ingest_error(day, exc)
             return
         if self._breaker is not None:
             await self._breaker.record_success()
@@ -251,7 +305,8 @@ async def backfill_location_measurements(ctx: dict) -> dict | bool:
 
     breaker = DownloadBreaker(redis, now, notify)
     local = LocalArchiveFetcher(redis, settings.archive, settings.segment_forecast, store, now)
-    b2 = ArchiveB2Fetcher(redis, settings.archive, settings.segment_forecast, store, now, breaker)
+    b2 = ArchiveB2Fetcher(redis, settings.archive, settings.segment_forecast, store, now, breaker,
+                          notify=notify)
     t0 = time.monotonic()
     try:
         report = await backfill_missing(
@@ -323,8 +378,9 @@ _GUARD_LOCATIONS_SQL = """
 """
 _COVERAGE_SQL = """
     SELECT
-        (SELECT count(DISTINCT segment_id) FROM segment_traffic_15m
-         WHERE bin_start >= :since AND bin_start < :now AND speed_kmh IS NOT NULL) AS live,
+        (SELECT count(DISTINCT t.segment_id) FROM segment_traffic_15m t
+         JOIN segment_geometry g ON g.segment_id = t.segment_id
+         WHERE t.bin_start >= :since AND t.bin_start < :now AND t.speed_kmh IS NOT NULL) AS live,
         (SELECT count(*) FROM segment_geometry) AS geometry
 """
 _GEOMETRY_IDS_SQL = "SELECT segment_id FROM segment_geometry WHERE segment_id = ANY(:ids)"
@@ -375,7 +431,8 @@ async def guard_mappings(
     """Segmenti geometriden düşen ya da 24 saattir verisiz lokasyonu yeniden eşler (warning olayı);
     uygun aday yoksa eşlemeye dokunmaz, critical alarm açık kalır.
 
-    Kapsama kapısı: TKM son 24 saatte kısmi geldiyse (kapsama < min_coverage) hiçbir şey yazılmaz ve
+    Kapsama kapısı (segment_geometry'de olup son 24 saatte verisi gelen segment / geometrideki segment):
+    TKM son 24 saatte kısmi geldiyse (kapsama < min_coverage) hiçbir şey yazılmaz ve
     hiçbir alarm resolve edilmez. Toplu sınır: aynı turda max_remaps'ten fazla lokasyon kırıksa
     hiçbiri yeniden eşlenmez, tek critical (BULK_ALERT_KEY) gider."""
     from sqlalchemy import text

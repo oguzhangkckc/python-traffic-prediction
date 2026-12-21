@@ -115,7 +115,11 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `forecast_mae:<KOD>` | warning | Lokasyonun son 7 günlük canlı tahmin MAE'si (1/6/24 sa'ten biri) önceki 4 haftanınkinden %25 kötü (en az 72 / 168 eşleşen saat). Eşleme (`location_mapping:*`, `location_swap:*`), veri kaynağı ve son terfi edilen sürüm (`rollback_model --list`). Aşağıdaki "Lokasyon modelleri" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
-- `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 indirme hatası (ağ ya da sınıflanamayan).
+- `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 rclone hatası (listeleme ya da indirme; ağ ya
+  da sınıflanamayan). İndirilmiş günü işleme hatası sayılmaz.
+- `B2 günü işlenemedi (rclone dışı hata)` (warning): backfill'in B2 günü rclone dışındaki bir adımda
+  (özetleme / depoya yazma) düştü. Kesici açılmaz, gün 24 saat sonra yeniden denenir; mesaj hatanın sınıfını
+  (ağ / diğer) ve hata metninde f00X host'u varsa BTK ipucunu yazar.
 - `B2 günlük kotası doldu` (warning): indirme yolu bir sonraki 00:00 UTC'ye kadar kapalı;
   `B2 kotası iki sıfırlamadan sonra da dolu` (critical): kota 2 sıfırlamadan sonra da sürüyor.
 - `B2 indirme anahtarı reddedildi` (critical): indirme yolu 24 saat kapalı; anahtarı yenile.
@@ -126,7 +130,11 @@ Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
 - `Arşiv kurtarma — ilk tur (dry-run)` (bilgi).
 - `Lokasyon eşlemesi değişti: <KOD>` (warning): `sync_location_segments` kayıp segmenti yenisiyle
   değiştirdi; mesaj eski → yeni ID'yi, uzaklığı ve açı farkını yazar.
-- `Haftalık model yeniden eğitimi` (bilgi): lokasyon başına karar ve MAE'ler, süre, tepe bellek.
+- `Haftalık model yeniden eğitimi` (bilgi): lokasyon başına karar ve MAE'ler, "hava eksik" notları, süre,
+  alt sürecin tepe belleği.
+- `Model yeniden eğitimi alt süreci sonuçsuz bitti` (warning): spawn edilen yeniden eğitim süreci rapor
+  göndermeden bitti; mesaj exit kodunu yazar (-9 = SIGKILL, büyük olasılıkla konteyner bellek sınırı).
+  Worker etkilenmez. Aşağıdaki "Lokasyon modelleri"
 - `Model yeniden eğitimi başarısız` (warning; 2. turda `retrain_failed` critical), `Model yeniden
   eğitiminde lokasyon hatası` (warning), `Model yedeği B2'ye yüklenemedi` (warning; terfi yine olur,
   yedek sonraki turda yeniden denenir).
@@ -192,12 +200,28 @@ oturmamış gün depoya hiç yazılmaz; elle koşulan `backfill_location_measure
   `ARCHIVE_B2_REMOTE`) doluyken açıktır. Ham parquet'ler `SEGFC_TMP_DIR` altına iner (DuckDB
   `SEGFC_DUCKDB_MEMORY_LIMIT`, `SEGFC_DUCKDB_THREADS`), iş bitince klasör silinir. rclone indirmesi
   gün başına en fazla 120 sn sürer.
-- Redis'te `backfill:b2_tried:<YYYY-MM-DD>`: başarıda istatistik JSON'u (10 gün; o gün tekrar
-  çekilmez), hatada `error:<Tür>` (6 saat sonra yeniden denenir).
-- **Devre kesici:** arka arkaya 2 indirme hatası B2 yolunu 24 saat kapatır, tek warning gider
-  (Redis `b2dl:open_until`; `monitor:status` → `b2_access.download_closed_until`). Süre dolunca tek
-  deneme yapılır; yine başarısızsa 24 saat daha kapanır. Elle açmak için:
+- **Önce listeleme:** indirmeden önce günün saat dosyaları `rclone lsf -R --fast-list` ile listelenir (gün
+  başına tek Class C). Gün yalnız hâlâ eksik bir lokasyon saati B2'de olup bin deposunda hiç bin'i yoksa
+  indirilir: bekleyen saatler ∩ (B2'deki saatler − depodaki saatler) boş değilse. Değilse gün indirilmeden
+  10 gün işaretlenir. Bu durumda ya saat depoda zaten vardır ama lokasyonun segmentleri o saat veri
+  vermemiştir, ya da saat kaynakta da yoktur (TKM boşluğu). Örnek (Pi, 2026-12-18): depoda 24/24 saat varken
+  bekleyen saatler yüzünden gün her gün yeniden indiriliyordu.
+- Redis'te `backfill:b2_tried:<YYYY-MM-DD>`:
+  - başarıda istatistik JSON'u (10 gün; o gün tekrar çekilmez);
+  - indirme gerekmediyse `listed_hours` / `store_hours` / `pending_hours` / `skipped` JSON'u (10 gün);
+  - rclone indirme hatasında `error:RcloneError`, listeleme hatasında `error:listing:<Tür>` (6 saat sonra
+    yeniden denenir);
+  - işleme hatasında `error:<Tür>` (24 saat).
+- **Devre kesici:** arka arkaya 2 rclone hatası (listeleme ya da indirme) B2 yolunu 24 saat kapatır, tek
+  warning gider (Redis `b2dl:open_until`; `monitor:status` → `b2_access.download_closed_until`). Süre dolunca
+  tek deneme yapılır; yine başarısızsa 24 saat daha kapanır. İndirilmiş günü özetleme / depoya yazma hatası
+  kesiciyi açmaz: error log + `B2 günü işlenemedi (rclone dışı hata)` warning'i (kapanan kesici geri yükleme
+  tatbikatını da atlatıyordu). Elle açmak için:
   `docker exec traffic_redis redis-cli DEL b2dl:open_until b2dl:consecutive_failures`.
+- B2 yolunda Python'dan doğrudan HTTPS yok: tek ağ çağrısı indirme remote'una giden rclone; DuckDB'nin eklenti
+  otomatik kurma/yükleme ayarları kapalı. `tests/unit/test_archive_uploader.py` bu modüllerde doğrudan HTTP
+  istemcisi importunu, http(s)/s3 URL'sini, B2 host'unu ve DuckDB `httpfs`'i yasaklar.
+- Bir günün işaretine bakmak: `docker exec traffic_redis redis-cli GET backfill:b2_tried:2026-12-18`.
 
 **Degraded mod:** son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan eskiyse (ya da hiç yoksa)
 tahmin seasonal fallback ile üretilir, güven 0.3, API yanıtında `degraded: true`. Tahminler artık
@@ -217,8 +241,10 @@ python -m src.scripts.source_diff_report --days 7
 
 - Her lokasyonun segmentleri `segment_geometry`'de olmalı ve son 24 saatte `segment_traffic_15m`'de
   verisi olmalı.
-- **Kapsama kapısı:** son 24 saatte hızı dolu en az bir bin'i olan segment sayısı / `segment_geometry`
-  satır sayısı `LOCATION_GUARD_MIN_COVERAGE`'ın (0.80; normalde ~0.95) altındaysa TKM kısmi sayılır.
+- **Kapsama kapısı:** `segment_geometry`'de olup son 24 saatte hızı dolu en az bir bin'i olan segment sayısı /
+  `segment_geometry` satır sayısı (en çok 1; geometride olmayan canlı segmentler paya girmez, 2026-12-20'de
+  bu yüzden 1.053 görünüyordu) `LOCATION_GUARD_MIN_COVERAGE`'ın (0.80; normalde ~0.95) altındaysa TKM kısmi
+  sayılır.
   Hiçbir şey yazılmaz, açık alarmlar resolve edilmez, logda `kapsama %NN … kontrol atlandı` warning'i
   çıkar. Sebep: 16 Aralık'ta 2 saat boyunca ~12.9K yerine 24–635 segment geldi; böyle bir kesinti 24
   saati aşarsa eşlemeli segmentlerin çoğu "kayıp" görünür ve o an veri gelen komşulara kalıcı taşınırdı.
@@ -421,7 +447,7 @@ Tüm rclone hataları tek yerde sınıflanır (`src/infrastructure/rclone.py` `c
 |---|---|---|
 | kota | "cap exceeded", `download_cap_exceeded`, `transaction_cap_exceeded`; S3 yolunda **gövdesiz 403** (`api error Forbidden: Forbidden`) + aynı remote'ta listeleme çalışıyor | İndirme yolu bir sonraki 00:00 UTC'ye kadar kapanır + "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)" (warning). Arşiv/kurtarma turu durur, kalan saatler sonraki tura; kota hatası `retry_count`'u artırmaz (`archive_state.error` bu metinle başlar). İki sıfırlamadan sonra da sürüyorsa critical. Silme yine yalnız verified ya da yerel kopyalı saatlerde (backstop), veri kaybolmaz |
 | yetki | 401, `bad_auth_token`, `expired_auth_token`, `unauthorized`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`; gövdesiz 403 + listeleme de reddediliyor | critical "B2 anahtarı reddedildi"; indirme yolu 24 sa kapalı, arşiv turu durur. Anahtarı yenile (yukarıda) |
-| ağ | i/o timeout, deadline exceeded, connection reset, TLS … | Eskisi gibi: arka arkaya 2 indirme hatası → yol 24 sa kapalı; "B2'de yeni bir alan adı engellenmiş olabilir" |
+| ağ | i/o timeout, deadline exceeded, connection reset, TLS …; Python tarafında `TimeoutError` (ssl el sıkışma zaman aşımı dahil), `ConnectionError`, httpx / requests / urllib3 zaman aşımları (rclone hatası işlenirken gelen zaman aşımı dahil) | Arka arkaya 2 rclone hatası → yol 24 sa kapalı; "B2'de yeni bir alan adı engellenmiş olabilir". Hata metninde native host (`f00X.backblazeb2.com`) varsa mesaja BTK ipucu eklenir |
 | nesne yok | rclone exit 3/4, `NoSuchKey` | İndirme yolunun hatası sayılmaz. Tatbikatta: arşivde `verified` görünen saatin nesnesi yok → critical |
 
 Çıplak 403 ya da metinli `AccessDenied` tek başına yetki sayılmaz; karar aynı turdaki listelemeyle
@@ -520,7 +546,7 @@ yedeğin `manifest.json`'unda ve job logunda (`backup_schema_metadata: {... "byt
 
 | Job | Zaman (UTC) | Ne yapar |
 |---|---|---|
-| `retrain_location_models` | Pazar 02:00 (zaman aşımı 1 sa) | Şampiyon / challenger / mevsimsel profil arasından en iyi tahminci; özet Telegram'a. `RETRAIN_ENABLED=false` ile durur |
+| `retrain_location_models` | Pazar 02:00 (zaman aşımı 1 sa) | Şampiyon / challenger / mevsimsel profil arasından en iyi tahminci; spawn edilen alt süreçte (aşağıda "Bellek"); özet Telegram'a. `RETRAIN_ENABLED=false` ile durur |
 | `compute_forecast_metrics` | her gün 05:15 | Son 7 yerel günün 1/6/24 sa tahminlerini gerçekleşen `tkm_segment` ölçümüyle karşılaştırır → `location_forecast_metrics`; `forecast_mae:<KOD>` alarmı |
 
 **Dosyalar ve registry.** Prod'da modeller kalıcı volume'de: `MODELS_DIR=/var/lib/traffic-archive/models`
@@ -546,7 +572,9 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
    listelenir (gün başına tek Class C çağrısı, tur başına en çok 120 gün): 20'den az
    `hour=HH/segment_traffic_*.parquet` varsa gün indirilmez, bütçeden düşmez, işareti 120 gün kalır ve
    özette "B2'de eksik gün" olarak yazılır (2026-08-11 → 2026-11-13 kayıp penceresi böyle atlanır,
-   bütçe Nisan–Temmuz'a kalır). Listeleme hatasında gün yine indirilmeye çalışılır. Nisan–Temmuz geçmişi için bin deposunu Pi dışında üretip kopyalamak (yukarıda "Bin
+   bütçe Nisan–Temmuz'a kalır). 20+ saatli günde de saatlik backfill'deki kural geçerlidir: yalnız bekleyen
+   saatlerden biri B2'de olup depoda yoksa indirilir. Listeleme hatasında gün o turda indirilmez (6 saat
+   sonra yeniden). Nisan–Temmuz geçmişi için bin deposunu Pi dışında üretip kopyalamak (yukarıda "Bin
    deposunu Pi dışında üretip kopyalama") B2 kotasını yemez; ilk turda bin deposundan yazılır.
 2. Registry'de satırı olmayan lokasyonun imajdaki 1.0.0 modeli şampiyon olarak kaydedilir
    (`metrics.source = detector-2025`, `trained_at` = 2025 verisinin sonu); aktif satır yoksa aktif olur.
@@ -558,7 +586,7 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
    3 saatlik günler dahil) eğitim örneklerinden, lag/rolling girdisinden, `fit_state`'ten ve profilden
    tamamen çıkarılır; ölçüm tablosunda kalırlar, backtest geçmişi ve hedefleri (canlı gibi) onları kullanır.
    Backtest penceresi son `RETRAIN_BACKTEST_DAYS` (14) gün; canlıdaki gibi özyinelemeli 1 sa ve 24 sa MAE
-   (başlangıç saati c, son gerçek ölçüm c-1, hava arşivden). Adaylar:
+   (başlangıç saati c, son gerçek ölçüm c-1, hava arşivden; aşağıda "Hava"). Adaylar:
    - **şampiyon**: registry'deki aktif sürüm (model ya da profil);
    - **challenger**: **(a)** backtest öncesi son `RETRAIN_RECENT_DAYS` (90) gün, **(b)**
      `RETRAIN_HISTORY_START`'tan beri tüm geçmiş (yalnız (a)'dan fazla örnek getiriyorsa); skoru düşük olan;
@@ -599,6 +627,24 @@ yoksa en yeni dosyaya düşülür ve error loglanır.
    SHA-1 ile doğrulanır (tek nesneye dokunulmaz, BTK). Doğrulanınca `model_registry.backup_verified_at`
    doğrulamanın gerçek anıyla dolar (turun başlangıcı değil). Başarısızsa terfi yine olur, warning gider
    ve her tur `backup_verified_at` boş TKM sürümleri yeniden denenir. `ARCHIVE_ENABLED=false` iken atlanır.
+
+**Hava.** Open-Meteo arşivi (`archive-api.open-meteo.com`) 3 kez denenir, aralarda 15 ve 45 sn beklenir.
+Yine olmazsa önbellekteki en yakın CSV kullanılır: `SEGFC_TMP_DIR/weather_cache`, önce aynı koordinat,
+yoksa en yakın; eşitlikte en geç biten aralık. CSV'nin boşlukları `weather_data` ile doldurulur
+(`collect_weather`'ın son tahmini; yağış `precipitation`, kar `snowfall`). Kalan saatler eskisi gibi 0 kabul
+edilir ve `weather_missing_hours`'a sayılır. Lokasyon hata sayılmaz: özet satırına "hava eksik: Open-Meteo
+arşivi yanıt vermedi (…); önbellek … + weather_data N saat; M saat yine eksik (0 kabul)", başlığa "hava eksik
+N" yazılır. Bir lokasyonda 3 deneme tükenince aynı turdaki sonraki lokasyonlar tek deneme yapar; böylece arşiv
+kapalıyken 12 lokasyon × 3 deneme 1 saatlik job süresini yemez. Bir başarı bunu sıfırlar.
+
+**Bellek.** Tur worker sürecinin içinde değil, spawn edilen bir alt süreçte çalışır
+(`model_worker.run_in_child`). Özetteki "tepe bellek" alt sürecin kendi `ru_maxrss`'idir. Eskiden worker'ın
+ömür boyu tepesiydi: 2026-12-20'de 1419 MB raporlanmıştı, worker sınırı 1536 MB. İş bitince alt süreç kapanır
+ve belleği işletim sistemine döner. Alt sürecin kendi import tabanı birkaç yüz MB'tır (macOS'ta ~257 MB
+ölçüldü). Konteyner sınırı worker + alt süreç toplamına uygulanır. Aşılırsa OOM killer en büyük süreci, yani
+alt süreci seçer: worker ayakta kalır, `Model yeniden eğitimi alt süreci sonuçsuz bitti` warning'i gider.
+Job zaman aşımında (1 sa) alt süreç sonlandırılır. Elle koşulan `retrain_models` CLI'ı zaten ayrı süreçtir.
+Bellek değeri: `docker exec traffic_redis redis-cli GET retrain:last_report` → `peak_rss_mb`.
 
 Özet Telegram'da: lokasyon başına karar ve canlıya giren tür (`terfi → profil` / `terfi → model(a)`),
 karar alt kümesindeki challenger / şampiyon (`şampiyon[profil]`) / profil 1–24 sa MAE'leri, alt küme

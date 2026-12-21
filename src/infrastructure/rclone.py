@@ -41,7 +41,12 @@ QUOTA_MESSAGE = "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & A
 NATIVE_HOST_HINT = (
     "native indirme host'u (f00X) BTK engelli; upload remote'unda tek nesneye dokunan işlem kullanılmamalı"
 )
-_NATIVE_HOST = re.compile(r"(?i)backblazeb2\.com/file/")
+_NATIVE_HOST = re.compile(r"(?i)backblazeb2\.com/file/|\bf\d{3}\.backblazeb2\.com")
+# Python tarafındaki ağ istisnaları (httpx / requests / urllib3), modül import edilmeden sınıf adıyla tanınır.
+_NETWORK_EXCEPTION_NAMES = frozenset({
+    "ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "TimeoutException", "ReadTimeoutError",
+    "ConnectTimeoutError", "ConnectError", "NewConnectionError", "SSLError",
+})
 
 # İstek kimlikleri (hex/base64) ve uploader'ın stats satırları ("401 B") durum kodu gibi görünebilir:
 # kimlikler silinir, kodlar yalnız "StatusCode: 403" / "(401 …" / "HTTP 404" bağlamında aranır.
@@ -250,13 +255,48 @@ def exception_output(exc: BaseException) -> tuple[str, int | None] | None:
     return None
 
 
+def is_network_exception(exc: BaseException) -> bool:
+    """TimeoutError (ssl el sıkışma zaman aşımı dahil), bağlantı hataları ve httpx/requests/urllib3 zaman
+    aşımları; zincirde ilk rclone/subprocess hatasına kadar bakılır (onun sınıfını çıktısı belirler)."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (RcloneError, subprocess.SubprocessError)):
+            return False
+        if isinstance(current, (TimeoutError, ConnectionError)):
+            return True
+        if any(cls.__name__ in _NETWORK_EXCEPTION_NAMES for cls in type(current).__mro__):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def classify_exception(exc: BaseException, *, listing_ok: bool | None = None) -> str:
     if getattr(exc, "kind", None) in KIND_LABELS:
         return exc.kind
     found = exception_output(exc)
     if found is None:
+        if is_network_exception(exc):
+            return NETWORK
         return classify_rclone_error(str(exc), None, listing_ok=listing_ok)
-    return classify_rclone_error(found[0], found[1], listing_ok=listing_ok)
+    kind = classify_rclone_error(found[0], found[1], listing_ok=listing_ok)
+    # rclone hatası işlenirken Python tarafında zaman aşımı olduysa (en dıştaki istisna) sınıf ağdır
+    return NETWORK if kind == OTHER and is_network_exception(exc) else kind
+
+
+def exception_hint(exc: BaseException) -> str | None:
+    """error_hint'in istisna hali: zincirdeki metinlerde native host (f00X) ve sınıf ağ ise BTK ipucu."""
+    texts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        texts.append(f"{current} {getattr(current, 'output', '') or ''}")
+        current = current.__cause__ or current.__context__
+    if _NATIVE_HOST.search(" ".join(texts)) and classify_exception(exc) == NETWORK:
+        return NATIVE_HOST_HINT
+    return None
 
 
 def listing_check(settings: Any, remote_path: str, *, timeout: float = LISTING_CHECK_TIMEOUT_SECONDS) -> str | None:
