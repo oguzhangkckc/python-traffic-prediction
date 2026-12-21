@@ -667,6 +667,7 @@ tetiklenip champion/challenger kararını vermiş.
 - [ ] 7.7 `docs/ops.md` runbook: her alarm anahtarı ne demek, ne yapılır; sır yenileme tarihleri;
       B2'den geri yükleme; model geri alma; trainer'ı elle çalıştırma.
 - [ ] 7.8 *(PR #13 notu)* `ARCHIVE_DOWNLOAD_REMOTE` boşsa ya da native `b2` tipinde bir remote'a işaret ediyorsa monitor `warning` versin (tek nesne okuyan yollar — `cat_file`, `copy_file` — BTK engeline düşer).
+- [ ] 7.9 *(PR #21 notu)* `tests/unit/test_holiday_calendar.py::test_matches_previous_training_tatil_algorithm` kabuğun yerel dil ayarına bağlı: `LANG=C.UTF-8` altında `holidays` tatil adlarını İngilizce veriyor, test Türkçe adı aradığı için düşüyor (`main`'de de; `LC_ALL=C` ile geçiyor). Üretim kodu `language="tr"` ile çağırdığı için etkilenmiyor. Test yerelden bağımsız hale getirilsin (adı değil tatil türünü / tarihi karşılaştırsın ya da `language="tr"`'yi açıkça versin).
 
 **Kabul kriterleri:** deploy PAT olmadan (ya da süresi izlenerek) çalışıyor; sürümler sabit;
 açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runbook var.
@@ -4607,14 +4608,15 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 - **Yapılanlar:**
   - **Trainer servisi (madde 1).** `docker-compose.prod.yml` → `trainer`:
     - `profiles: [train]`: `up` başlatmaz, deploy'daki `up -d` etkilenmez.
-    - Worker'la aynı imaj; `mem_limit: 3g`, `oom_score_adj: 1000`, `restart: "no"`.
+    - Worker'la aynı imaj; `mem_limit: 3584m` (review'da 3g'den), `oom_score_adj: 1000`, `restart: "no"`.
     - Ortam ve volume'ler: `MALLOC_ARENA_MAX=2`, `ARROW_DEFAULT_MEMORY_POOL=system`; `traffic_archive` + `rclone_config`
       volume'leri; worker'la aynı `SEGFC_*` / arşiv yolları.
-    - DB'ye bağlanmaz; `depends_on` yalnız redis.
+    - DB'ye yalnız `segment_geometry` için bağlanır (review); `depends_on` timescaledb + redis, komut önce
+      `wait_for_service postgres`, sonra redis.
     - Komut `python -m src.segment_forecast.cli trainer`. Süreç kendi `oom_score_adj`'ini de 1000 yapar
       (`/proc/self/oom_score_adj`).
     - Bellek kapısı: host `MemAvailable` (`/proc/meminfo`; konteynerde de host değerini verir) < `SEGFC_TRAINER_MIN_MEM_GIB`
-      (3,5) → eğitim başlamaz, durum `atlandı`, "Segment trainer atlandı" warning'i gider.
+      (4,0; review'da 3,5'ten) → eğitim başlamaz, durum `atlandı`, "Segment trainer atlandı" warning'i gider.
   - **Bellek (madde 2).** Ölçüm sayıları aşağıda "Kabul kanıtları"nda.
     - Eğitim penceresi deponun son tam gününde biten 120 gündür. `train()` < 20 saatli günleri kırpar ya da maskeler.
       Nisan–Temmuz günleri depoya eklenince kendiliğinden girer; pencere yine 120 gün kalır.
@@ -4721,10 +4723,6 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
       penceresinin sonuna doğru en çok bir hafta eski kalır.
   - **`sürüyor` işareti ve yarıda kalan tur warning'i** talimatta yoktu. OOM'la öldürülen tur durum yazamaz; bunlar
     olmasa ilk iz 35 gün sonraki monitor warning'i olurdu.
-  - **Budama yok.**
-    - Her tur ~71 MB'lık bir klasör bırakır, terfi etmeyenler dahil.
-    - Silme geri alınamaz bir iş olduğu için otomatik yapılmıyor; ops.md'de elle silme notu var.
-  - **Trainer konteyneri DB'ye bağlanmaz** (`depends_on` yalnız redis); eğitim yalnız bin deposunu okur.
   - **İş parçacığı varsayılanı 3** (`SEGFC_TRAINER_THREADS`); Pi'de worker'a bir çekirdek kalsın diye. Dev ölçümleri
     4 iş parçacığıyla yapıldı; iş parçacığı sayısı belleği değil süreyi etkiler.
 - **Eşitlik kontrolü (bellek refaktörü):**
@@ -4738,8 +4736,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - Büyük ölçekte de `main`'deki eski kodla aynı: `fit_class_thresholds` (3.500 segment, 4 ve 5 sınıf) ve
     `compute_profile` (3.500 segment, 56 gün).
 - **Testler:**
-  - `pytest tests/unit -q` → **533 passed** (`LC_ALL=C`).
-  - Yeni `tests/unit/test_segment_trainer.py` (16 test):
+  - `pytest tests/unit -q` → **540 passed** (`LC_ALL=C`; review düzeltmeleriyle, ilk PR'da 533).
+  - Yeni `tests/unit/test_segment_trainer.py` (23 test; 7'si review'da, aşağıda):
     - Saf yardımcılar: `/proc` okumaları, karar kuralları (6 gün, %2, kayan nokta sınırı), değerlendirme aralığı,
       ayda bir kontrolü, bayatlık referansı, monitor kontrolü, durumun Redis TTL'i ve dosyaya düşmesi.
     - Sentetik turlar:
@@ -4764,7 +4762,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - `ruff check --select F,E9,B` değişen .py dosyalarında → All checks passed (`features.py`'deki bir `zip`'e `strict=True`).
   - Compose:
     - `docker compose -f docker-compose.prod.yml config --services` trainer'ı listelemiyor.
-    - `--profile train config` → trainer'da `mem_limit: 3221225472`, `oom_score_adj: 1000`.
+    - `--profile train config` → trainer'da `mem_limit: 3758096384` (3,5 GiB), `oom_score_adj: 1000`,
+      `DB_HOST: 172.29.0.10`.
 - **Kabul kanıtları (madde 7).**
   - **Ortam:** Mac'te OrbStack.
     - İmaj: `traffic-api:pinned-test` (2026-11-24) + `duckdb==2.0.1 holidays==0.111`. Bunlar constraints'teki sürümler;
@@ -4836,10 +4835,14 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
      ```bash
      cd /home/www/traffic-prediction
      export GITHUB_REPOSITORY=oguzhangkckc/python-traffic-prediction
-     free -h                                   # available ≥ 3,5 GiB olmalı
+     free -h                                   # available ≥ 4,0 GiB olmalı
      docker compose -f docker-compose.prod.yml --profile train run --rm trainer
      docker exec traffic_redis redis-cli GET segfc:trainer:last | python3 -m json.tool
      ```
+     - Geometri tur başında Pi DB'sinden `/var/lib/traffic-archive/segment_forecast/segment_geometry.json`'a
+       yazılır; elle kopyalama gerekmez. Çıktıda `geometry.source` = `db` ve `segments_with_geometry` /
+       `segments` görünmeli (dev DB'de 13.534 geometri satırı vardı). `source` = `dosya` ise DB'ye ulaşılamamıştır
+       (warning gider); `status` = `atlandı` ve `reason` "geometri yok" ise ne DB ne dosya vardır, eğitim yapılmamıştır.
      - Pi'deki bin deposu 2026-11-14'ten başlıyor; ilk tur ~40 günle eğitir.
      - Şampiyonun (LATEST) `data_end`'inden sonra 6 günden az veri varsa sonuç **karar yok** olur ve LATEST değişmez;
        beklenen budur. Şampiyon `v20261221_1122` ise 2026-12-27'den sonraki turlarda karar çıkar.
@@ -4850,13 +4853,13 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   5. İsteğe bağlı: Nisan–Temmuz günleri bin deposuna eklenince (ops.md "Bin deposunu Pi dışında üretip kopyalama")
      trainer onları kendiliğinden kullanır; pencere 120 günle sınırlı.
 - **Açık kalan riskler:**
-  - **Bellek payı:** son kodla tepe 2.826 MB / 3.072 MB (cgroup).
+  - **Bellek payı:** son kodla tepe 2.826 MB (cgroup, grafla ölçüldü); sınır review'da 3,5 GiB'a çıktı, pay ~760 MB.
     - Segment sayısı ya da eski günlerdeki kapsama artarsa tepe büyür.
     - OOM'un izi `sürüyor` kaydı ve ertesi geceki warning'dir; ayar için ops.md "Bellek bütçesi".
   - **Pi'de süre ölçülmedi.** Mac'te 4 iş parçacığıyla 22–28 dk sürdü. Pi 5'te 3 iş parçacığıyla daha uzun sürer ve
     worker'ın 15 dakikalık tahmin turlarıyla CPU paylaşır. `TimeoutStartSec=6h`.
-  - **Diğer konteynerlerle toplam bellek.** Sınırların toplamı 7,8 GiB'lık RAM'i aşıyor.
-    - Kapı yalnız başlangıçta 3,5 GiB'a bakar.
+  - **Diğer konteynerlerle toplam bellek.** Sınırların toplamı (9,9 GiB) 7,8 GiB'lık RAM'i aşıyor.
+    - Kapı yalnız başlangıçta 4,0 GiB'a bakar.
     - Tur sırasında worker'ın bir işi (ör. backfill DuckDB'si) büyürse çekirdek önce trainer'ı öldürür
       (`oom_score_adj` 1000).
   - **Deploy tur sırasında olursa** `docker compose down` trainer'ı durdurur (ops.md notu); tur ertesi gece yeniden denenir.
@@ -4864,4 +4867,36 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
     geçmeyebilir; o zaman LATEST değişmez.
   - **Unit dosyasında sabitler:** `WorkingDirectory` ve `GITHUB_REPOSITORY` deploy.yml'deki varsayılanlardan alındı.
     `RPI_DEPLOY_DIR` değişkeni farklıysa elle düzeltilmeli.
+- **Review düzeltmeleri (PR #21, 2026-12-21):**
+  - **Engelleyici: Pi'de geometri yoktu, trainer sessizce grafsız eğitecekti.** `SEGFC_GEOMETRY_PATH` Pi'de yok
+    (ilk eğitimin dosyası Mac'te dev DB'den üretilmişti); eski kod dosya yoksa `geometry=None` ile eğitiyordu.
+    Komşuluk ve uzunluk özellikleri olmadan aday şampiyona karşı yapısal dezavantajlı başlardı, aylık döngü
+    fiilen çalışmazdı. Ayrıca Pi'deki bellek ölçümü düşük çıkardı. Düzeltme:
+    - `trainer.export_geometry`: `segment_geometry` (haftalık senkron) → `SEGFC_GEOMETRY_PATH`, geçici dosya +
+      `replace` ile atomik. Boş tablo hata sayılır, var olan dosyanın üstüne boş liste yazılmaz. `cli
+      export-geometry` de bu fonksiyonu kullanıyor (davranış farkı: boş tabloda artık hata veriyor).
+    - `prepare_geometry`: DB → olmazsa var olan dosya + "Segment geometrisi DB'den alınamadı" warning'i → o da
+      yoksa tur atlanır (`atlandı`, reason "geometri yok: …", "Segment trainer atlandı — geometri yok"
+      warning'i). Grafsız eğitim yalnız `--allow-no-geometry` ile.
+    - Kaynak ve kapsama: `segfc:trainer:last` → `geometry` (`source`, `file_segments`, `segments`,
+      `segments_with_geometry`, `error`), `report.md` → "Geometri: DB'den (segment_geometry); X/Y segmentin
+      geometrisi var". Kapsama için `meta.json`'a `geometry_segments` eklendi.
+    - Compose: trainer'a `DB_HOST` / `DB_PORT` (diğer servislerle aynı; kullanıcı adı ve parola `.env`'den),
+      `wait_for_service postgres`, `depends_on: timescaledb`.
+    - Dev ölçümleri (tepe 2.817 MB) zaten grafla yapılmıştı: geometri dosyası 5,3 MB, graf 13.008 aşağı akış kenarı.
+  - **Bellek payı:** trainer `mem_limit` 3g → 3584m, `SEGFC_TRAINER_MIN_MEM_GIB` 3,5 → 4,0 (ops.md bellek
+    bütçesi: toplam 9,9 GiB).
+  - **Sürüm temizliği:** `prune_versions` her tur sonunda (eğitim başarısız olsa da) en yeni
+    `SEGFC_TRAINER_KEEP_VERSIONS` (3) sürüm + aktif (`LATEST`) + değerlendirmede kullanılan şampiyon dışındaki
+    sürüm klasörlerini siler. `meta.json`'u olmayan klasörlere ve B2 yedeklerine dokunulmaz. Silinenler state'te
+    `pruned`.
+  - **Plan 7.9:** `test_holiday_calendar` yerel dil ayarına bağlılığı Faz 7'ye not edildi.
+  - Yeni testler (birim): DB export dosyayı günceller (eski dosyanın yerine, `.tmp` kalmaz); export başarısız +
+    dosya var → devam + warning; ikisi de yok → eğitim yok (`train` çağrılmaz, LATEST aynı); `--allow-no-geometry`
+    → `geometry=None`; boş DB sonucu dosyayı ezmez; temizlik aktif ve şampiyonu (en eski olsalar da) silmez,
+    meta'sız klasöre dokunmaz; tur sonunda eski sürümler silinir, aktif kalır. Tam tur testi kapsamayı ve rapor
+    satırını doğrular.
+  - Entegrasyon: trainer turu gerçek dev DB'den geometriyi yazar (`source` = `db`, dosyadaki satır sayısı =
+    `segment_geometry` satır sayısı, 13.534).
+  - Sonuç: `pytest tests/unit` 540 passed, `pytest tests/integration -m integration` 37 passed, ruff temiz.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

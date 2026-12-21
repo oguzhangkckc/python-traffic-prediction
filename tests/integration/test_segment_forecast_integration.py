@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -113,7 +114,8 @@ def env(trained, tmp_path, monkeypatch):
     settings = SimpleNamespace(
         db=real.db, redis=real.redis,
         segment_forecast=SegmentForecastSettings(_env_file=None, artifacts_dir=str(root),
-                                                 bins_dir=str(tmp_path / "bins"), tmp_dir=str(tmp_path / "tmp")),
+                                                 bins_dir=str(tmp_path / "bins"), tmp_dir=str(tmp_path / "tmp"),
+                                                 geometry_path=str(tmp_path / "geo" / "segment_geometry.json")),
         archive=ArchiveSettings(_env_file=None, enabled=False, b2_remote="b2:bucket"),
         notify=NotifySettings(_env_file=None),
     )
@@ -268,8 +270,9 @@ async def test_segment_forecast_jobs_end_to_end(env, db, redis_client, monkeypat
     assert len([k for k in keys if k.startswith("segfc:run:")]) == 3
 
 
-async def test_trainer_round_writes_ttl_state_to_real_redis(env, redis_client, monkeypatch):
-    """Faz 6c: şampiyonun eğitim sonrası verisi yokken trainer karar vermez; durum gerçek Redis'e TTL'li yazılır."""
+async def test_trainer_round_writes_ttl_state_to_real_redis(env, db, redis_client, monkeypatch):
+    """Faz 6c: geometri gerçek DB'den dosyaya yazılır; şampiyonun eğitim sonrası verisi yokken trainer karar vermez;
+    durum gerçek Redis'e TTL'li yazılır."""
     from src.segment_forecast import trainer as tr
     from src.services.monitor_checks import check_segment_trainer
 
@@ -281,6 +284,12 @@ async def test_trainer_round_writes_ttl_state_to_real_redis(env, redis_client, m
     now = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
     state = await tr.run_trainer(env.settings, opts, redis=redis_client, now=now)
 
+    in_db = await db.conn.scalar(text("SELECT count(*) FROM segment_geometry"))
+    if not in_db:
+        pytest.skip("dev DB'de segment_geometry boş")
+    geo_path = Path(env.settings.segment_forecast.geometry_path)
+    assert state["geometry"]["source"] == "db" and state["geometry"]["file_segments"] == in_db
+    assert len(json.loads(geo_path.read_text())) == in_db
     assert state["status"] == "tamam" and state["evaluation"]["decision"] == tr.DECISION_NONE
     assert state["evaluation"]["champion"] == "t1" and (env.root / "LATEST").read_text().strip() == "t1"
     ttl = await redis_client.ttl(tr.REDIS_KEY)

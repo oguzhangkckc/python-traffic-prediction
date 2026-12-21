@@ -128,19 +128,10 @@ def cmd_store_status(a) -> None:
 
 def cmd_export_geometry(a) -> None:
     """segment_geometry tablosunu JSON'a yaz (senkron psycopg2)."""
-    import psycopg2
+    from src.segment_forecast.trainer import export_geometry
 
-    db = _settings().db
-    conn = psycopg2.connect(host=db.host, port=db.port, dbname=db.name, user=db.user, password=db.password)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT segment_id, coordinates, district FROM segment_geometry ORDER BY segment_id")
-            rows = [{"segment_id": r[0], "coordinates": r[1], "district": r[2]} for r in cur.fetchall()]
-    finally:
-        conn.close()
-    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.out).write_text(json.dumps(rows), encoding="utf-8")
-    print(f"{len(rows)} segment geometrisi → {a.out}")
+    n = export_geometry(_settings().db, Path(a.out))
+    print(f"{n} segment geometrisi → {a.out}")
 
 
 def cmd_train(a) -> None:
@@ -196,6 +187,7 @@ def cmd_trainer(a) -> None:
         if getattr(a, name) is not None:
             setattr(opts, name, getattr(a, name))
     opts.no_backup, opts.skip_mem_check, opts.once_per_month = a.no_backup, a.skip_mem_check, a.once_per_month
+    opts.allow_no_geometry = a.allow_no_geometry
 
     async def main() -> dict:
         redis, alerts = await _trainer_io(s)
@@ -356,6 +348,8 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--skip-mem-check", action="store_true")
     sp.add_argument("--once-per-month", action="store_true",
                     help="bu UTC ayında başarılı tur varsa hiçbir şey yapmadan çık (systemd timer)")
+    sp.add_argument("--allow-no-geometry", action="store_true",
+                    help="geometri DB'den alınamaz ve dosya da yoksa grafsız eğit (varsayılan: tur atlanır)")
     sp.set_defaults(fn=cmd_trainer)
 
     sp = sub.add_parser("evaluate-artifact",

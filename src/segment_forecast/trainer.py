@@ -17,11 +17,12 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -281,6 +282,16 @@ def _f(x, nd: int = 2) -> str:
     return "—" if x is None else f"{x:.{nd}f}"
 
 
+def format_geometry(geo: dict | None) -> str:
+    if not geo:
+        return "—"
+    source = {"db": "DB'den (segment_geometry)", "dosya": f"var olan dosya ({geo.get('file_mtime')}; DB'den "
+              f"alınamadı: {geo.get('error')})", "yok": "yok — grafsız (--allow-no-geometry)"}[geo["source"]]
+    if geo.get("segments"):
+        return f"{source}; {geo.get('segments_with_geometry') or 0:,}/{geo['segments']:,} segmentin geometrisi var"
+    return source
+
+
 def format_trainer_section(state: dict) -> str:
     ev = state.get("evaluation") or {}
     lines = [
@@ -292,6 +303,7 @@ def format_trainer_section(state: dict) -> str:
         lines.append(f"- Değerlendirme: {ev['eval_from'][:16]} → {ev['eval_to'][:16]} ({_f(ev.get('eval_days'), 1)} "
                      "gün; şampiyonun eğitim verisinden sonrası, adayın backtest örnekleri)")
     lines += [
+        f"- Geometri: {format_geometry(state.get('geometry'))}",
         f"- Veri: son {state.get('days')} gün, eğitim örneği ≤ {state.get('max_train_rows'):,} / ufuk",
         f"- Tepe RSS {_f(state.get('peak_rss_mb'), 0)} MB · cgroup tepe {_f(state.get('cgroup_peak_mb'), 0)} MB · "
         f"süre {_f((state.get('duration_s') or 0) / 60, 0)} dk · başta MemAvailable "
@@ -376,6 +388,79 @@ def last_ok_reference(state: dict | None, active_meta: dict | None) -> tuple[dat
     return None, ""
 
 
+# ── Geometri ve sürüm temizliği ─────────────────────────────────────────────
+
+def export_geometry(db, out: Path, connect_timeout: int = 10) -> int:
+    """segment_geometry tablosunu JSON'a atomik yaz (yarım dosya kalmasın). Boş tablo hata sayılır: var olan
+    dosyanın üstüne boş liste yazılmasın."""
+    import psycopg2
+
+    conn = psycopg2.connect(host=db.host, port=db.port, dbname=db.name, user=db.user, password=db.password,
+                            connect_timeout=connect_timeout)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT segment_id, coordinates, district FROM segment_geometry ORDER BY segment_id")
+            rows = [{"segment_id": r[0], "coordinates": r[1], "district": r[2]} for r in cur.fetchall()]
+    finally:
+        conn.close()
+    if not rows:
+        raise ValueError("segment_geometry tablosu boş")
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps(rows), encoding="utf-8")
+    tmp.replace(out)
+    return len(rows)
+
+
+def _geometry_file_segments(path: Path) -> int | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict):
+        raw = raw.get("segments") or []
+    return len(raw) or None
+
+
+def prepare_geometry(db, path: Path, export: Callable[..., int] = export_geometry) -> dict:
+    """Önce DB'den yaz; olmazsa var olan dosya. Döner: source = db | dosya | yok (+ file_segments, error)."""
+    path = Path(path)
+    try:
+        return {"source": "db", "path": str(path), "file_segments": export(db, path)}
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {str(exc).strip()[:200]}"
+    n = _geometry_file_segments(path) if path.exists() else None
+    if n:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="minutes")
+        return {"source": "dosya", "path": str(path), "file_segments": n, "file_mtime": mtime, "error": error}
+    return {"source": "yok", "path": str(path), "error": error}
+
+
+def prune_versions(root: Path, keep: set[str], recent: int) -> list[str]:
+    """En yeni `recent` sürüm (meta.json created_at) + `keep` dışındakileri sil. meta.json'u olmayan klasöre
+    dokunulmaz (sürüm değil ya da yarım). B2 yedekleri ayrı; burada yalnız yerel kopya silinir."""
+    root = Path(root)
+    versions = []
+    for d in root.iterdir():
+        meta = d / "meta.json"
+        if not d.is_dir() or not meta.exists():
+            continue
+        try:
+            created = json.loads(meta.read_text(encoding="utf-8")).get("created_at") or ""
+        except (OSError, ValueError):
+            created = ""
+        versions.append((created, d.name))
+    versions.sort(reverse=True)
+    protected = {k for k in keep if k} | {name for _, name in versions[:recent]}
+    removed = []
+    for _, name in versions:
+        if name not in protected:
+            shutil.rmtree(root / name)
+            removed.append(name)
+    return removed
+
+
 # ── Tur ───────────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -389,6 +474,8 @@ class TrainerOptions:
     no_backup: bool = False
     skip_mem_check: bool = False
     once_per_month: bool = False
+    allow_no_geometry: bool = False
+    keep_versions: int = 3
     version: str | None = None
     train_overrides: dict = field(default_factory=dict)
 
@@ -404,7 +491,7 @@ def options_from_settings(seg) -> TrainerOptions:
     return TrainerOptions(
         days=seg.trainer_days, max_train_rows=seg.trainer_max_train_rows, threads=seg.trainer_threads,
         min_mem_gib=seg.trainer_min_mem_gib, min_decision_days=seg.trainer_min_decision_days,
-        min_improvement=seg.trainer_min_improvement,
+        min_improvement=seg.trainer_min_improvement, keep_versions=seg.trainer_keep_versions,
     )
 
 
@@ -412,6 +499,8 @@ def _level_title(state: dict):
     from src.infrastructure.notify.base import Level
 
     if state["status"] == "atlandı":
+        if (state.get("geometry") or {}).get("source") == "yok":
+            return Level.WARNING, "Segment trainer atlandı — geometri yok"
         return Level.WARNING, "Segment trainer atlandı"
     if state["status"] == "hata":
         return Level.WARNING, "Segment trainer başarısız"
@@ -426,6 +515,7 @@ def _detail(state: dict) -> str:
     if ev.get("candidate_mae") is not None:
         parts.append(f"MAE aday {_f(ev['candidate_mae'])} · şampiyon {_f(ev.get('champion_mae'))} km/s")
     parts.append(f"aktif: {state.get('active')}")
+    parts.append(f"geometri: {format_geometry(state.get('geometry'))}")
     if state.get("backup"):
         parts.append(f"B2: {state['backup']}")
     parts.append(f"tepe RSS {_f(state.get('peak_rss_mb'), 0)} MB, {_f((state.get('duration_s') or 0) / 60, 0)} dk")
@@ -433,7 +523,8 @@ def _detail(state: dict) -> str:
 
 
 async def run_trainer(settings, opts: TrainerOptions, *, redis: Any = None, alerts: Any = None,
-                      backup: Any = None, now: datetime | None = None) -> dict:
+                      backup: Any = None, now: datetime | None = None,
+                      geometry_export: Callable[..., int] = export_geometry) -> dict:
     """Tek tur. Döner: durum sözlüğü (Redis segfc:trainer:last ve <artifacts_dir>/trainer_last.json'a da yazılır)."""
     from src.infrastructure.notify.base import Level
     from src.segment_forecast.model import TrainConfig, activate_version, peak_rss_mb, train
@@ -484,12 +575,32 @@ async def run_trainer(settings, opts: TrainerOptions, *, redis: Any = None, aler
         try:
             await alerts.notify_event(
                 Level.WARNING, "Segment trainer'ın önceki turu yarıda kaldı",
-                f"{previous.get('run_at')} turu durum yazamadan bitti: büyük olasılıkla OOM (mem_limit 3g) ya da "
+                f"{previous.get('run_at')} turu durum yazamadan bitti: büyük olasılıkla OOM (mem_limit 3,5 GiB) ya da "
                 "konteyner durduruldu. journalctl -u traffic-segfc-trainer; sürerse SEGFC_TRAINER_MAX_TRAIN_ROWS'u "
                 "düşürün (docs/ops.md \"Aylık trainer\").",
             )
         except Exception as exc:
             logger.warning("trainer bildirimi gönderilemedi: %s", type(exc).__name__)
+
+    geo = prepare_geometry(settings.db, Path(seg.geometry_path), geometry_export)
+    state["geometry"] = geo
+    if geo["source"] == "yok" and not opts.allow_no_geometry:
+        # grafsız aday komşuluk / uzunluk özelliklerinden yoksun: şampiyona karşı yapısal dezavantajlı başlar
+        state["status"] = "atlandı"
+        state["reason"] = (f"geometri yok: DB'den alınamadı ({geo['error']}) ve {geo['path']} yok. Grafsız eğitim "
+                           "yalnız --allow-no-geometry ile (docs/ops.md \"Aylık trainer\")")
+        return await finish()
+    if geo["source"] == "dosya" and alerts is not None:
+        try:
+            await alerts.notify_event(
+                Level.WARNING, "Segment geometrisi DB'den alınamadı",
+                f"{geo['error']}. Var olan dosyayla devam: {geo['path']} ({geo['file_segments']} segment, "
+                f"{geo['file_mtime']}).",
+            )
+        except Exception as exc:
+            logger.warning("trainer bildirimi gönderilemedi: %s", type(exc).__name__)
+    if geo["source"] == "yok":
+        logger.warning("trainer: geometri yok, --allow-no-geometry ile grafsız eğitiliyor")
     champion = active_version(root)
     state["champion"] = champion
     # süreç öldürülürse (OOM) bu kayıt kalır: sonraki tur ve monitor yarıda kaldığını görür
@@ -506,7 +617,7 @@ async def run_trainer(settings, opts: TrainerOptions, *, redis: Any = None, aler
             "horizons_min": list(seg.horizons), "max_train_rows": opts.max_train_rows, "num_threads": opts.threads,
             "profile_window_days": seg.profile_window_days, "n_classes": 5, **opts.train_overrides,
         })
-        geometry = seg.geometry_path if Path(seg.geometry_path).exists() else None
+        geometry = geo["path"] if geo["source"] != "yok" else None
         recorder = TestSampleRecorder()
         version = opts.version or now.strftime("v%Y%m%d_%H%M")
         art, _ = train(store, root, cfg, geometry, start, end, version=version, make_latest=False,
@@ -514,6 +625,8 @@ async def run_trainer(settings, opts: TrainerOptions, *, redis: Any = None, aler
         state["version"] = art.version
         state["train_seconds"] = art.meta.get("train_seconds")
         state["train_peak_rss_mb"] = art.meta.get("peak_rss_mb")
+        geo["segments"] = art.meta.get("n_segments")
+        geo["segments_with_geometry"] = art.meta.get("geometry_segments")
         d = root / art.version
         del art
         gc.collect()
@@ -544,4 +657,11 @@ async def run_trainer(settings, opts: TrainerOptions, *, redis: Any = None, aler
         state["status"] = "hata"
         state["reason"] = f"{type(exc).__name__}: {str(exc)[:400]}. LATEST değişmedi ({champion})."
         state["active"] = active_version(root)
+    try:
+        state["pruned"] = prune_versions(root, {active_version(root), champion, state.get("version")},
+                                         opts.keep_versions)
+        if state["pruned"]:
+            logger.info("trainer: eski sürümler silindi (B2 yedekleri duruyor): %s", ", ".join(state["pruned"]))
+    except Exception as exc:
+        logger.warning("trainer: sürüm temizliği başarısız: %s", exc)
     return await finish()

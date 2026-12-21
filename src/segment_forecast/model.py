@@ -601,6 +601,7 @@ def train(
         "min_day_hours": cfg.min_day_hours,
         "excluded_days": [{"day": d.isoformat(), "hours": n} for d, n in sorted(excluded.items())],
         "n_segments": int(panel.S),
+        "geometry_segments": int(np.isin(panel.seg_ids, geom.seg_ids).sum()) if geom is not None else 0,
         "classes": list(classes_of(ctx.st.thresholds)),
         "jam_min_class": JAM_MIN_CLASS,
         "coverage": round(panel.coverage(), 4),

@@ -109,12 +109,13 @@ def world(tmp_path_factory):
     return SimpleNamespace(tmp=tmp, store=store, geom=geom, champions=champions)
 
 
-def _settings(root, world):
+def _settings(root, world, geometry_path):
     from config.settings import ArchiveSettings, NotifySettings, SegmentForecastSettings
 
     return SimpleNamespace(
+        db=SimpleNamespace(host="db", port=5432, name="x", user="u", password=""),
         segment_forecast=SegmentForecastSettings(
-            _env_file=None, artifacts_dir=str(root), bins_dir=str(world.store.root), geometry_path=world.geom,
+            _env_file=None, artifacts_dir=str(root), bins_dir=str(world.store.root), geometry_path=str(geometry_path),
             profile_window_days=14, **{"SEGFC_HORIZONS": "15,60"},
         ),
         archive=ArchiveSettings(_env_file=None, enabled=True, b2_remote="b2:bucket"),
@@ -135,8 +136,15 @@ class _Alerts:
 def env(tmp_path, world, fake_redis, monkeypatch):
     root = tmp_path / "models"
     root.mkdir()
-    settings = _settings(root, world)
+    geometry_path = tmp_path / "geo" / "segment_geometry.json"
+    settings = _settings(root, world, geometry_path)
     uploads = []
+
+    def db_export(db, out):
+        rows = json.loads(open(world.geom, encoding="utf-8").read())
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(rows), encoding="utf-8")
+        return len(rows)
 
     async def redis_getter():
         return fake_redis
@@ -160,12 +168,12 @@ def env(tmp_path, world, fake_redis, monkeypatch):
             setattr(base, k, v)
         return base
 
-    async def run(o, alerts=None):
+    async def run(o, alerts=None, geometry_export=db_export):
         return await tr.run_trainer(settings, o, redis=fake_redis, alerts=alerts or _Alerts(), backup=fake_backup,
-                                    now=NOW)
+                                    now=NOW, geometry_export=geometry_export)
 
     return SimpleNamespace(root=root, settings=settings, uploads=uploads, use_champion=use_champion, opts=opts,
-                           run=run, redis=fake_redis)
+                           run=run, redis=fake_redis, geometry_path=geometry_path, world=world)
 
 
 async def test_full_round_measures_champion_on_same_samples_then_promotes(env):
@@ -191,6 +199,11 @@ async def test_full_round_measures_champion_on_same_samples_then_promotes(env):
     assert verify_manifest(env.root / "v_new") == []
     report = (env.root / "v_new" / "report.md").read_text()
     assert "## Trainer kararı" in report and "**terfi**" in report and "c_old" in report
+    geo = state["geometry"]
+    assert geo["source"] == "db" and geo["file_segments"] == 40  # sentetik: 30 segment + bazılarının ters yönü
+    assert geo["segments"] == meta["n_segments"] and geo["segments_with_geometry"] == meta["geometry_segments"] > 0
+    assert f"{geo['segments_with_geometry']}/{geo['segments']} segmentin geometrisi var" in report
+    assert state["pruned"] == []
 
     saved = json.loads(env.redis.data[tr.REDIS_KEY])
     assert saved["last_ok_at"] == NOW.isoformat() and saved["peak_rss_mb"] > 0 and saved["duration_s"] > 0
@@ -295,3 +308,102 @@ async def test_running_marker_is_written_before_training(env, monkeypatch):
     await env.run(env.opts())
     assert seen["state"]["status"] == tr.STATUS_RUNNING
     assert seen["state"]["last_ok_at"] == "2026-10-02T03:00:00+00:00"
+
+
+# ── geometri (her tur DB'den; olmazsa var olan dosya; o da yoksa eğitim yok) ─────
+
+def _db_down(db, out):
+    raise ConnectionError("could not connect to server")
+
+
+def _train_spy(monkeypatch, seen):
+    def spy(store, root, cfg, geometry, *a, **k):
+        seen["geometry"] = geometry
+        raise MemoryError("dur")
+
+    monkeypatch.setattr("src.segment_forecast.model.train", spy)
+
+
+async def test_geometry_is_exported_from_db_and_replaces_old_file(env, monkeypatch):
+    env.geometry_path.parent.mkdir(parents=True)
+    env.geometry_path.write_text(json.dumps([{"segment_id": 1, "coordinates": [[41.0, 29.0], [41.1, 29.1]]}]))
+    seen = {}
+    _train_spy(monkeypatch, seen)
+    state = await env.run(env.opts())
+    assert seen["geometry"] == str(env.geometry_path)
+    assert len(json.loads(env.geometry_path.read_text())) == 40
+    assert state["geometry"]["source"] == "db" and state["geometry"]["file_segments"] == 40
+    assert not env.geometry_path.with_name(env.geometry_path.name + ".tmp").exists()
+
+
+async def test_geometry_export_failure_continues_with_existing_file_and_warns(env, monkeypatch):
+    env.geometry_path.parent.mkdir(parents=True)
+    shutil.copy(env.world.geom, env.geometry_path)
+    seen, alerts = {}, _Alerts()
+    _train_spy(monkeypatch, seen)
+    state = await env.run(env.opts(), alerts, geometry_export=_db_down)
+    assert seen["geometry"] == str(env.geometry_path)
+    geo = state["geometry"]
+    assert geo["source"] == "dosya" and geo["file_segments"] == 40 and "ConnectionError" in geo["error"]
+    warn = [e for e in alerts.events if e[1] == "Segment geometrisi DB'den alınamadı"]
+    assert warn and warn[0][0] is Level.WARNING and str(env.geometry_path) in warn[0][2]
+
+
+async def test_no_geometry_anywhere_skips_training(env, monkeypatch):
+    env.use_champion("c_old")
+    seen, alerts = {}, _Alerts()
+    _train_spy(monkeypatch, seen)
+    await tr.save_state(env.redis, env.root, {"status": "tamam", "last_ok_at": "2026-10-02T03:00:00+00:00"})
+    state = await env.run(env.opts(), alerts, geometry_export=_db_down)
+    assert "geometry" not in seen and not (env.root / "v_new").exists()
+    assert state["status"] == "atlandı" and state["reason"].startswith("geometri yok")
+    assert "--allow-no-geometry" in state["reason"] and state["last_ok_at"] == "2026-10-02T03:00:00+00:00"
+    assert (env.root / "LATEST").read_text() == "c_old"
+    assert alerts.events[-1][:2] == (Level.WARNING, "Segment trainer atlandı — geometri yok")
+
+
+async def test_allow_no_geometry_trains_without_graph(env, monkeypatch):
+    seen = {}
+    _train_spy(monkeypatch, seen)
+    state = await env.run(env.opts(allow_no_geometry=True), geometry_export=_db_down)
+    assert "geometry" in seen and seen["geometry"] is None and state["geometry"]["source"] == "yok"
+
+
+def test_geometry_file_with_empty_db_result_is_not_overwritten(tmp_path):
+    path = tmp_path / "segment_geometry.json"
+    path.write_text(json.dumps([{"segment_id": 7, "coordinates": [[41.0, 29.0], [41.1, 29.1]]}]))
+
+    def empty(db, out):
+        raise ValueError("segment_geometry tablosu boş")
+
+    geo = tr.prepare_geometry(None, path, empty)
+    assert geo["source"] == "dosya" and geo["file_segments"] == 1 and "boş" in geo["error"]
+    assert tr.prepare_geometry(None, tmp_path / "yok.json", empty)["source"] == "yok"
+
+
+# ── sürüm temizliği ─────────────────────────────────────────────────────────
+
+def _fake_version(root, name, created):
+    d = root / name
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps({"created_at": created}))
+
+
+def test_prune_keeps_recent_active_and_champion(tmp_path):
+    for i in range(1, 7):
+        _fake_version(tmp_path, f"v{i}", f"2026-0{i}-01T00:00:00+00:00")
+    (tmp_path / "yarim").mkdir()  # meta.json yok: sürüm sayılmaz, dokunulmaz
+    removed = tr.prune_versions(tmp_path, keep={"v1", "v2", None}, recent=3)
+    assert removed == ["v3"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["v1", "v2", "v4", "v5", "v6", "yarim"]
+    assert tr.prune_versions(tmp_path, keep={"v1", "v2"}, recent=3) == []
+
+
+async def test_round_prunes_old_versions_but_not_active(env, monkeypatch):
+    env.use_champion("c_old")
+    for i in range(1, 5):
+        _fake_version(env.root, f"old{i}", f"2026-01-0{i}T00:00:00+00:00")
+    _train_spy(monkeypatch, {})
+    state = await env.run(env.opts())
+    assert state["status"] == "hata" and sorted(state["pruned"]) == ["old1", "old2"]
+    assert (env.root / "c_old").exists() and (env.root / "LATEST").read_text() == "c_old"

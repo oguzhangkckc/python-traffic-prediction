@@ -218,10 +218,11 @@ class SegmentForecastSettings(BaseSettings):
     trainer_days: int = Field(default=120, ge=28)
     trainer_max_train_rows: int = Field(default=1_000_000, ge=50_000)
     trainer_threads: int = Field(default=3, ge=1, le=16)
-    trainer_min_mem_gib: float = Field(default=3.5, ge=0)
+    trainer_min_mem_gib: float = Field(default=4.0, ge=0)
     trainer_min_decision_days: int = Field(default=6, ge=1)
     trainer_min_improvement: float = Field(default=0.02, ge=0, lt=1)
     trainer_stale_days: int = Field(default=35, ge=1)
+    trainer_keep_versions: int = Field(default=3, ge=1)
 
     @computed_field  # type: ignore[misc]
     @property
