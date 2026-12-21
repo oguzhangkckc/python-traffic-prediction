@@ -152,3 +152,102 @@ def test_single_object_rclone_reads_only_go_to_the_download_remote() -> None:
     for p in src.rglob("*.py"):
         if p != rclone_py:
             assert '"copyto"' not in p.read_text(encoding="utf-8"), p
+
+
+# B2 / arşiv / ingest / backfill yolu: ağa yalnız rclone (subprocess) çıkar, indirme ARCHIVE_DOWNLOAD_REMOTE'tan.
+B2_PATH_MODULES = (
+    "scripts/archive", "segment_forecast/ingest.py", "segment_forecast/store.py", "infrastructure/rclone.py",
+    "services/location_worker.py", "services/location_measurements.py", "services/archive_worker.py",
+    "services/b2_download_breaker.py", "services/model_store.py",
+)
+DIRECT_HTTP_MODULES = (
+    "requests", "urllib.request", "urllib3", "http.client", "httpx", "aiohttp", "b2sdk", "boto3", "botocore",
+    "fsspec", "s3fs", "pycurl", "ssl", "socket",
+)
+EXTENSION_CALLS = {"install_extension", "load_extension"}
+
+
+def _direct_https_uses(path: Path) -> list[str]:
+    """Doğrudan HTTP istemcisi importu, http(s)/s3 URL'si, B2 host'u ya da DuckDB httpfs (docstring'ler hariç)."""
+    import ast
+    import re
+
+    url = re.compile(r"(?i)https?://|s3://|backblazeb2\.com|httpfs")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)
+    }
+    out = []
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module] + [f"{node.module}.{alias.name}" for alias in node.names]
+        for name in names:
+            if any(name == m or name.startswith(m + ".") for m in DIRECT_HTTP_MODULES):
+                out.append(f"{path.name}:{node.lineno} import {name}")
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings
+                and url.search(node.value)):
+            out.append(f"{path.name}:{node.lineno} {node.value[:60]!r}")
+        if isinstance(node, ast.Attribute) and node.attr in EXTENSION_CALLS:
+            out.append(f"{path.name}:{node.lineno} .{node.attr}")
+    return out
+
+
+def test_b2_path_modules_have_no_direct_https(tmp_path: Path) -> None:
+    src = Path(__file__).resolve().parents[2] / "src"
+    files = []
+    for rel in B2_PATH_MODULES:
+        target = src / rel
+        assert target.exists(), rel
+        files += sorted(target.rglob("*.py")) if target.is_dir() else [target]
+    assert len(files) > 10
+    assert [use for f in files for use in _direct_https_uses(f)] == []
+
+    bad = tmp_path / "bad.py"
+    bad.write_text(
+        "import requests\nfrom urllib.request import urlopen\nimport ssl\n"
+        "def f(con):\n"
+        "    con.execute('INSTALL httpfs')\n"
+        "    con.install_extension('httpfs')\n"
+        "    return requests.get(f'https://f003.backblazeb2.com/file/{con}')\n",
+        encoding="utf-8",
+    )
+    found = _direct_https_uses(bad)
+    assert {int(use.split(":")[1].split()[0]) for use in found} == {1, 2, 3, 5, 6, 7}, found
+
+
+def test_duckdb_aggregation_never_autoinstalls_extensions(tmp_path: Path, monkeypatch) -> None:
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from src.segment_forecast.ingest import aggregate_files
+
+    executed: list[str] = []
+    real_connect = duckdb.connect
+
+    class Recording:
+        def __init__(self, con):
+            self._con = con
+
+        def execute(self, sql, *args):
+            executed.append(sql)
+            return self._con.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    monkeypatch.setattr(duckdb, "connect", lambda *a, **k: Recording(real_connect(*a, **k)))
+    path = tmp_path / "segment_traffic_2026-12-18_00.parquet"
+    pq.write_table(pa.table({
+        "collected_at": pa.array([pa.scalar(1_797_552_000_000_000, pa.timestamp("us", tz="UTC"))] * 2),
+        "segment_id": [1, 2], "speed_kmh": [40.0, 50.0], "congestion_class": [2, 3],
+    }), path)
+    table = aggregate_files([path])
+    assert table.num_rows == 2
+    assert executed[:2] == ["SET autoinstall_known_extensions=false", "SET autoload_known_extensions=false"]

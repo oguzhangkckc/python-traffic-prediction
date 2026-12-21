@@ -53,7 +53,9 @@ src/
                            #   rollback) restart'sız yeniden yükler; profil türünde ProfileTrafficModel döner
     training_data.py       # Faz 5 eğitim verisi: tkm_segment serisi + Open-Meteo Archive hava + takvim; özellikler
                            #   canlıyla aynı; örnek = hedef + 6 lag ölçülmüş, rolling ≥ %75 ölçülmüş (interpolasyon yok);
-                           #   < 20 ölçülü saatli yerel gün eğitimden/fit_state'ten/profilden çıkar (full_days_only)
+                           #   < 20 ölçülü saatli yerel gün eğitimden/fit_state'ten/profilden çıkar (full_days_only);
+                           #   hava: 3 deneme (RetryingWeatherFetch), olmazsa önbellekteki en yakın CSV + weather_data,
+                           #   lokasyon hata sayılmaz, raporda "hava eksik" notu
     backtest.py            # Vektörize recursive backtest (canlı make_prediction_row'la eşdeğer), Window.subset,
                            #   decide_best (yeni aday = challenger/profilin iyisi, %2'den yakınsa profil; şampiyondan
                            #   ≥ RETRAIN_MIN_IMPROVEMENT iyiyse terfi)
@@ -61,7 +63,9 @@ src/
                            #   gün") → dedektör şampiyonları → yön kapısı → lokasyon başına şampiyon/challenger(a: son
                            #   90 gün, b: 2026-04-26'dan beri)/profil; karar şampiyonun train_to'su sonrasında
                            #   (< RETRAIN_MIN_DECISION_DAYS = 6 gün → karar yok) → terfi (model ya da profil) → budama → B2
-    model_worker.py        # retrain_location_models (Pazar 02:00) + compute_forecast_metrics (05:15) job'ları
+    model_worker.py        # retrain_location_models (Pazar 02:00; spawn alt süreçte, run_in_child: rapor ve tepe bellek
+                           #   alt süreçten, iptalde sonlandırılır, oom_score_adj=1000 → konteyner OOM'unda önce o ölür)
+                           #   + compute_forecast_metrics (05:15) job'ları
     forecast_metrics.py    # location_forecast_metrics (1/6/24 sa MAE, degraded hariç, model_name) + forecast_mae:<KOD>
     direction_profile.py   # 2025 dedektör profiline karşı yön takası ölçütü (retrain kapısı, yeniden eğitilmiş çiftin
                            #   günlük takas kontrolü); referans reference/detector_profiles_2025.json (commit'li)
@@ -73,12 +77,14 @@ src/
     location_measurements.py # TKM 15 dk bin → lokasyon saatlik ölçümü (source='tkm_segment'), eksik saat
                            #   tespiti, 15m → bin deposu → yerel arşiv → B2 sırasıyla backfill (saf mantık + SQL;
                            #   fetcher'lar depoyu yalnız birleştirir, oturmamış günü yazmaz, yerel kopya yalnız
-                           #   eksik saat ekleyebiliyorsa denenir),
+                           #   eksik saat ekleyebiliyorsa denenir; B2 günü önce listelenir, yalnız bekleyen saat ∩
+                           #   (B2 − depo) boş değilse indirilir),
                            #   recompute_history (eşleme değişince var olan saatleri yeniden yazar)
     location_worker.py     # materialize_location_measurements (:05), backfill_location_measurements (:25),
                            #   location_startup_catchup (açılışta kuyruğa atılır; on_startup'ı bloklamaz),
                            #   sync_location_segments (05:00; eşleme koruması + Kartal/Kumkapı yön takası;
-                           #   kapsama < LOCATION_GUARD_MIN_COVERAGE → atla, kırık > MAX_REMAPS → hiçbirini
+                           #   kapsama (canlı ∩ geometri / geometri) < LOCATION_GUARD_MIN_COVERAGE → atla, kırık >
+                           #   MAX_REMAPS → hiçbirini
                            #   değiştirme + location_mapping:_bulk critical)
     location_guard.py      # 3.3 saf kararları: kayıp segment, aday (±45°, ≤ 200 m, 24 sa canlı), takas MAE'si
     location_mapping.py    # Geometri yardımcıları (haversine, açı, polyline uzaklığı, find_candidates)
@@ -91,7 +97,9 @@ src/
                            #   Pazar ya da önceki tur atlandıysa). B2 kota/yetki hatası turu durdurur, kota retry saymaz
     b2_download_breaker.py # B2 indirme devre kesici, hata sınıfına göre (Redis b2dl:*): kota → 00:00 UTC'ye kadar
                            #   kapalı + warning (2 sıfırlamadan sonra critical); yetki → 24 sa + critical;
-                           #   ağ/diğer → 2 ardışık hata → 24 sa + warning; nesne yok sayılmaz
+                           #   ağ/diğer → 2 ardışık hata → 24 sa + warning; nesne yok sayılmaz. Backfill'de yalnız
+                           #   rclone hataları (listeleme/indirme) sayılır; indirilmiş günü işleme hatası açmaz (warning;
+                           #   DuckDB OutOfMemoryException → "bellek", "DuckDB bellek sınırı")
     job_manager.py         # Merkezi JOB_REGISTRY + UnifiedWorkerSettings (tüm job'lar burada;
                            #   her job with_heartbeat ile sarılı, max_silence alanı var)
     job_heartbeat.py       # job:last_ok/last_err:{ad} Redis kaydı (functools.wraps — ARQ adları korunur)
@@ -107,6 +115,8 @@ src/
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
                      # (arşiv → 15 dk bin deposu, profil, graf, özellikler, ufuk başına
                      #  LightGBM, backtest, inference, sentetik veri, CLI). Faz 0'da eklendi.
+                     # ingest.aggregate_files: saat dosyası başına bir DuckDB sorgusu, Arrow'da birleşir (tam gün tek
+                     #  sorguda Pi'de OOM veriyordu); threads ≤ 2, preserve_insertion_order=false, taşma spill_dir'e
   infrastructure/   # Infrastructure concerns
     database/connection.py # SQLAlchemy async engine + session factory
     database/models.py     # ORM models (LocationDB, TrafficMeasurementDB, WeatherDB, PredictionDB,
@@ -120,7 +130,8 @@ src/
     rclone.py              # Tek rclone komut tabanı (ağ bayrakları + ARCHIVE_RCLONE_EXTRA_ARGS), download_remote
                            #   (ARCHIVE_DOWNLOAD_REMOTE, boşsa ARCHIVE_B2_REMOTE), lsjson/cat/lsf/copyto yardımcıları,
                            #   classify_rclone_error → quota | auth | network | not_found | other (gövdesiz 403:
-                           #   aynı remote'ta listeleme çalışıyorsa kota, o da reddediliyorsa yetki; classify_failure)
+                           #   aynı remote'ta listeleme çalışıyorsa kota, o da reddediliyorsa yetki; classify_failure);
+                           #   Python TimeoutError/ssl/ReadTimeout/ConnectionError → network, f00X host'unda BTK ipucu
   scripts/          # CLI tools
     seed_data.py    # CSV -> TimescaleDB seeder (CSV saatleri Europe/Istanbul olarak yorumlanır)
     backfill_location_measurements.py # Elle saatlik lokasyon ölçümü doldurma (job'la aynı mantık)
@@ -277,6 +288,8 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - RETRAIN_* (yeniden eğitim; .env.example). MODELS_DIR: prod'da compose sabitler
   (/var/lib/traffic-archive/models, api'de salt okunur); retrain imajdaki models_saved/'e yazmayı reddeder.
   Registry boşsa tahmin imajdaki 1.0.0 modeline düşer; ilk retrain 12 modeli 1.0.0 / detector-2025 kaydeder
+- Prod bellek: worker `mem_limit: 2560m` + `MALLOC_ARENA_MAX=2` (compose); worker süreci, retrain alt süreci ve
+  DuckDB (SEGFC_DUCKDB_MEMORY_LIMIT) bu sınırı paylaşır. Bütçe tablosu docs/ops.md "Bellek bütçesi (Pi)"
 - Bin deposu (`BinStore`) gün başına bir parquet; `merge_day` mevcut satırı korur, depoyu yalnız açık
   `--overwrite` (ingest / ingest-b2 CLI) kısaltabilir
 - ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)

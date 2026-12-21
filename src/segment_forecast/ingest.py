@@ -10,7 +10,7 @@ Arşiv düzeni (src/scripts/archive/config.py ile aynı):
   2) Disk kısıtlıysa (Raspberry Pi): her günü B2'den geçici klasöre indir → özetle → sil:
         ingest_from_b2(archive_settings, store, start_day, end_day, tmp_dir)
 
-Toplama DuckDB ile yapılır: bir günlük ham veri (~17M satır) birkaç saniyede özetlenir.
+Toplama DuckDB ile, saat dosyası başına bir sorguyla yapılır (bellek günün değil saatin hacmine bağlı).
 Aynı mantık canlı tarafta Postgres SQL'i ile uygulanır (worker.aggregate_segment_bins):
     bin_start = floor(epoch(collected_at) / bin) * bin
     speed     = median(speed_kmh)   (1 <= speed <= 180)
@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import tempfile
 from datetime import date, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 import pyarrow as pa
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 TABLE = "segment_traffic"
 MIN_VALID_SPEED = 1.0
 MAX_VALID_SPEED = 180.0
+# Pi'de saat başına sorguya 2 iş parçacığı yeter; fazlası her thread'in tamponuyla belleği büyütür
+MAX_DUCKDB_THREADS = 2
 
 
 def day_glob(archive_root: Path, day: date) -> str:
@@ -57,44 +60,100 @@ def aggregate_files(
     memory_limit: str | None = None,
     spill_dir: str | Path | None = None,
 ) -> pa.Table:
-    """Ham parquet dosyalarını bin'lere özetle (DuckDB).
+    """Ham parquet dosyalarını bin'lere özetle (DuckDB), saat dizini başına ayrı sorguyla.
 
-    memory_limit/threads/spill_dir Pi'de worker konteynerinin bellek sınırını korumak için:
-    limit aşılınca DuckDB OOM yerine spill_dir'e taşar.
+    Arşivde her saat dosyası yalnız kendi saatinin satırlarını taşır (exporter) ve bin süresi saati böler:
+    bin'ler saat sınırını aşmaz, saat grupları ayrıktır. Sonuçlar Arrow'da birleşir; DuckDB'nin tepe
+    belleği günün değil tek saatin hacmine bağlıdır (Pi'de tam gün tek sorguda memory_limit'i aşıyordu:
+    medyan bütün değerleri bellekte tutar, spill_dir'e taşamaz). Ayrıklık yine denetlenir; bozuksa tek sorgu.
     """
-    import duckdb
-
     if not files:
         return pa.table({})
+    bin_s = int(bin_minutes) * 60
+    groups = _hour_groups(files)
+    con = _connect(threads, memory_limit, spill_dir)
+    try:
+        if len(groups) == 1 or 3600 % bin_s:
+            return _aggregate(con, files, bin_s)
+        merged = _concat_disjoint([_aggregate(con, group, bin_s) for group in groups])
+        if merged is not None:
+            return merged
+        logger.warning("ingest: saat dosyalarının bin aralıkları çakışıyor (%d dosya); tek sorguyla toplanıyor",
+                       len(files))
+        return _aggregate(con, files, bin_s)
+    finally:
+        con.close()
+
+
+def _duckdb_threads(threads: int | None) -> int:
+    return max(1, min(int(threads or MAX_DUCKDB_THREADS), MAX_DUCKDB_THREADS))
+
+
+def _connect(threads: int | None, memory_limit: str | None, spill_dir: str | Path | None):
+    import duckdb
+
     con = duckdb.connect()
     try:
+        # Eksik eklentiyi DuckDB kendi HTTPS istemcisiyle indirmesin: tek ağ yolu rclone (indirme remote'u)
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
         con.execute("SET TimeZone='UTC'")
-        if threads:
-            con.execute(f"SET threads={int(threads)}")
+        con.execute("SET preserve_insertion_order=false")
+        con.execute(f"SET threads={_duckdb_threads(threads)}")
         if memory_limit:
             con.execute(f"SET memory_limit='{_sql_literal(memory_limit)}'")
         if spill_dir:
             Path(spill_dir).mkdir(parents=True, exist_ok=True)
             con.execute(f"SET temp_directory='{_sql_literal(str(spill_dir))}'")
-        bin_s = int(bin_minutes) * 60
-        file_list = [str(f) for f in files]
-        q = f"""
-            SELECT
-                to_timestamp(floor(epoch(collected_at) / {bin_s}) * {bin_s}) AS bin_start,
-                CAST(segment_id AS INTEGER)                                AS segment_id,
-                CAST(median(speed_kmh) AS FLOAT)                           AS speed_kmh,
-                CAST(avg(speed_kmh) AS FLOAT)                              AS speed_mean,
-                CAST(quantile_disc(congestion_class, 0.5) AS TINYINT)      AS congestion_class,
-                CAST(count(*) AS SMALLINT)                                 AS n_obs
-            FROM read_parquet({_sql_list(file_list)}, union_by_name = true)
-            WHERE speed_kmh BETWEEN {MIN_VALID_SPEED} AND {MAX_VALID_SPEED}
-              AND collected_at IS NOT NULL
-            GROUP BY 1, 2
-            ORDER BY 1, 2
-        """
-        return _to_arrow(con.sql(q))
-    finally:
+    except Exception:
         con.close()
+        raise
+    return con
+
+
+def _hour_groups(files: list[Path]) -> list[list[Path]]:
+    groups: dict[Path, list[Path]] = {}
+    for f in files:
+        groups.setdefault(Path(f).parent, []).append(Path(f))
+    return list(groups.values())
+
+
+def _aggregate(con, files: list[Path], bin_s: int) -> pa.Table:
+    return _to_arrow(con.sql(_aggregate_sql([str(f) for f in files], bin_s)))
+
+
+def _aggregate_sql(file_list: list[str], bin_s: int) -> str:
+    return f"""
+        SELECT
+            to_timestamp(floor(epoch(collected_at) / {bin_s}) * {bin_s}) AS bin_start,
+            CAST(segment_id AS INTEGER)                                AS segment_id,
+            CAST(median(speed_kmh) AS FLOAT)                           AS speed_kmh,
+            CAST(avg(speed_kmh) AS FLOAT)                              AS speed_mean,
+            CAST(quantile_disc(congestion_class, 0.5) AS TINYINT)      AS congestion_class,
+            CAST(count(*) AS SMALLINT)                                 AS n_obs
+        FROM read_parquet({_sql_list(file_list)}, union_by_name = true)
+        WHERE speed_kmh BETWEEN {MIN_VALID_SPEED} AND {MAX_VALID_SPEED}
+          AND collected_at IS NOT NULL
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+    """
+
+
+def _concat_disjoint(parts: list[pa.Table]) -> pa.Table | None:
+    """Bin aralıkları ayrık parçaları zaman sırasıyla birleştirir (her parça kendi içinde sıralı); çakışmada None."""
+    import pyarrow.compute as pc
+
+    ranked = []
+    for part in parts:
+        if part.num_rows:
+            mm = pc.min_max(part["bin_start"])
+            ranked.append((mm["min"].value, mm["max"].value, part))
+    if not ranked:
+        return parts[0]
+    ranked.sort(key=lambda r: r[0])
+    if any(cur[0] <= prev[1] for prev, cur in pairwise(ranked)):
+        return None
+    return pa.concat_tables([part for _, _, part in ranked])
 
 
 def _sql_literal(value: str) -> str:

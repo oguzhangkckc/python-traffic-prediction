@@ -150,7 +150,8 @@ services:
     container_name: traffic_worker
     logging: *default-logging
     restart: unless-stopped
-    mem_limit: 1536m
+    # Bütçe docs/ops.md "Bellek bütçesi": worker + retrain alt süreci (oom_score_adj=1000) + DuckDB memory_limit
+    mem_limit: 2560m
     command:
       - /bin/sh
       - -c
@@ -164,6 +165,8 @@ services:
       REDIS_PASSWORD: ""
       DEBUG: "false"
       WAIT_TIMEOUT_SECONDS: "120"
+      # glibc thread başına arena açar (LightGBM/DuckDB thread'leri); 2 arena, bırakılan belleğin RSS'te kalmasını sınırlar
+      MALLOC_ARENA_MAX: "2"
       # Archive path'leri container içi sabit — .env override etmesin
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone

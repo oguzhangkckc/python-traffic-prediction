@@ -122,6 +122,43 @@ def test_classify_exception_walks_the_cause_chain():
     assert classify_exception(RcloneError("rclone cat başarısız (exit 1)", 1, BAD_AUTH_401)) == AUTH
 
 
+class ReadTimeoutError(Exception):        # urllib3 / requests'teki ad; modül import edilmeden tanınır
+    pass
+
+
+class ReadTimeout(ReadTimeoutError):
+    pass
+
+
+def test_python_timeouts_and_connection_errors_are_network_not_other():
+    ssl_timeout = TimeoutError("_ssl.c:1001: The handshake operation timed out")
+    assert classify_exception(ssl_timeout) == NETWORK
+    assert classify_exception(ReadTimeout("HTTPSConnectionPool(host='x'): Read timed out")) == NETWORK
+    assert classify_exception(ConnectionResetError(54, "Connection reset by peer")) == NETWORK
+    assert classify_exception(ValueError("parquet bozuk")) == OTHER
+
+    # rclone hatası işlenirken Python'da el sıkışma zaman aşımı: en dıştaki istisna belirler
+    try:
+        try:
+            raise RcloneError("rclone copy başarısız (exit 1): beklenmeyen", 1, "beklenmeyen çıktı")
+        except RcloneError:
+            raise TimeoutError("_ssl.c:1001: The handshake operation timed out") from None
+    except TimeoutError as exc:
+        assert classify_exception(exc) == NETWORK
+    # rclone çıktısı sınıfı söylüyorsa (kota) Python tarafındaki zincir onu ezmez
+    assert classify_exception(RcloneError("x", 1, CAP_EXCEEDED_NATIVE)) == QUOTA
+
+
+def test_btk_hint_for_python_errors_only_on_native_host():
+    native = ReadTimeoutError("HTTPSConnectionPool(host='f003.backblazeb2.com', port=443): Read timed out")
+    assert rclone.exception_hint(native) == rclone.NATIVE_HOST_HINT
+    s3 = ReadTimeoutError("HTTPSConnectionPool(host='s3.eu-central-003.backblazeb2.com'): Read timed out")
+    assert rclone.exception_hint(s3) is None
+    assert rclone.exception_hint(TimeoutError("_ssl.c:1001: The handshake operation timed out")) is None
+    assert rclone.error_hint("Get https://f003.backblazeb2.com/b2api/x: dial tcp: i/o timeout", 1) == (
+        rclone.NATIVE_HOST_HINT)
+
+
 def _settings(tmp_path: Path, **overrides) -> ArchiveSettings:
     config = tmp_path / "rclone.conf"
     config.touch()

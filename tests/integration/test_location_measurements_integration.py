@@ -475,6 +475,32 @@ async def test_guard_low_coverage_writes_nothing(session_factory):
     assert ids == [325]
 
 
+async def test_coverage_counts_only_live_segments_in_geometry(session_factory):
+    """Pi, 2026-12-20: kapsama 1.053 — segment_geometry'de olmayan canlı segmentler de paya giriyordu."""
+    from src.services.location_guard import LIVE_WINDOW, coverage_ratio
+
+    locs = await _mapped(session_factory)
+    await _healthy_network(session_factory, locs, drop=325)          # geometrideki her segment canlı
+    extra = [990_100 + i for i in range(50)]
+    params = {"since": GUARD_NOW - LIVE_WINDOW, "now": GUARD_NOW}
+    async with session_factory() as session:
+        await session.execute(text("DELETE FROM segment_geometry WHERE segment_id = ANY(:ids)"), {"ids": extra})
+        await session.execute(text(
+            "INSERT INTO segment_traffic_15m (bin_start, segment_id, speed_kmh, n_obs) "
+            "SELECT :b, s, 50.0, 3 FROM unnest(CAST(:ids AS integer[])) AS s ON CONFLICT DO NOTHING"
+        ), {"b": LIVE_AT, "ids": extra})
+        live, geometry = (await session.execute(text(lw._COVERAGE_SQL), params)).one()
+        raw = await session.scalar(text(
+            "SELECT count(DISTINCT segment_id) FROM segment_traffic_15m "
+            "WHERE bin_start >= :since AND bin_start < :now AND speed_kmh IS NOT NULL"), params)
+        await session.commit()
+    assert raw >= geometry + len(extra)                              # eski pay geometriyi aşardı
+    assert live == geometry and coverage_ratio(live, geometry) == 1.0
+
+    out = await _guard(session_factory, _Alerts())
+    assert out["coverage"] == 1.0
+
+
 async def test_export_hours_sql_matches_distinct_date_trunc(session_factory):
     from src.services import segment_forecast_worker as sfw
 

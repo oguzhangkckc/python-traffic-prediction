@@ -302,6 +302,40 @@ async def test_dry_run_writes_nothing(session_factory, tmp_path):
         assert await ModelRegistryRepository(session, "lightgbm").versions(loc_id) == []
 
 
+async def test_weather_outage_is_not_a_location_error(session_factory, tmp_path):
+    """Pi, 2026-12-20: KUMKAPI'de Open-Meteo arşivi Read timed out → lokasyon 'hata'. Artık 3 deneme, sonra
+    önbellek + weather_data; lokasyon değerlendirilir, raporda 'hava eksik' notu."""
+    from src.services import training_data as td
+
+    loc_id = await _location(session_factory)
+    truth = _truth(45)
+    await _measurements(session_factory, loc_id, truth)
+    async with session_factory() as session:
+        await session.execute(text(
+            "INSERT INTO weather_data (time, location_id, precipitation, snowfall, is_forecast) "
+            "SELECT t, :loc, 0.4, 0.0, true FROM generate_series(:lo, :hi, interval '1 hour') AS t"),
+            {"loc": loc_id, "lo": START + timedelta(days=40), "hi": START + timedelta(days=40, hours=23)})
+        await session.commit()
+    calls = []
+
+    def down(*args):
+        calls.append(args)
+        raise TimeoutError("HTTPSConnectionPool(host='archive-api.open-meteo.com') Read timed out")
+
+    report = await rt.run_retrain(
+        session_factory, _settings(tmp_path / "m", tmp_path), datetime(2020, 2, 15, 2, tzinfo=UTC), codes=[CODE],
+        dry_run=True, fetch=td.RetryingWeatherFetch(down, delays=(0.0, 0.0)), make_model=lambda: Oracle(truth),
+        load_champion=lambda code, active: (Oracle(truth, bias=6.0), rt.fit_state(truth)),
+    )
+    (result,) = report.results
+    assert len(calls) == td.WEATHER_FETCH_ATTEMPTS
+    assert result.status == rt.WOULD_PROMOTE and not report.failed, result.line()
+    (note,) = result.notes
+    assert note.startswith("hava eksik: Open-Meteo arşivi yanıt vermedi (TimeoutError); weather_data 24 saat")
+    assert result.evaluation["weather_missing"] > 0
+    assert note in result.line() and "hava eksik 1" in report.summary().splitlines()[0]
+
+
 async def test_run_retrain_skips_short_history(session_factory, tmp_path):
     loc_id = await _location(session_factory)
     await _measurements(session_factory, loc_id, _truth(20))

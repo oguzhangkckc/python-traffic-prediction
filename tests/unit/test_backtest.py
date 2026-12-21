@@ -173,6 +173,78 @@ def test_weather_frame_aligns_local_archive_to_utc_and_clips_to_yesterday():
     assert not frame.isna().any().any()
 
 
+class ReadTimeoutError(Exception):
+    pass
+
+
+def test_retrying_weather_fetch_backs_off_then_tries_once_after_exhaustion():
+    calls, sleeps = [], []
+    outcomes = [ReadTimeoutError("t1"), ReadTimeoutError("t2"), ReadTimeoutError("t3"),
+                ReadTimeoutError("t4"), "ok", ReadTimeoutError("t5"), "ok2"]
+
+    def fetch(*args):
+        calls.append(args)
+        out = outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    retrying = td.RetryingWeatherFetch(fetch, sleep=sleeps.append)
+    with pytest.raises(ReadTimeoutError, match="t3"):
+        retrying(41.0, 29.0, "2026-04-26", "2026-12-19", None)
+    assert len(calls) == 3 and sleeps == list(td.WEATHER_RETRY_DELAYS)
+    with pytest.raises(ReadTimeoutError, match="t4"):                 # aynı turda arşiv kapalı: tek deneme
+        retrying(41.1, 29.1, "2026-04-26", "2026-12-19", None)
+    assert len(calls) == 4 and len(sleeps) == 2
+    assert retrying(41.2, 29.2, "a", "b", None) == "ok"               # başarı sayacı sıfırlar
+    assert retrying(41.3, 29.3, "a", "b", None) == "ok2" and len(sleeps) == 3
+
+
+def _cache_csv(path, start, days, rain):
+    local = pd.date_range(start, periods=24 * days, freq="h")
+    pd.DataFrame({"datetime_hour": local.strftime("%Y-%m-%d %H:%M:%S"), "RAIN_MM": rain,
+                  "SNOWFALL_CM": 0.0}).to_csv(path, index=False, encoding="utf-8-sig")
+
+
+def test_weather_frame_falls_back_to_nearest_cache_then_weather_data(tmp_path):
+    def down(*args):
+        raise ReadTimeoutError("HTTPSConnectionPool(host='archive-api.open-meteo.com') Read timed out")
+
+    # aynı koordinatın geçen haftaki dosyası (yerel 11-01..11-02), başka lokasyonun daha yeni dosyası
+    _cache_csv(tmp_path / "weather_41.0100_28.9900_2026-11-01_2026-11-02.csv", "2026-11-01", 2, 2.0)
+    _cache_csv(tmp_path / "weather_40.9000_29.2000_2026-11-01_2026-11-03.csv", "2026-11-01", 3, 9.0)
+    db_index = pd.date_range("2026-11-02 21:00", periods=6, freq="h", tz="UTC")        # yerel 11-03 00..05
+    db = pd.DataFrame({"RAIN_MM": 0.5, "SNOWFALL_CM": 0.1}, index=db_index)
+    grid = pd.date_range("2026-10-31 21:00", periods=24 * 4, freq="h", tz="UTC")         # yerel 11-01..11-04
+
+    notes: list[str] = []
+    frame, missing = td.weather_frame(41.01, 28.99, grid, date(2026, 11, 4), tmp_path, fetch=down,
+                                      fallback_db=db, notes=notes)
+    assert frame.loc[pd.Timestamp("2026-11-01 09:00", tz="UTC"), "RAIN_MM"] == 2.0      # önbellekten
+    assert frame.loc[pd.Timestamp("2026-11-02 23:00", tz="UTC"), "RAIN_MM"] == 0.5      # weather_data'dan
+    assert frame.loc[pd.Timestamp("2026-11-02 23:00", tz="UTC"), "SNOWFALL_CM"] == pytest.approx(0.1)
+    assert missing == 18                                  # yerel 11-03 06..23; 11-04 bugün, sayılmaz
+    assert not frame.isna().any().any()
+    assert len(notes) == 1 and notes[0].startswith("hava eksik: Open-Meteo arşivi yanıt vermedi (ReadTimeoutError)")
+    assert "önbellek weather_41.0100_28.9900_2026-11-01_2026-11-02.csv + weather_data 6 saat" in notes[0]
+    assert "18 saat yine eksik" in notes[0]
+
+    with pytest.raises(ReadTimeoutError):                 # notes yoksa (train_model CLI) eski davranış
+        td.weather_frame(41.01, 28.99, grid, date(2026, 11, 4), tmp_path, fetch=down)
+
+
+def test_weather_fallback_without_any_source_counts_all_archived_hours(tmp_path):
+    def down(*args):
+        raise TimeoutError("timed out")
+
+    grid = pd.date_range("2026-10-31 21:00", periods=48, freq="h", tz="UTC")
+    notes: list[str] = []
+    frame, missing = td.weather_frame(41.01, 28.99, grid, date(2026, 11, 5), tmp_path / "yok", fetch=down,
+                                      notes=notes)
+    assert missing == 48 and (frame == 0.0).all().all()
+    assert "yedek kaynak yok" in notes[0]
+
+
 def test_prune_weather_cache(tmp_path):
     old, new = tmp_path / "weather_1.csv", tmp_path / "weather_2.csv"
     old.write_text("x")
