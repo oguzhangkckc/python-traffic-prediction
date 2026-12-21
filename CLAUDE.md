@@ -114,7 +114,9 @@ src/
                            #   b2_access (6 sa'de bir; yetki critical, kota warning →
                            #   2 sıfırlamada critical, ağ warning), restore_drill_stale (8 gün), disk,
                            #   predictions_stale, predictions_degraded, secret_expiry, calendar_package,
-                           #   segfc_model (segment artefaktı yok), redis_memory (used_memory > %70 maxmemory)
+                           #   segfc_model (segment artefaktı yok), redis_memory (used_memory > %70 maxmemory
+                           #   warning, > %85 critical), redis_eviction (INFO stats evicted_keys önceki turdan
+                           #   büyük → critical; taban monitor:redis_evicted_keys, TTL'siz ki LRU atamasın)
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
@@ -125,6 +127,9 @@ src/
                      #  < 20 saatli günler eğitim/profil/backtest dışı (baş/son kırpılır, aradakiler maskelenir).
                      #  Artefakt manifest.json (boyut + sha256); cli verify-artifact / activate (LATEST atomik);
                      #  booster'lar ilk kullanımda yüklenir (baseline sunulan ufkun modeli belleğe girmez)
+                     # Sınıf eşikleri (hız / serbest akış oranı) booster'dan ayrı, eğitimden sonra oturtulur:
+                     #  K eşik → 1..K+1 sınıf; meta.json "classes" üretilebilen sınıflar, makro-F1 yalnız onlarda.
+                     #  Mevcut artefakt 3 eşik (1–4); TKM 5'i için train --n-classes 5 (yeniden eğitim gerekmez)
                      # ingest.aggregate_files: saat dosyası başına bir DuckDB sorgusu, Arrow'da birleşir (tam gün tek
                      #  sorguda Pi'de OOM veriyordu); threads ≤ 2, preserve_insertion_order=false, taşma spill_dir'e
   infrastructure/   # Infrastructure concerns
@@ -293,6 +298,8 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - `GET /api/v1/segments/forecast?horizon=60` (Redis segfc:h:{dk} ham JSON; yoksa 404, desteklenmeyen ufuk 422),
   `/segments/forecast/meta` (sürüm, sunulan tahminci, backtest), `/segments/forecast/segment/{id}`,
   `/segments/forecast/metrics?hours=24` (segment_forecast_metrics n-ağırlıklı + backtest)
+- Frontend: canlı haritada ufuk seçici (Şimdi + 8 ufuk; tahmin yoksa canlıya düşer). TKM sınıfı → renk / etiket
+  eşlemesinin tek kaynağı `frontend/src/utils/congestion.js` (canlı harita, tahmin ufukları, ComparisonPage)
 
 ## Configuration
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
@@ -307,7 +314,8 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   mimalloc havuzu parquet okumasından sonra ~230 MB tutuyordu); worker süreci, segment tahmini (+378 MB kalıcı),
   retrain alt süreci ve DuckDB (SEGFC_DUCKDB_MEMORY_LIMIT) bu sınırı paylaşır. Bütçe docs/ops.md "Bellek bütçesi (Pi)"
 - Redis: maxmemory 512mb + volatile-lru (compose); yalnız TTL'li anahtarlar atılır, yeni cache anahtarı TTL'siz
-  yazılmaz. monitor redis_memory %70'te warning (docs/ops.md "Redis belleği")
+  yazılmaz. monitor redis_memory %70'te warning, %85'te critical; evicted_keys artarsa redis_eviction critical
+  (docs/ops.md "Redis belleği")
 - Bin deposu (`BinStore`) gün başına bir parquet; `merge_day` mevcut satırı korur, depoyu yalnız açık
   `--overwrite` (ingest / ingest-b2 CLI) kısaltabilir
 - ARCHIVE_DOWNLOAD_REMOTE: içerik indiren her yol (backfill, ingest-b2, B2 erişim kontrolü, restore drill)
@@ -412,7 +420,10 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
       (model / persistence / profil, %2 kuralı), job'lar + Redis (volatile-lru, 512mb) + API, saatlik toplu
       segment_forecast_metrics (migration 0022, 90 gün), artefakt manifest + activate + B2 yedeği, monitor
       segfc_model / segfc_backup / redis_memory
-- [ ] Faz 6b (frontend ufuk seçici), 6c (aylık trainer), Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
+- [x] Faz 6b — frontend ufuk seçici + tek sınıf→renk/etiket kaynağı (congestion.js), TKM sınıf anlamı raporu
+      (etiket değişikliği kullanıcı kararında), sınıf kümesi meta'da (classes, --n-classes), monitor redis_eviction
+      + redis_memory %85 critical
+- [ ] Faz 6c (aylık trainer), Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

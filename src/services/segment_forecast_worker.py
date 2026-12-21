@@ -392,6 +392,7 @@ def _encode_run(res) -> str:
         cls=np.stack([res.congestion_class[h] for h in res.horizons_min]).astype(np.int8),
         version=np.array(res.version),
         served=np.array([res.served.get(h, "model") for h in res.horizons_min]),
+        classes=np.array(res.classes, np.int8),
     )
     return base64.b64encode(zlib.compress(buf.getvalue(), 6)).decode("ascii")
 
@@ -463,6 +464,7 @@ async def _publish(res, fc, s, recent_cov: float, extra: dict) -> None:
         "bin_minutes": bm,
         "horizons_min": res.horizons_min,
         "n_segments": len(seg_list),
+        "classes": list(res.classes),
         "recent_coverage": round(recent_cov, 4),
         "serving": fc.meta.get("serving") or {},
         "served": {str(h): res.served.get(h, "model") for h in res.horizons_min},
@@ -613,15 +615,16 @@ async def backup_segment_artifact(ctx: dict, version: str | None = None, backup:
 
 # ── Job: online değerlendirme ────────────────────────────────────────────────
 
-def metrics_row(j: pd.DataFrame, pj: pd.DataFrame) -> dict:
+def metrics_row(j: pd.DataFrame, pj: pd.DataFrame, classes: tuple[int, ...] | None = None) -> dict:
     """Saatin (hedef bin'ler birleşik) toplu doğruluğu. j: speed, cls, speed_kmh, congestion_class;
-    pj: persistence (p = origin bin'inin gerçek hızı) + speed_kmh, congestion_class."""
-    from src.segment_forecast.evaluate import class_metrics, regression_metrics
+    pj: persistence (p = origin bin'inin gerçek hızı) + speed_kmh, congestion_class. classes: artefaktın
+    üretebildiği sınıflar (makro-F1 bunlar üzerinden; verilmezse 1–4)."""
+    from src.segment_forecast.evaluate import CLASSES, class_metrics, regression_metrics
 
     true_cls = j["congestion_class"].fillna(0).to_numpy(int)
     pred, true = j["speed"].to_numpy(np.float32), j["speed_kmh"].to_numpy(np.float32)
     m = regression_metrics(pred, true)
-    c = class_metrics(j["cls"].to_numpy(int), true_cls)
+    c = class_metrics(j["cls"].to_numpy(int), true_cls, classes or CLASSES)
     jam = true_cls >= 3
     mj = regression_metrics(pred[jam], true[jam])
     pm, pmj = {}, {}
@@ -671,7 +674,7 @@ async def evaluate_segment_forecasts(ctx: dict) -> int:
 
     async with AsyncSessionLocal() as session:
         for h in s.horizons:
-            parts, pers, version, served = [], [], None, None
+            parts, pers, version, served, classes = [], [], None, None, None
             for tgt in targets:
                 origin = tgt - timedelta(minutes=h)
                 run = await run_at(origin)
@@ -688,12 +691,13 @@ async def evaluate_segment_forecasts(ctx: dict) -> int:
                 parts.append(pred.join(actual, how="inner"))
                 version = str(run["version"]) if "version" in run else version
                 served = str(run["served"][idx[0]]) if "served" in run else served
+                classes = tuple(int(c) for c in run["classes"]) if "classes" in run else classes
                 orig = await bins_at(session, origin)
                 pers.append(orig[["speed_kmh"]].rename(columns={"speed_kmh": "p"}).join(actual, how="inner"))
             j = pd.concat(parts) if parts else pd.DataFrame()
             if j.empty:
                 continue
-            row = metrics_row(j, pd.concat(pers) if pers else pd.DataFrame())
+            row = metrics_row(j, pd.concat(pers) if pers else pd.DataFrame(), classes)
             await session.execute(text(_METRICS_UPSERT_SQL), {"t": hour, "h": h, "v": version, "served": served, **row})
             written += 1
         await session.execute(text("DELETE FROM segment_forecast_metrics WHERE target_bin < :cut"),

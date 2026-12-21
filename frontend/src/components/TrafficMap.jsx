@@ -3,7 +3,15 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { MapContainer, TileLayer, GeoJSON, Circle, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
-import { fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
+import { fetchSegmentForecast, fetchSegmentGeometry, fetchSegmentTraffic } from '../api'
+import {
+  CONGESTION_CLASSES,
+  NO_DATA,
+  congestionBarPct,
+  congestionColor,
+  congestionLabel,
+  densityColor,
+} from '../utils/congestion'
 import { getIbbMinVisibleZoom } from '../utils/ibbZoomSegments'
 import { getAutomaticLayerForMode } from '../utils/istanbulSunTheme'
 
@@ -74,18 +82,51 @@ const PREDICTION_ZONE_OVERRIDES = {
   },
 }
 
-function congestionColor(cls) {
-  if (cls === 1) return '#22c55e'
-  if (cls === 2) return '#a3e635'
-  if (cls === 3) return '#f97316'
-  if (cls === 4) return '#dc2626'
-  return '#475569'
+const FORECAST_HORIZONS = [
+  { min: 0, label: 'Şimdi' },
+  { min: 15, label: '+15 dk' },
+  { min: 30, label: '+30 dk' },
+  { min: 60, label: '+1 sa' },
+  { min: 120, label: '+2 sa' },
+  { min: 180, label: '+3 sa' },
+  { min: 360, label: '+6 sa' },
+  { min: 720, label: '+12 sa' },
+  { min: 1440, label: '+24 sa' },
+]
+// Worker tahmini 15 dk'da bir yeniler; Redis'teki kopya 1 saat sonra düşer (o zaman canlıya dönülür)
+const FORECAST_REFRESH_MS = 5 * 60 * 1000
+const SERVED_LABELS = { model: 'model', persistence: 'persistence', profile: 'profil' }
+const ISTANBUL_TZ = 'Europe/Istanbul'
+
+function istanbulClock(iso) {
+  return new Date(iso).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit', timeZone: ISTANBUL_TZ })
 }
 
-function densityColor(density) {
-  if (density == null) return '#475569'
-  const cls = density < 0.25 ? 1 : density < 0.5 ? 2 : density < 0.75 ? 3 : 4
-  return congestionColor(cls)
+function istanbulDay(date) {
+  return date.toLocaleDateString('tr-TR', { timeZone: ISTANBUL_TZ })
+}
+
+function formatForecastTarget(iso) {
+  const target = new Date(iso)
+  if (istanbulDay(target) === istanbulDay(new Date())) return istanbulClock(iso)
+  const day = target.toLocaleDateString('tr-TR', { day: 'numeric', month: 'short', timeZone: ISTANBUL_TZ })
+  return `${day} ${istanbulClock(iso)}`
+}
+
+function parseForecast(data) {
+  const bySeg = new Map()
+  for (const row of Array.isArray(data?.segments) ? data.segments : []) {
+    if (!Array.isArray(row) || !Number.isFinite(row[0])) continue
+    bySeg.set(row[0], { speed: row[1], cls: row[2] })
+  }
+  return {
+    horizon: data.horizon_min,
+    version: data.version,
+    served: data.served,
+    targetStart: data.target_start,
+    issuedAt: data.issued_at,
+    bySeg,
+  }
 }
 
 // Segment uzunluğu (metre) — GeoJSON koordinatları [lon, lat] sırasında geliyor.
@@ -288,6 +329,9 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
   const [mapBounds, setMapBounds]       = useState(DEFAULT_MAP_BOUNDS)
   const [zoom, setZoom]                 = useState(ISTANBUL_ZOOM)
   const [updatedAt, setUpdatedAt]       = useState(null)
+  const [horizon, setHorizon]           = useState(0)
+  const [forecast, setForecast]         = useState(null)
+  const [forecastError, setForecastError] = useState(null)
   const layer       = LAYERS[activeLayer]
   const geojsonRef  = useRef(null)
   const mapRef      = useRef(null)
@@ -357,10 +401,39 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
     }
   }, [loadTraffic])
 
-  const CONGESTION_LABELS = { 1: 'Açık', 2: 'Akıcı', 3: 'Yoğun', 4: 'Çok Yoğun' }
+  useEffect(() => {
+    setForecast(null)
+    setForecastError(null)
+    if (horizon === 0) return undefined
+
+    let cancelled = false
+    const load = () => {
+      fetchSegmentForecast(horizon)
+        .then(data => {
+          if (cancelled) return
+          const next = parseForecast(data)
+          // Aynı tur yeniden gelince state değişmesin: yeni Map GeoJSON'u yeniden kurar, açık popup kapanır
+          setForecast(prev => (prev && prev.issuedAt === next.issuedAt && prev.horizon === next.horizon ? prev : next))
+          setForecastError(null)
+        })
+        .catch(err => {
+          if (cancelled) return
+          setForecast(null)
+          setForecastError(err?.status === 404 ? 'Bu ufukta güncel tahmin yok' : 'Tahmin alınamadı')
+        })
+    }
+    load()
+    const intervalId = setInterval(load, FORECAST_REFRESH_MS)
+    return () => {
+      cancelled = true
+      clearInterval(intervalId)
+    }
+  }, [horizon])
 
   const predSegmentId = predResult?.segmentId ?? null
   const multiBySegmentId = multiPredResult?.bySegmentId ?? null
+  const showForecast = viewMode === 'live' && horizon > 0 && forecast?.horizon === horizon
+  const forecastBySeg = showForecast ? forecast.bySeg : null
 
   const styleFeature = useCallback((feature) => {
     const isPred = viewMode === 'prediction'
@@ -382,9 +455,11 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
     if ((feature.properties.min_zoom ?? 0) > zoom) {
       return { opacity: 0, fillOpacity: 0, weight: 0, interactive: false }
     }
-    const color = congestionColor(feature.properties.congestion_class)
-    return { color, weight: 3, opacity: 0.85 }
-  }, [viewMode, predResult, predSegmentId, multiBySegmentId, zoom])
+    const cls = forecastBySeg
+      ? (forecastBySeg.get(segId)?.cls ?? null)
+      : feature.properties.congestion_class
+    return { color: congestionColor(cls), weight: 3, opacity: 0.85 }
+  }, [viewMode, predResult, predSegmentId, multiBySegmentId, zoom, forecastBySeg])
 
   // Hover handler'ları onEachFeature'da stale closure yakalıyor → ref ile her zaman güncel oku
   const viewModeRef    = useRef(viewMode)
@@ -402,7 +477,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
   // popup açılıyor, dakikalık loadTraffic tikini bekleniyor).
   useEffect(() => {
     setGeojsonKey(k => k + 1)
-  }, [viewMode, predResult, multiPredResult])
+  }, [viewMode, predResult, multiPredResult, forecastBySeg])
 
   // Container boyutu değişince (DevTools açma/kapama vb.) haritayı yeniden boyutlandır
   useEffect(() => {
@@ -426,8 +501,9 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
       : multiPred
         ? densityColor(multiPred.density)
         : congestionColor(congestion_class)
-    const label  = CONGESTION_LABELS[congestion_class] ?? 'Veri yok'
+    const label  = congestionLabel(congestion_class)
     const speed  = speed_kmh != null ? `~${speed_kmh.toFixed(0)} km/h` : '—'
+    const segForecast = forecastBySeg ? forecastBySeg.get(segment_id) : null
 
     if (isPredSegment && predResult?.result) {
       const r = predResult.result
@@ -483,6 +559,35 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
           </div>
         </div>
       `)
+    } else if (forecastBySeg) {
+      const fCls = segForecast?.cls ?? null
+      const fColor = congestionColor(fCls)
+      const fSpeed = Number.isFinite(segForecast?.speed) ? `~${Math.round(segForecast.speed)} km/h` : '—'
+      leafletLayer.bindPopup(`
+        <div style="font-family:-apple-system,sans-serif;min-width:190px">
+          <div style="font-weight:700;margin-bottom:4px;color:var(--popup-title);font-size:0.9rem">Segment #${segment_id}</div>
+          ${district ? `<div style="color:var(--popup-muted);font-size:0.78rem;margin-bottom:8px">${district}</div>` : ''}
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Tahmin</span>
+            <span style="color:#60a5fa;font-weight:600;font-size:0.8rem">${formatForecastTarget(forecast.targetStart)} için</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Durum</span>
+            <span style="color:${fColor};font-weight:600;font-size:0.8rem">${congestionLabel(fCls)}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Hız tahmini</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${fSpeed}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+            <span style="color:var(--popup-muted);font-size:0.8rem">Tahminci</span>
+            <span style="color:var(--popup-body);font-size:0.8rem">${SERVED_LABELS[forecast.served] ?? forecast.served}</span>
+          </div>
+          <div style="margin-top:4px;height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
+            <div style="height:100%;border-radius:3px;background:${fColor};width:${congestionBarPct(fCls)}%"></div>
+          </div>
+        </div>
+      `)
     } else {
       leafletLayer.bindPopup(`
         <div style="font-family:-apple-system,sans-serif;min-width:170px">
@@ -502,7 +607,7 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
             <span style="color:#60a5fa;font-size:0.8rem;font-weight:600">${data_time}</span>
           </div>` : ''}
           <div style="margin-top:4px;height:5px;border-radius:3px;background:var(--popup-track);overflow:hidden">
-            <div style="height:100%;border-radius:3px;background:${color};width:${congestion_class ? (congestion_class / 4) * 100 : 0}%"></div>
+            <div style="height:100%;border-radius:3px;background:${color};width:${congestionBarPct(congestion_class)}%"></div>
           </div>
         </div>
       `)
@@ -647,14 +752,14 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
 
         {isLegendOpen && (
           <div id={legendBodyId} className="legend-body">
-            <div className="legend-row"><span className="legend-dot" style={{ background: '#22c55e' }} />Açık</div>
-            <div className="legend-row"><span className="legend-dot" style={{ background: '#a3e635' }} />Akıcı</div>
-            <div className="legend-row"><span className="legend-dot" style={{ background: '#f97316' }} />Yoğun</div>
-            <div className="legend-row"><span className="legend-dot" style={{ background: '#dc2626' }} />Çok Yoğun</div>
-            <div className="legend-row"><span className="legend-dot" style={{ background: '#475569' }} />Veri Yok</div>
+            {[...CONGESTION_CLASSES, NO_DATA].map(c => (
+              <div key={c.label} className="legend-row">
+                <span className="legend-dot" style={{ background: c.color }} />{c.label}
+              </div>
+            ))}
             {updatedAt && (
               <div className="legend-updated">
-                🕐 {updatedAt.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
+                🕐 Canlı {updatedAt.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
               </div>
             )}
             <div className="legend-updated">
@@ -666,9 +771,52 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
     )
   }
 
+  function renderHorizonBar(placement) {
+    if (viewMode !== 'live') return null
+    const wrapperClass = placement === 'drawer'
+      ? 'horizon-bar drawer-control'
+      : 'horizon-bar map-control'
+
+    return (
+      <div className={wrapperClass} role="group" aria-label="Tahmin ufku">
+        {FORECAST_HORIZONS.map(h => (
+          <button
+            key={h.min}
+            type="button"
+            className={`horizon-btn${horizon === h.min ? ' active' : ''}`}
+            aria-pressed={horizon === h.min}
+            onClick={() => setHorizon(h.min)}
+          >
+            {h.label}
+          </button>
+        ))}
+      </div>
+    )
+  }
+
+  function renderForecastStatus() {
+    if (viewMode !== 'live' || horizon === 0) return null
+    if (showForecast) {
+      return (
+        <div className="forecast-status" role="status">
+          <strong>Tahmin: {formatForecastTarget(forecast.targetStart)} için</strong>
+          {' · '}{forecast.version}
+          {' · '}son güncelleme {istanbulClock(forecast.issuedAt)}
+          {' · '}tahminci: {SERVED_LABELS[forecast.served] ?? forecast.served}
+        </div>
+      )
+    }
+    return (
+      <div className="forecast-status fallback" role="status">
+        {forecastError ? `${forecastError} · canlı gösteriliyor` : 'Tahmin yükleniyor… · canlı gösteriliyor'}
+      </div>
+    )
+  }
+
   const mobileDrawerControls = mobileControlsTargetNode
     ? createPortal(
       <div className="mobile-map-controls-panel">
+        {renderHorizonBar('drawer')}
         {renderLayerSwitcher('drawer')}
         {renderLegend('drawer')}
       </div>,
@@ -771,6 +919,8 @@ export default function TrafficMap({ viewMode, predResult, multiPredResult, onVi
 
       {renderLayerSwitcher('map')}
       {renderLegend('map')}
+      {renderHorizonBar('map')}
+      {renderForecastStatus()}
       {mobileDrawerControls}
 
       {(predResult || multiPredResult) && (

@@ -36,6 +36,7 @@ from src.services.monitor_checks import (
     check_job_heartbeat,
     check_predictions,
     check_predictions_degraded,
+    check_redis_evictions,
     check_redis_memory,
     check_restore_drill,
     check_secret_expiry,
@@ -57,6 +58,8 @@ HOUR = timedelta(hours=1)
 B2_ACCESS_KEY = "monitor:b2_access"
 B2_ACCESS_INTERVAL = timedelta(hours=6)
 B2_ACCESS_TIMEOUT_SECONDS = 30
+# TTL'siz: volatile-lru TTL'siz anahtarı atmaz. TTL'li olsaydı tahliye tam bu anahtarı silip artışı gizleyebilirdi.
+EVICTED_KEY = "monitor:redis_evicted_keys"
 
 # o.h: segment_traffic'teki en eski verinin saati. Ondan eski bitmemiş saatlerin DB'de verisi yok
 # (kurtarma bekler); failed/retry yalnız verisi duran saatlerden sayılır; lost hiçbir sayıya girmez.
@@ -456,6 +459,14 @@ async def run_checks(
         results.append(check_redis_memory(used, maxmemory, info.get("maxmemory_policy")))
         status["redis_used_pct"] = round(100 * used / maxmemory, 1) if used and maxmemory else None
 
+    async def redis_evictions() -> None:
+        evicted = (await redis.info("stats")).get("evicted_keys")
+        previous = await redis.get(EVICTED_KEY)
+        results.append(check_redis_evictions(evicted, int(previous) if previous is not None else None))
+        if evicted is not None:
+            await redis.set(EVICTED_KEY, evicted)
+        status["redis_evicted_keys"] = evicted
+
     async def location_data() -> None:
         # Eşlemesiz lokasyonların canlı kaynağı yok (Faz 3b'ye kadar tasarım gereği degraded);
         # alarm yalnız eşlemelilerde, eşlemesizler health durumunda listelenir.
@@ -492,6 +503,7 @@ async def run_checks(
     await guarded("predictions", predictions)
     await guarded("segment_model", segment_model)
     await guarded("redis_memory", redis_memory)
+    await guarded("redis_evictions", redis_evictions)
     await guarded("location_data", location_data)
     await guarded("secrets", secrets)
     await guarded("calendar", calendar)

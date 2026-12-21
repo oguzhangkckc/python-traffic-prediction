@@ -157,6 +157,7 @@ def cmd_train(a) -> None:
         use_weather=bool(a.weather),
         num_threads=a.threads or 0,
         min_day_hours=a.min_day_hours,
+        n_classes=a.n_classes,
     )
     weather_df = load_weather_file(a.weather) if a.weather else None
     store = BinStore(a.store or s.bins_dir)
@@ -272,6 +273,8 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--no-refit", action="store_true")
     sp.add_argument("--min-day-hours", type=int, default=20,
                     help="depoda bundan az saati olan UTC günleri eğitim/profil/backtest dışı")
+    sp.add_argument("--n-classes", type=int, choices=(4, 5), default=4,
+                    help="hız→sınıf eşlemesinin sınıf sayısı (5: TKM'nin 5. sınıfı için 4. eşik)")
     sp.add_argument("--version", default=None)
     sp.set_defaults(fn=cmd_train)
 

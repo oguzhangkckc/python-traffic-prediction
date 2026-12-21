@@ -592,7 +592,8 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
   - `GET /api/v1/segments/forecast/segment/{segment_id}` → `segfc:seg` hash'inden.
   - `GET /api/v1/segments/forecast/metrics?hours=24` → `segment_forecast_metrics`'ten ufuk bazında
     n-ağırlıklı MAE, sınıf doğruluğu, persistence MAE + `meta.backtest`.
-- [ ] 6.5 **Frontend:** haritaya ufuk seçici (Şimdi · +15 dk · +30 dk · +1 sa · +2 sa · +3 sa · +6 sa ·
+- [x] 6.5 **Frontend:** *(Faz 6b; sınıf → renk / etiket tek kaynağı `frontend/src/utils/congestion.js`, sunulan
+      tahminci etikette; sınıf etiketlerinin anlamı kullanıcı kararında, Faz 6b raporu)* haritaya ufuk seçici (Şimdi · +15 dk · +30 dk · +1 sa · +2 sa · +3 sa · +6 sa ·
       +12 sa · +24 sa). Seçilen ufukta segment renkleri `/segments/forecast?horizon=` sınıfından gelir;
       "Tahmin: HH:MM için · model sürümü · son güncelleme" etiketi; tahmin yoksa canlıya düş.
 - [ ] 6.6 **Otomatik aylık yeniden eğitim:** Pi'de worker'ın bellek sınırı tam eğitime yetmez.
@@ -615,6 +616,16 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
         `refresh_segment_profile`'dan uzak olsun.
       - Bin deposu Nisan–Temmuz günleri eklenince trainer bunları kendiliğinden kullanır (< 20 saatli günler
         dışarıda).
+      **TKM 5. sınıfı (Faz 6b notu):**
+      - Hız → sınıf eşikleri booster'dan ayrı, eğitimden sonra oturtulur. 5. sınıf için 4. eşik yeniden eğitim
+        gerektirmez: trainer `train --n-classes 5` ile çağırsın (`TrainConfig.n_classes`; artefakt `thr1..thr4`,
+        `meta.json` → `classes` [1..5], makro-F1 1–5).
+      - Önce Faz 6b raporundaki sınıf etiketi kararı verilmeli (5'in etiketi ve yoğun tanımı ≥ 3 / ≥ 4).
+      - Mevcut artefaktta 4. eşiğin etkisi (Faz 6b raporu): model 15 dk sınıf-5 F1 0 → 0,44, doğruluk
+        %81,8 → %82,1; gerçek hızla üst sınır doğruluk %93,2 → %94,2.
+      - Şampiyon / challenger karşılaştırması aynı sınıf kümesinde yapılmalı. 4 sınıflı şampiyonla 5 sınıflı
+        aday doğruluk ve makro-F1'de doğrudan karşılaştırılamaz; karar MAE'den verilir ya da şampiyonun
+        eşikleri aynı pencerede yeniden oturtulur.
 - [x] 6.7 *(Faz 6a: `tests/integration/test_segment_forecast_integration.py`)* Patch'teki worker kodu Postgres'e karşı henüz çalıştırılmadı: dev'de her job'u en az bir kez
       çalıştır ve sorunları düzelt (özellikle `_AGG_SQL`, `_LivePanelCache`, Redis pipeline boyutu).
 
@@ -634,7 +645,8 @@ tetiklenip champion/challenger kararını vermiş.
       (`SELECT extversion FROM pg_extension WHERE extname='timescaledb'`); yükseltme prosedürünü
       `docs/ops.md`'ye yaz. `redis:7-alpine` de minör sürüme sabitlensin.
 - [x] 7.3 *(Faz 6a'da yapıldı: 512mb + volatile-lru + `redis_memory` warning; heartbeat / alarm / kesici
-      anahtarları da TTL'li, ayrıntı Faz 6a raporunda)* Redis `maxmemory-policy allkeys-lru` → `volatile-lru` (ARQ kuyruk anahtarları
+      anahtarları da TTL'li, ayrıntı Faz 6a raporunda. Faz 6b: `evicted_keys` artarsa `redis_eviction` critical,
+      `redis_memory` %85'te critical)* Redis `maxmemory-policy allkeys-lru` → `volatile-lru` (ARQ kuyruk anahtarları
       atılmasın); tüm cache anahtarlarının TTL'li olduğunu kontrol et.
 - [ ] 7.4 Production açılış kontrolü: `APP_ENV=production` iken `ADMIN_PASSWORD` veya
       `ADMIN_JWT_SECRET` varsayılan değerdeyse `critical` alarm + admin login'i reddet.
@@ -4066,4 +4078,323 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - **B2'ye otomatik yükleme Pi'den:** ilk etkinleştirmede 76 MB yüklenir (yükleme remote'u, B2 indirme kotasını
     tüketmez).
   - **Kritik Redis anahtarları:** yukarıdaki volatile-lru bulgusu, karar verilene kadar açık.
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 6b — Frontend ufuk seçici, TKM sınıf anlamı, Redis tahliye alarmı
+- **Branch / PR:** `faz-6b-frontend` (`main` @ `018da2c`'dan) · 
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/19
+- **Kapsam:**
+  - Plan maddesi 6.5 ve kullanıcının 2026-12-21 Faz 6b talimatındaki 4 madde.
+  - 6.6 (aylık trainer) yok. 7.3'e ek: tahliye alarmı, `redis_memory` %85 critical.
+  - Migration yok, yeni env değişkeni yok.
+- **Yapılanlar:**
+  - **Ufuk seçici (madde 1, plan 6.5):** `frontend/src/components/TrafficMap.jsx`.
+    - Canlı haritanın altında "Şimdi · +15 dk · +30 dk · +1 sa · +2 sa · +3 sa · +6 sa · +12 sa · +24 sa"
+      (`role="group"`, `aria-pressed`). Mobilde menüde 3 sütunlu ızgara.
+    - Seçilen ufkun `GET /segments/forecast?horizon=` yanıtı ufuk seçilince ve 5 dk'da bir alınır (worker 15
+      dk'da bir üretir). Segment rengi ve popup tahmin sınıfından gelir. Popup'ta hedef saat, durum, hız
+      tahmini ve tahminci var.
+    - Bilgi şeridi: "Tahmin: HH:MM için · sürüm · son güncelleme HH:MM · tahminci: model / persistence /
+      profil". Saatler Europe/Istanbul; hedef başka güne düşerse tarih eklenir ("22 Ara 03:45").
+    - Tahmin yoksa canlıya düşer: 404'te "Bu ufukta güncel tahmin yok · canlı gösteriliyor", diğer hatalarda
+      "Tahmin alınamadı · …", yüklenirken "Tahmin yükleniyor… · …".
+    - Yenilemede aynı tur (aynı `issued_at`) gelirse state değişmez; GeoJSON yeniden kurulmaz, açık popup
+      kapanmaz. Tarayıcıda yenileme 3 sn'ye kısaltılarak denendi: popup açıkken 3 yenileme oldu, popup açık
+      kaldı.
+    - "Tahmin Oluştur" (lokasyon tahmini) modunda seçici gizli; o mod değişmedi.
+  - **Tek sınıf → renk / etiket kaynağı:** yeni `frontend/src/utils/congestion.js`.
+    - Canlı harita, tahmin ufukları, lejant, popup'lar ve `ComparisonPage` yalnız buradan okur.
+      `TrafficMap.jsx`'teki `CONGESTION_LABELS` / `congestionColor` / `densityColor` ve `ComparisonPage`'deki
+      kopyalar silindi.
+    - Lokasyon tahminlerinin yoğunluk endeksi (0–1) aynı ölçeğe `densityClass` ile çevrilir. Eşikler eskisiyle
+      aynı: 0,25 / 0,5 / 0,75.
+    - `frontend/src/api.js`: `fetchSegmentForecast(horizonMin)`; hata HTTP `status`'unu taşır.
+  - **Sınıf 5, frontend (madde 3):** `congestion.js` 5'i tanır. Rengi en ağır sınıfınki (#dc2626), etiketi
+    geçici olarak "5". Canlı harita 5'i artık "Veri yok" (gri) göstermiyor (ekran görüntüsü 5).
+  - **Sınıf kümesi, model tarafı (madde 3):**
+    - `fit_class_thresholds(..., n_classes)` 2–5 sınıf için eşik oturtur. `ratio_to_class` eşik sayısından
+      bağımsız; yeni `classes_of(thresholds)`.
+    - `TrainConfig.n_classes` (varsayılan 4), CLI `train --n-classes {4,5}`.
+    - Artefakt `thr1..thrK` yazar. Okurken `thr\d+` kolonları numarasına göre sıralanır; eski artefakt
+      (thr1–3) aynen okunur.
+    - `meta.json` → `classes`: üretilebilen sınıflar. Makro-F1 yalnız bu sınıflar üzerinden hesaplanır:
+      backtest, inference, canlı `segfc:run:*` ve `segment_forecast_metrics`.
+    - `classes` alanı olmayan eski meta'da küme eşik sayısından çıkarılır. `segfc:meta` ve `/meta` de `classes`
+      taşır.
+    - Rapor başlığı "üretilebilen sınıflar 1–K"; K < 5 ise TKM 5. sınıfı notu eklenir.
+    - Yoğun tanımı (≥ 3) ve `jam_*` adları değişmedi: madde 2 kararını bekliyor.
+  - **Redis tahliye alarmı (madde 4):** `monitor_checks.check_redis_evictions`, `monitor_worker` →
+    `redis_evictions`.
+    - Her monitor turunda `INFO stats` → `evicted_keys` okunur; önceki değer `monitor:redis_evicted_keys`'te.
+      Sayaç artmışsa critical "Redis anahtar sildi (eviction)"; mesajda artış ve toplam yazar.
+    - İlk turda ya da sayaç küçülmüşse (Redis yeniden başladı) yalnız taban alınır.
+    - `monitor:redis_evicted_keys` TTL'siz, çünkü `volatile-lru` TTL'siz anahtarı atmaz. TTL'li olsaydı
+      tahliye tam bu anahtarı silip artışı gizleyebilirdi.
+    - `redis_memory`: %70 warning olarak kalır, %85'te critical.
+    - `monitor:status` → `redis_evicted_keys` (yanında `redis_used_pct`).
+  - **Belgeler:**
+    - `docs/ops.md`: alarm tablosunda `redis_memory` / `redis_eviction`, "Redis belleği" bölümü, segment
+      tahmini bölümünde harita, `classes` ve 5. sınıf notları.
+    - `CLAUDE.md`.
+    - Bu plan: 6.5 işaretli, 6.6'ya 5. sınıf notu, 7.3'e ek.
+
+- **TKM sınıf anlamı (madde 2). DUR: etiketler değiştirilmedi, karar kullanıcıda.**
+  - **Veri:**
+    - Bin deposu 2026-11-23 → 12-20 (28 UTC günü), 15 dk'lık bin'ler.
+    - 32.455.742 satır (hız ve sınıf dolu), 14.351 segment.
+    - Serbest akış: segmentin bu penceredeki hızlarının p90'ı (≥ 50 bin'i olan segmentler).
+    - Tek seferlik DuckDB sorgusu, Mac'te.
+  - **Sınıf başına:**
+
+    | Sınıf | Pay | Medyan hız km/s (p10–p90) | Medyan hız / serbest akış (p10–p90) |
+    |---|---|---|---|
+    | 1 | %23,63 | 56 (27–89) | 0,967 (0,866–1,041) |
+    | 2 | %20,97 | 46 (22–91) | 0,889 (0,763–1,019) |
+    | 3 | %49,62 | 24 (15–40) | 0,739 (0,525–0,925) |
+    | 4 | %4,64 | 13 (7–18) | 0,382 (0,222–0,552) |
+    | 5 | %1,14 | 7 (4–19) | 0,182 (0,120–0,267) |
+
+  - **Hız / serbest akış bandına göre (satır %):**
+
+    | Sınıf | < 0,15 | 0,15–0,30 | 0,30–0,60 | ≥ 0,60 |
+    |---|---|---|---|---|
+    | 1 | 0,0 | 0,0 | 0,3 | 99,6 |
+    | 2 | 0,0 | 0,0 | 0,7 | 99,3 |
+    | 3 | 0,0 | 0,3 | 18,6 | 81,1 |
+    | 4 | 0,8 | 26,8 | 67,6 | 4,8 |
+    | 5 | 27,9 | 68,1 | 3,9 | 0,0 |
+
+  - **TR saatine göre sınıf payı (%, satır):**
+
+    | Saat | 1 | 2 | 3 | 4 | 5 | Satır |
+    |---|---|---|---|---|---|---|
+    | 00 | 30,2 | 23,2 | 44,4 | 1,6 | 0,56 | 1.272.596 |
+    | 01 | 32,8 | 23,9 | 41,3 | 1,4 | 0,55 | 1.181.808 |
+    | 02 | 35,6 | 24,5 | 37,8 | 1,4 | 0,67 | 1.066.816 |
+    | 03 | 37,2 | 24,8 | 35,9 | 1,4 | 0,72 | 995.263 |
+    | 04 | 37,8 | 25,2 | 35,1 | 1,2 | 0,69 | 985.338 |
+    | 05 | 33,3 | 24,0 | 40,8 | 1,3 | 0,64 | 1.142.018 |
+    | 06 | 27,4 | 22,5 | 48,0 | 1,6 | 0,54 | 1.341.480 |
+    | 07 | 22,7 | 20,9 | 52,1 | 3,3 | 0,97 | 1.419.168 |
+    | 08 | 20,5 | 18,6 | 52,6 | 6,5 | 1,70 | 1.469.289 |
+    | 09 | 20,5 | 19,5 | 53,2 | 5,6 | 1,30 | 1.470.711 |
+    | 10 | 21,3 | 20,9 | 52,7 | 4,1 | 0,94 | 1.461.174 |
+    | 11 | 21,2 | 21,1 | 52,6 | 4,2 | 0,85 | 1.467.585 |
+    | 12 | 20,8 | 20,8 | 52,7 | 4,8 | 0,88 | 1.472.923 |
+    | 13 | 20,2 | 20,3 | 53,1 | 5,5 | 0,92 | 1.473.799 |
+    | 14 | 18,8 | 19,6 | 53,5 | 6,8 | 1,22 | 1.482.294 |
+    | 15 | 17,8 | 18,7 | 54,2 | 7,8 | 1,50 | 1.488.897 |
+    | 16 | 16,9 | 17,8 | 54,4 | 9,0 | 1,90 | 1.488.667 |
+    | 17 | 17,1 | 17,4 | 53,9 | 9,2 | 2,40 | 1.491.199 |
+    | 18 | 16,4 | 17,3 | 54,2 | 9,5 | 2,64 | 1.483.210 |
+    | 19 | 17,8 | 18,6 | 54,1 | 7,6 | 1,91 | 1.436.856 |
+    | 20 | 21,6 | 21,2 | 51,9 | 4,3 | 1,00 | 1.372.361 |
+    | 21 | 24,4 | 22,3 | 49,8 | 2,9 | 0,70 | 1.332.226 |
+    | 22 | 25,5 | 22,6 | 48,8 | 2,4 | 0,66 | 1.346.028 |
+    | 23 | 27,8 | 23,2 | 46,5 | 1,9 | 0,63 | 1.314.036 |
+
+    Sınıf başına medyan hız saatten neredeyse bağımsız: 3 → 20–31, 4 → 10–13, 5 → 6–7 km/s.
+  - **Gece hali:** her segmentin 03–05 TR'deki en sık sınıfı (≥ 20 bin'i olan segmentler):
+
+    | Gece sınıfı | Segment | Pay | Gece medyan hızı | Serbest akış medyanı |
+    |---|---|---|---|---|
+    | 1 | 4.208 | %31,3 | 50 | 50 |
+    | 2 | 2.434 | %18,1 | 48 | 50 |
+    | **3** | **6.768** | **%50,4** | **27** | **30** |
+    | 4 | 21 | %0,2 | 12 | 26 |
+    | 5 | 8 | %0,1 | 8,8 | 29,1 |
+
+  - **Sınıf 5:**
+    - 14.351 segmentin 10.294'ünde görülüyor.
+    - Satırlarının %43,2'si 07–10 / 17–20 TR saatlerinde (günün %25'i), %76,8'i hafta içi.
+    - En sık görüldüğü segment 17774: bin'lerinin %59,7'si sınıf 5, medyan 5 km/s.
+  - **Şüpheli işaretlerin açıklaması:**
+    - **05:00'te sınıf 3:** bu pencerede satırların %40,8'i (en düşük 04:00'te %35,1). Segmentlerin yarısında
+      sınıf 3 gecenin boş yol halidir: hız serbest akışın %74'ü (medyan), satırların %81'inde oran ≥ 0,6. Yani
+      "yoğun" değil, düşük hızlı ya da sinyalli yollarda olağan akış.
+    - **Backtest'teki %55 yoğun payı:** sınıf 3 + 4 + 5 = 49,6 + 4,6 + 1,1 = %55,4; 6a raporundaki "yoğun payı
+      %55,4" ile birebir. Gerçekten yavaş olan pay (4 + 5) %5,8.
+    - **Sınıf 5 gerçek ve ayrı bir durum:** medyan 7 km/s, oran 0,18. 4'ten (13 km/s, 0,38) belirgin ayrışıyor
+      ve zirve saatlerde yoğunlaşıyor.
+  - **İBB / TKM kaynakları:**
+    1. **İBB'nin canlı trafik haritası (birincil):** https://uym.ibb.gov.tr/yharita6/
+       - Aynı TKM ucunu okur: `tkmservices.ibb.gov.tr/web/api/TrafficData/v4/SegmentData`.
+       - Sayfanın JS paketinde (`assets/js/app.fbfecb71.js`, 2026-12-21'de okundu) segment rengi
+         `line_opt[...][C]` ile seçilir; `C` TKM sınıfıdır.
+       - Renk dizisi: `[dış çizgi, lime, green, orange, red, maroon, …, NODATA (10), TUNNEL, CLOSED]`. `C`
+         yoksa 10. eleman (veri yok) kullanılır.
+       - Lejant metni (aynı paket):
+         `ColorScale:{TXT:{TR:{VeryHeavy:"Çok Yoğun",Heavy:"Yoğun",Moving:"Akıcı",Light:"Açık",FreeFlow:"Serbest",NoData:"Veri Yok",Closed:"Kapalı Yol"}}}`.
+       - Lejant sırası: bordo = VeryHeavy, kırmızı = Heavy, turuncu = Moving, yeşil = Light, açık yeşil =
+         FreeFlow.
+       - Buradan çıkan eşleme: **1 Serbest (#77b791) · 2 Açık (#4d8463) · 3 Akıcı (#f9a346) · 4 Yoğun
+         (#d85050) · 5 Çok Yoğun (#842320)**.
+       - Bu eşleme sıkıştırılmış koddan okundu. İBB'nin sınıf tanımını yazılı olarak veren bir doküman
+         bulunamadı.
+    2. **İBB makalesi (ikincil, eski 5 renkli şema):** "“İBB Yol Gösteren” İLE AKILLI HAREKETLİLİK" (Dilek,
+       Kurt, Öztürk, Erşahin, Özcan),
+       https://uym.ibb.gov.tr/documents/library/%C4%B0BB-Yol-Gosteren-Makale.pdf:
+
+       > "Uygulamada sunulan trafik durumu; bordo, kırmızı, turuncu, yeşil ve siyah olmak üzere 5 farklı renk
+       > ile temsil edilmektedir. Bordo ve kırmızı yoğun trafik durumunu, turuncu akıcı trafiği, yeşil açık
+       > trafiği, siyah ise trafiğe kapalı olan yolları temsil etmektedir."
+
+       - Makalenin Tablo 2'si (hizmet seviyesi, km/s): bordo 1–14, kırmızı 15–29, turuncu 30–59, yeşil 60–100,
+         siyah 0. Makale de turuncuyu "akıcı" sayıyor.
+       - Ancak bu mutlak hız aralıkları bugünkü sınıf alanını açıklamıyor: sınıf 3'ün %61'i, sınıf 1'in %21'i
+         15–29 km/s'de (makaleye göre kırmızı).
+       - Bugünkü sınıf segmente göre (hız / serbest akış) veriliyor; yukarıdaki oran tablosu bunu destekliyor.
+  - **Bugünkü etiketler veriyle tutarlı mı?** Hayır, bir sınıf kaymış.
+    - Bizde 1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun (5 tanımsız). İBB'de 1 Serbest · 2 Açık · 3 Akıcı · 4 Yoğun ·
+      5 Çok Yoğun.
+    - Sonuç: haritada segmentlerin yarısı her saatte, gece de dahil, turuncu "Yoğun" görünüyor.
+    - Yoğun metrikleri (`jam_*`, backtest'in yoğun kırılımı) olağan akışı da sayıyor.
+    - Ekran görüntüsü 3: gece 03:45 için ~38 km/s tahmin edilen segment "Yoğun" yazıyor.
+  - **Öneri (uygulanmadı):**
+    - Etiketler: 1 Serbest · 2 Açık · 3 Akıcı · 4 Yoğun · 5 Çok Yoğun (İBB haritasıyla aynı).
+    - Renkler, iki seçenek:
+      - (a) İBB'nin paleti: #77b791, #4d8463, #f9a346, #d85050, #842320. Kullanıcı İBB haritasında gördüğünün
+        aynısını görür. Seçilirse üç harita stilinde (Akşam / Gündüz / Uydu) kontrast denenmeli.
+      - (b) Bugünkü renkler aynı sınıflarda kalır, 5'e koyu bordo eklenir: 1 #22c55e, 2 #a3e635, 3 #f97316,
+        4 #dc2626, 5 #7f1d1d. Değişiklik yalnız etiketlerde olur.
+    - Yoğun tanımı ≥ 4 (Yoğun + Çok Yoğun): serbest = 1–2, akıcı = 3.
+  - **Onaylanırsa birlikte değişecekler:**
+    - `congestion.js`: canlı harita, tahmin haritası, lejant ve popup'lar buradan okur. `BAR_FULL_CLASS` 4 → 5.
+    - `ComparisonPage`: yoğunluk endeksi 4 dilime çevriliyor. Yeni etiketlerde endeks → sınıf eşlemesi yeniden
+      seçilmeli; bu karar gerektirir.
+    - `PredictionPanel.jsx`: ayrı bir ölçek kullanıyor (0,3 / 0,6 / 0,8; Açık / Orta / Yoğun / Tıkanık), bu
+      PR'da dokunulmadı. Aynı kaynağa bağlanmalı.
+    - `src/segment_forecast/evaluate.py`: rapor metni, serbest / yoğun kırılımı (1–2 / 3–4 → 1–2 / 4–5, 3 ayrı
+      satır olabilir) ve yoğun maskesi ≥ 3 → ≥ 4. `segment_forecast_worker.metrics_row` da aynı.
+    - `segment_forecast_metrics.jam_*` kolonlarının anlamı değişir. Seçenekler:
+      - (i) kolonları yeniden adlandıran bir migration (ör. `heavy_*`);
+      - (ii) adları koruyup kesim tarihini `docs/ops.md`'ye yazmak.
+      Eski satırlar ≥ 3 ile hesaplandı; yenileriyle karşılaştırılamaz.
+    - Artefaktın backtest metrikleri (`meta.json` → `backtest`, `report.md`) ≥ 3 ile hesaplandı; 6c'nin ilk
+      artefaktında yeniden hesaplanır.
+    - `docs/ops.md`, `CLAUDE.md`, bu rapor ve 6a raporundaki yoğun payı notu.
+  - **Karar beklenen sorular:**
+    1. Etiketler.
+    2. Renkler: (a) mı (b) mi?
+    3. Yoğun tanımı ≥ 4 mü?
+    4. `jam_*`: (i) mi (ii) mi?
+    5. ComparisonPage / PredictionPanel ölçeği.
+
+- **Sınıf 5 ve 4. eşik (madde 3):**
+  - Eşikler hız / serbest akış oranı üzerindedir; booster'lardan ayrı tutulur ve eğitimden sonra oturtulur,
+    özellik değildir. Bu yüzden 4. eşik **yeniden eğitim gerektirmez**.
+  - **Mevcut artefakta uygulanabilirlik ölçümü** (artefakt değişmedi):
+    - 4. eşik backtest'in istatistik penceresinde (2026-11-15 → 12-13) her segment için oturtuldu ve 3. eşiğin
+      altında kalacak şekilde kırpıldı.
+    - Test haftasında (12-14 → 12-20) ölçüldü: 139 sn, tepe RSS 1,33 GB.
+    - thr4 medyanı 0,206 (p10 0,155, p90 0,269); thr3 medyanı 0,351.
+
+    | Tahminci | n | Doğruluk, 3 → 4 eşik | Sınıf-4 F1 | Sınıf-5 F1 (precision / recall) | Makro-F1 1–4, 3 → 4 eşik | Makro-F1 1–5, 4 eşik |
+    |---|---|---|---|---|---|---|
+    | Gerçek hız (üst sınır) | 8,04 M | %93,25 → %94,20 | 0,807 → 0,888 | 0 → 0,893 (0,910 / 0,876) | 0,904 → 0,924 | 0,918 |
+    | Persistence 15 dk | 0,98 M | %81,26 → %81,68 | 0,589 → 0,604 | 0 → 0,595 (0,600 / 0,590) | 0,752 → 0,756 | 0,724 |
+    | Persistence 1 sa | 0,93 M | %72,05 → %72,15 | 0,389 → 0,381 | 0 → 0,317 (0,313 / 0,321) | 0,632 → 0,630 | 0,567 |
+    | Model 15 dk* | 1,01 M | %81,78 → %82,07 | 0,560 → 0,572 | 0 → 0,443 (0,800 / 0,307) | 0,748 → 0,752 | 0,690 |
+    | Model 1 sa* | 1,00 M | %78,80 → %78,99 | 0,474 → 0,481 | 0 → 0,323 (0,812 / 0,202) | 0,702 → 0,704 | 0,628 |
+
+    \* Üretim artefaktı tüm veriyle yeniden eğitildi; test haftası eğitimde olduğu için model satırları
+    iyimser.
+
+  - **Yorum:**
+    - Gerçek hızla 4. eşik 5'i iyi ayırıyor (F1 0,89) ve 4'ü de düzeltiyor: 4'ün precision'ı 0,75 → 0,93,
+      çünkü eskiden 5'ler 4'e düşüyordu.
+    - Model 5'i temkinli tahmin ediyor (precision 0,80; recall 0,31 / 0,20): hız tahmini ortalamaya çekildiği
+      için en yavaş uçlar kaçıyor.
+    - Genel doğruluk etkisi küçük: +0,2–0,3 puan.
+    - Makro-F1'in 1–5 kümesinde düşük görünmesi 5. sınıfın zorluğundan; aynı 1–4 kümesinde 4 eşik eşit ya da
+      daha iyi (persistence 1 sa hariç, −0,002).
+  - **Öneri:** mevcut artefakta şimdi uygulanmadı. Gerekçeler:
+    1. 5'in etiketi ve yoğun tanımı madde 2 kararına bağlı.
+    2. Uygulamak yeni bir artefakt sürümü demek: yeni `segments.parquet`, `meta.json` ve yeniden hesaplanmış
+       backtest sınıf metrikleri, ardından Pi'ye kopyalama.
+    3. 6c trainer'ı zaten yeni artefakt üretecek.
+
+    6c'de trainer `train --n-classes 5` ile çağrılır (planda 6.6 notu). Karar 6c'den önce isteniyorsa mevcut
+    artefaktın eşiklerini yeniden oturtan küçük bir CLI komutu eklenebilir; booster'lar aynı kalır.
+  - **Bu PR'daki hazırlık:** `--n-classes 5` sentetik veriyle uçtan uca koştu (154 segment, 40 gün; 295 sn,
+    tepe RSS 931 MB).
+    - Artefakt `thr1..thr4`, `meta.json` → `classes` [1, 2, 3, 4, 5], `SegmentForecaster.classes` 1–5.
+    - Rapor başlığı "üretilebilen sınıflar 1–5".
+    - Sentetik veride 5. sınıf yok; 4. eşik genel varsayılana (0,15) düştü, beklenen davranış.
+
+- **Plandan sapmalar ve nedenleri:**
+  - **ComparisonPage renkleri değişti:** yoğunluk renkleri artık tek kaynaktan geliyor; #84cc16 → #a3e635,
+    #ef4444 → #dc2626 (canlı haritayla aynı). Eşikler ve etiketler aynı kaldı.
+  - **PredictionPanel'e dokunulmadı:** ayrı bir ölçeği var (0,3 / 0,6 / 0,8; Açık / Orta / Yoğun / Tıkanık).
+    Etiket kararıyla birlikte bağlanması daha doğru.
+  - **Sınıf 5'in geçici görünümü:** talimattaki gibi etiket "5", renk en ağır sınıfınki (#dc2626, 4'le aynı).
+    Lejantta iki kırmızı satır var; karar sonrası ayrışacak.
+  - **`n_classes` varsayılanı 4:** mevcut artefakt ve bugünkü etiketlerle uyumlu kalsın diye. 5 yalnız açıkça
+    istenince kullanılır.
+  - **Etikette sunulan tahminci:** plan "model sürümü · son güncelleme" diyordu; talimat gereği tahminci de
+    eklendi (`model` / `persistence` / `profil`).
+  - **Yenileme 5 dk:** worker 15 dk'da bir üretiyor; 5 dk'lık yenileme yeni turu en geç 5 dk gecikmeyle
+    gösterir. Bir istek ~200 KB, gzip'le ~63 KB (6a ölçümü).
+
+- **Testler:**
+  - `pytest tests/unit -q` → **515 passed** (`main`'de 504). Yeniler:
+    - `test_monitor_checks` 6: `redis_memory` %85 sınırı, tahliyenin 5 durumu.
+    - `test_monitor_worker` 1: sayaç artışı → critical → düzelme; taban anahtarı TTL'siz.
+    - `test_segment_forecast_live` 4: 5 sınıflı eşikler 5 üretir; makro-F1 verilen sınıflarda; run'ın sınıf
+      kümesi metriğe geçer; artefakt sınıfları meta'dan ya da eşik kolonlarından gelir. Run blob testine de
+      `classes` eklendi.
+  - `pytest tests/integration -m integration` (dev compose, `REDIS_PORT=6380`) → **36 passed**.
+  - `ruff check --select F,E9,B` değişen 11 .py dosyasında → All checks passed.
+  - Frontend: `npm run lint` → sorun yok (`--max-warnings 0`); `npm run build` → 85 modül, başarılı.
+  - Tarayıcı (Chrome; dev API ve dev Redis'e yayımlanmış gerçek tahmin): konsolda tek hata var, kasıtlı
+    silinen `segfc:h:720` için 404.
+
+- **Kabul kanıtları:** ekran görüntüleri `docs/reports/img/faz6b/` altında.
+  - Ortam: dev DB'deki son canlı anlık görüntü 2026-12-16 15:05 TR. Tahmin 2026-12-21 03:00 TR'de gerçek
+    artefaktla (`v20261221_1122`, 14.246 segment) üretilip dev Redis'e yazıldı.
+  - Canlı ve tahmin farklı günlere ait; prodda ikisi aynı ana denk gelir.
+
+  1. `1_simdi_canli.jpeg`: Şimdi (canlı); lejantta 5 satırı.
+  2. `2_tahmin_1sa.jpeg`: +1 sa, şeritte "Tahmin: 03:45 için · v20261221_1122 · son güncelleme 03:00 ·
+     tahminci: model".
+  3. `3_tahmin_popup.jpeg`: tahmin popup'ı (segment 10841, 03:45, "Yoğun", ~38 km/s, model).
+  4. `4_tahmin_yok_canliya_dusus.jpeg`: `segfc:h:720` silindikten sonra +12 sa. Şeritte "Bu ufukta güncel
+     tahmin yok · canlı gösteriliyor", harita canlı veriyi gösteriyor.
+  5. `5_canli_sinif5_popup.jpeg`: canlı sınıf 5 (segment 1089, ŞİŞLİ, ~5 km/s); durum "5", çubuk dolu.
+  6. `6_mobil_menu_ufuk.jpeg`: 390×844 mobil menüde ufuk ızgarası.
+  7. `7_mobil_tahmin_1sa.jpeg`: mobilde +1 sa ve bilgi şeridi.
+
+- **Canlıya alırken yapılacak tek seferlik işler:** migration ve env değişikliği yok; deploy frontend'i ve
+  worker'ı yeniler.
+  1. Tahliye sayacı (ilk monitor turundan sonra, en geç 5 dk):
+     ```bash
+     docker exec traffic_redis redis-cli INFO stats | grep evicted_keys        # beklenen 0
+     docker exec traffic_redis redis-cli GET monitor:redis_evicted_keys         # INFO'daki değerle aynı
+     docker exec traffic_redis redis-cli TTL monitor:redis_evicted_keys         # -1 (TTL'siz)
+     docker exec traffic_redis redis-cli GET monitor:status | grep -oE '"redis_(used_pct|evicted_keys)": [0-9.]+'
+     ```
+     - İlk turda alarm gelmez, yalnız taban alınır.
+     - `evicted_keys` şimdiden 0'dan büyükse 6a'dan beri tahliye olmuş demektir: `docs/ops.md` "Redis
+       belleği".
+  2. Harita: https://traffic.oguzhangokcekoca.com → alttaki ufuk seçici.
+     ```bash
+     curl -s https://traffic.oguzhangokcekoca.com/api/v1/segments/forecast/meta | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('version'), d.get('classes'), d.get('served'))"
+     ```
+     - +1 sa'te şeritteki sürüm `/meta`'daki `version` ile aynı olmalı.
+     - `classes` deploy'dan sonraki ilk tahmin turunda (≤ 15 dk) görünür: `[1, 2, 3, 4]`.
+     - Segment artefaktı henüz etkin değilse (6a raporu, tek seferlik işler 2. adım) şerit "Bu ufukta güncel
+       tahmin yok · canlı gösteriliyor" der; bu beklenen davranış.
+  3. Sınıf etiketi kararı verilince değişiklik ayrı bir PR'da gelir.
+
+- **Açık kalan riskler:**
+  - **Etiketler yanlış anlam taşıyor:** karar verilene kadar canlı ve tahmin haritası sınıf 3'ü "Yoğun"
+    gösteriyor (6b öncesiyle aynı). Yoğun metrikleri olağan akışı da sayıyor.
+  - **Tahliye alarmı olaydan sonra haber verir:** silinen anahtarı geri getirmez; ilk tahliyeden en geç 5 dk
+    sonra gelir. Alarmın kendi durum anahtarı (`alert:state:redis_eviction`) da TTL'li: tahliye onu silerse
+    alarm yeniden gönderilir (gürültülü olur ama sessiz kalmaz).
+  - **İBB eşlemesi koddan okundu:** İBB harita paketini değiştirirse kaynak satırları değişebilir. Yazılı resmi
+    tanım bulunamadı.
+  - **4. eşik ölçümü iyimser:** model satırları test haftasını eğitimde görmüş üretim artefaktıyla ölçüldü.
+  - **Lokasyon tahmini ölçeği:** "Tahmin Oluştur"daki yoğunluk endeksi → sınıf eşlemesi sezgisel (0,25'lik
+    adımlar); TKM sınıfıyla kalibre değil.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

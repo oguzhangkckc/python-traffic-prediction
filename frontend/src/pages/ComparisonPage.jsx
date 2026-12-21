@@ -1,6 +1,7 @@
 /* eslint-disable react/prop-types */
 import { useState, useEffect, useRef } from 'react'
 import { fetchComparison } from '../api'
+import { densityColor, densityLabel } from '../utils/congestion'
 
 const LOCATION_CODE = 'FSM_AVRUPA'
 const LOCATION_NAME = 'FSM Boğaz Köprüsü – Avrupa Girişi'
@@ -10,20 +11,6 @@ const H = 360
 const PAD = { top: 24, right: 24, bottom: 48, left: 52 }
 const INNER_W = W - PAD.left - PAD.right
 const INNER_H = H - PAD.top - PAD.bottom
-
-function densityLabel(d) {
-  if (d < 0.25) return 'Açık'
-  if (d < 0.5)  return 'Akıcı'
-  if (d < 0.75) return 'Yoğun'
-  return 'Çok Yoğun'
-}
-
-function densityColor(d) {
-  if (d < 0.25) return '#22c55e'
-  if (d < 0.5)  return '#84cc16'
-  if (d < 0.75) return '#f97316'
-  return '#ef4444'
-}
 
 function toPoints(data, minT, maxT) {
   if (!data.length) return ''

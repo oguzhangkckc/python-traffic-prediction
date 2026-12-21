@@ -414,6 +414,81 @@ html, body, #root {
   color: var(--text-subtle);
 }
 
+/* ── Tahmin ufku ─────────────────────────────────────────────────────────────── */
+.horizon-bar {
+  position: absolute;
+  bottom: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  display: flex;
+  gap: 4px;
+  max-width: calc(100% - 32px);
+  overflow-x: auto;
+  scrollbar-width: none;
+  background: var(--control-bg);
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  padding: 5px;
+}
+.horizon-bar::-webkit-scrollbar { display: none; }
+
+.horizon-btn {
+  flex: 0 0 auto;
+  padding: 6px 11px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: all .15s;
+}
+.horizon-btn:hover { background: var(--control-hover); color: var(--text-body); }
+.horizon-btn.active { background: #3b82f6; color: #fff; }
+
+.horizon-bar.drawer-control {
+  position: static;
+  transform: none;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 6px;
+}
+.horizon-bar.drawer-control .horizon-btn {
+  width: 100%;
+  padding: 8px 6px;
+  font-size: 0.72rem;
+  text-align: center;
+}
+
+.forecast-status {
+  position: absolute;
+  bottom: 134px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  max-width: calc(100% - 32px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--control-bg);
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--surface-border);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 0.78rem;
+  color: var(--text-body);
+}
+.forecast-status strong { color: #60a5fa; font-weight: 600; }
+.forecast-status.fallback { color: #f59e0b; border-color: #f59e0b66; }
+
 @media (max-width: 820px) {
   .header {
     align-items: center;
@@ -451,6 +526,14 @@ html, body, #root {
 
   .map-control {
     display: none;
+  }
+
+  /* Ufuk seçici mobilde menüde; durum çipi tahmin butonunun üstüne iner */
+  .forecast-status {
+    bottom: 84px;
+    white-space: normal;
+    text-align: center;
+    border-radius: 12px;
   }
 
   .layer-switcher {

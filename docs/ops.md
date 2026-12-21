@@ -117,7 +117,8 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `forecast_mae:<KOD>` | warning | Lokasyonun son 7 günlük canlı tahmin MAE'si (1/6/24 sa'ten biri) önceki 4 haftanınkinden %25 kötü (en az 72 / 168 eşleşen saat). Eşleme (`location_mapping:*`, `location_swap:*`), veri kaynağı ve son terfi edilen sürüm (`rollback_model --list`). Aşağıdaki "Lokasyon modelleri" |
 | `segfc_model` | warning | "Segment tahmin modeli yok": `SEGFC_ARTIFACTS_DIR/LATEST` yok ya da gösterdiği sürümün `meta.json`'u yok; segment tahmin job'ları sessizce atlıyor. Artefaktı kopyalayıp `activate` edin. Aşağıdaki "Segment tahmini" |
 | `segfc_backup` | warning | "Segment modeli B2'ye yedeklenemedi": etkin sürümün manifest'i tutmuyor ya da yüklenen dosyaların boyutu / B2 SHA-1'i tutmuyor. Yedek 6 saat sonra yeniden denenir; ilk başarılı yedekte düzelir. Aşağıdaki "Segment tahmini" |
-| `redis_memory` | warning | Redis `used_memory` > `maxmemory`'nin %70'i. `volatile-lru` yalnız TTL'li anahtarları atar; heartbeat, alarm durumu, kesici ve backfill işaretleri de TTL'li olduğundan dolmadan bakın. Aşağıdaki "Redis belleği" |
+| `redis_memory` | warning (%70) / critical (%85) | Redis `used_memory` > `maxmemory`'nin %70'i (warning) ya da %85'i (critical). `volatile-lru` yalnız TTL'li anahtarları atar; heartbeat, alarm durumu, kesici ve backfill işaretleri de TTL'li olduğundan dolmadan bakın. Aşağıdaki "Redis belleği" |
+| `redis_eviction` | critical | "Redis anahtar sildi (eviction)": `INFO stats` → `evicted_keys` önceki monitor turundan büyük. Atılan anahtar heartbeat, alarm durumu ya da B2 indirme kesicisi olabilir: o turdaki `job_stale` alarmları yanlış olabilir, kapatılmış B2 indirme yolu süresi dolmadan yeniden açılmış olabilir. Sayaç artmayı bırakınca bir sonraki turda (5 dk) düzelir. Aşağıdaki "Redis belleği" |
 
 Tek seferlik olaylar (durum tutulmaz; tekrar ve "Düzeldi" mesajı yok):
 - `B2 indirme yolu 24 saat kapatıldı` (warning): arka arkaya 2 rclone hatası (listeleme ya da indirme; ağ ya
@@ -760,8 +761,8 @@ ve dini bayram arifelerinde Pazar sayılır (28 Ekim hariç; lokasyon modelleriy
 **API** (`/api/v1/segments/forecast`):
 - `?horizon=60` → o ufkun tüm segmentleri `[[segment_id, hız km/s, sınıf], ...]` (ham JSON, ~200 KB, gzip ~63 KB).
   Desteklenmeyen ufukta 422, tahmin yoksa 404.
-- `/meta`: sürüm, `issued_at`, `origin_bin_start`, ufuk başına sunulan tahminci, backtest MAE / sınıf metrikleri,
-  son bin kapsaması, panel / tahmin süreleri.
+- `/meta`: sürüm, `issued_at`, `origin_bin_start`, ufuk başına sunulan tahminci, üretilebilen sınıflar
+  (`classes`), backtest MAE / sınıf metrikleri, son bin kapsaması, panel / tahmin süreleri.
 - `/segment/{id}`: tek segmentin 8 ufku (hedef bin başlangıcıyla).
 - `/metrics?hours=24`: son N saatin canlı doğruluğu (ufuk başına n-ağırlıklı MAE, sınıf doğruluğu, makro-F1,
   persistence MAE, yoğun dilim MAE'si) ve `backtest`.
@@ -827,8 +828,18 @@ FROM segment_forecast_metrics WHERE target_bin > now() - interval '24 hours' GRO
   `job_stale:aggregate_segment_bins` alarmlarına bakın.
 - Tahmin turu atlanıyorsa (`önceki tur sürüyor`): bir tur 15 dk'yı aşmış demektir. `panel_seconds` ve
   `predict_seconds` `/meta`'da görünür.
-- TKM 1–4 dışında nadiren 5. sınıf da döndürür (%1,3, ortalama 9 km/s). Model en çok 4 tahmin eder; 5 yoğun
-  kümesinde sayılır.
+- TKM 5 sınıf döndürür (2026-11-23 → 12-20 bin deposunda 5. sınıf %1,1, medyan 7 km/s). Mevcut artefakt 3
+  eşikle yalnız 1–4 üretir. Artefaktın `meta.json` → `classes` alanı (ve `/meta` → `classes`) üretilebilen
+  sınıfları yazar; makro-F1 yalnız bunlar üzerinden hesaplanır. `classes` alanı olmayan eski artefaktta küme
+  eşik sayısından çıkarılır. 5. sınıf için 4. eşik booster'ları yeniden eğitmeyi gerektirmez:
+  `cli train --n-classes 5` (Faz 6c trainer'ı, sınıf etiketi kararından sonra). Canlı metriklerde 5, yoğun
+  (≥ 3) kümesinde sayılır.
+
+**Harita (frontend).** Canlı haritanın altındaki ufuk seçici: "Şimdi" (canlı) + 8 ufuk. Seçilen ufkun
+`/segments/forecast?horizon=` yanıtı 5 dk'da bir yenilenir. Bilgi şeridi "Tahmin: HH:MM için · sürüm · son
+güncelleme · tahminci" gösterir. Ufukta tahmin yoksa (404: Redis kopyası 1 saatten eski) ya da istek hata verirse
+harita canlı veriyi gösterir, şerit "… · canlı gösteriliyor" der. Sınıf → renk / etiket eşlemesinin tek kaynağı
+`frontend/src/utils/congestion.js`: canlı harita, tahmin ufukları ve karşılaştırma sayfası buradan okur.
 
 ### Redis belleği
 
@@ -838,11 +849,22 @@ FROM segment_forecast_metrics WHERE target_bin > now() - interval '24 hours' GRO
   bunlarla dolarsa yazmalar reddedilir.
 - Heartbeat (30 gün), alarm durumu (7 gün), B2 indirme kesicisi ve backfill işaretleri de TTL'li. Bunlar da LRU
   adayıdır, asıl koruma pay bırakmaktır: segfc ~36 MB, tahmin önbelleği 5 dk TTL'li.
-- monitor `used_memory` %70'i geçince `redis_memory` warning'i verir; `monitor:status` → `redis_used_pct`.
+- monitor `used_memory` %70'i geçince `redis_memory` warning'i, %85'i geçince critical verir;
+  `monitor:status` → `redis_used_pct`.
+- Tahliyenin tek güvenilir işareti `INFO stats` → `evicted_keys` sayacıdır: atılan anahtar heartbeat ya da alarm
+  durumunun kendisi olabileceği için onların yokluğundan anlaşılmaz. monitor her turda sayacı
+  `monitor:redis_evicted_keys`'e yazar (TTL'siz, yani `volatile-lru` onu atamaz); sayaç artmışsa `redis_eviction`
+  critical. `monitor:status` → `redis_evicted_keys`. Redis yeniden başlayınca sayaç sıfırlanır, monitor yeni
+  değeri taban alır.
+- `redis_eviction` gelince: `--bigkeys` ve `segfc:*` boyutlarına bakın (aşağıda). Kesicinin (`b2dl:*`) ve
+  heartbeat'lerin (`job:last_ok:*`) yerinde olup olmadığını kontrol edin. Bir sonraki job turu heartbeat'i yeniden
+  yazar.
 
 ```bash
 docker exec traffic_redis redis-cli CONFIG GET maxmemory-policy          # volatile-lru
 docker exec traffic_redis redis-cli INFO memory | grep -E "used_memory_human|maxmemory_human"
+docker exec traffic_redis redis-cli INFO stats | grep evicted_keys       # artmamalı
+docker exec traffic_redis redis-cli GET monitor:redis_evicted_keys       # monitor'ün son gördüğü değer
 docker exec traffic_redis redis-cli --bigkeys
 docker exec traffic_redis sh -c 'redis-cli --scan --pattern "segfc:*" | while read k; do echo "$k $(redis-cli MEMORY USAGE "$k") $(redis-cli TTL "$k")"; done'
 ```

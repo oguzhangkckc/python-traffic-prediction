@@ -32,7 +32,8 @@ from src.segment_forecast.calendar import (
 logger = logging.getLogger(__name__)
 
 RATIO_MAX = 1.6
-DEFAULT_THRESHOLDS = np.array([0.70, 0.50, 0.30], dtype=np.float32)
+DEFAULT_THRESHOLDS = np.array([0.70, 0.50, 0.30, 0.15], dtype=np.float32)
+MAX_CLASSES = len(DEFAULT_THRESHOLDS) + 1
 _DOW_TO_DAYTYPE = np.array([0, 0, 0, 0, 0, DAYTYPE_SATURDAY, DAYTYPE_SUNDAY], dtype=np.int8)
 
 
@@ -76,8 +77,12 @@ def fit_class_thresholds(
     max_samples: int = 4000,
     min_valid: int = 40,
     seed: int = 0,
+    n_classes: int = 4,
 ) -> np.ndarray:
-    """Segment başına oran eşikleri (S, 3): sınıf>k  ⇔  oran < θk  (k=1,2,3)."""
+    """Segment başına oran eşikleri (S, n_classes − 1): sınıf>k  ⇔  oran < θk  (k=1..n_classes−1)."""
+    if not 2 <= n_classes <= MAX_CLASSES:
+        raise ValueError(f"n_classes 2..{MAX_CLASSES} olmalı: {n_classes}")
+    K = n_classes - 1
     S, T = ratio.shape
     rng = np.random.default_rng(seed)
     cols = np.sort(rng.choice(T, size=min(max_samples, T), replace=False)) if T else np.array([], int)
@@ -91,8 +96,8 @@ def fit_class_thresholds(
     vs = np.take_along_axis(valid, order, axis=1)
     nvalid = vs.sum(axis=1)
 
-    thr = np.full((S, 3), np.nan, dtype=np.float32)
-    for k in (1, 2, 3):
+    thr = np.full((S, K), np.nan, dtype=np.float32)
+    for k in range(1, K + 1):
         y = (cs > k) & vs
         n0 = (~(cs > k)) & vs
         cy = np.concatenate([np.zeros((S, 1), np.int32), np.cumsum(y, axis=1)], axis=1)
@@ -110,22 +115,27 @@ def fit_class_thresholds(
         hi = rs[rows, best[rows]]
         thr[rows, k - 1] = 0.5 * (lo + hi)
 
-    glob = DEFAULT_THRESHOLDS.copy()
-    for k in range(3):
+    glob = DEFAULT_THRESHOLDS[:K].copy()
+    for k in range(K):
         col = thr[:, k]
         fin = np.isfinite(col)
         if fin.sum() >= 5:
             glob[k] = float(np.median(col[fin]))
     thr = np.where(np.isfinite(thr), thr, glob[None, :])
-    thr[:, 1] = np.minimum(thr[:, 1], thr[:, 0])
-    thr[:, 2] = np.minimum(thr[:, 2], thr[:, 1])
+    for k in range(1, K):
+        thr[:, k] = np.minimum(thr[:, k], thr[:, k - 1])
     return thr.astype(np.float32)
 
 
 def ratio_to_class(ratio: np.ndarray, thr: np.ndarray) -> np.ndarray:
-    """ratio (n,) ve thr (n, 3) → sınıf (n,) int8 (1..4). NaN → 0."""
-    cls = 1 + (ratio < thr[:, 0]).astype(np.int8) + (ratio < thr[:, 1]) + (ratio < thr[:, 2])
+    """ratio (n,) ve thr (n, K) → sınıf (n,) int8 (1..K+1). NaN → 0."""
+    cls = 1 + (ratio[:, None] < thr).sum(axis=1)
     return np.where(np.isfinite(ratio), cls, 0).astype(np.int8)
+
+
+def classes_of(thresholds: np.ndarray) -> tuple[int, ...]:
+    """Eşiklerin üretebildiği sınıflar: K eşik → 1..K+1."""
+    return tuple(range(1, thresholds.shape[1] + 2))
 
 
 # ── Profiller ─────────────────────────────────────────────────────────────────
