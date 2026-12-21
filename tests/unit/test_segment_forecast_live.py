@@ -85,11 +85,12 @@ def test_peak_mask_is_weekday_only_when_dow_given():
     assert peak_mask(slots, BM, dow).tolist() == [True, False, False, True, False]
 
 
-def test_evaluate_horizon_free_flow_jam_and_peak_slices():
-    true = np.array([60.0, 50.0, 20.0, 10.0])
-    true_cls = np.array([1, 2, 3, 4])
-    pred = {"model": np.array([58.0, 50.0, 25.0, 13.0]), "persistence": np.array([60.0, 40.0, 30.0, 10.0])}
-    pred_cls = {"model": np.array([1, 2, 3, 3]), "persistence": np.array([1, 2, 2, 4])}
+def test_evaluate_horizon_jam_is_class_4_and_5_and_peak_slices():
+    # 3 (Akıcı) yoğun değil; 4 (Yoğun) ve 5 (Çok Yoğun) yoğun
+    true = np.array([60.0, 50.0, 20.0, 8.0])
+    true_cls = np.array([1, 3, 4, 5])
+    pred = {"model": np.array([58.0, 50.0, 25.0, 11.0]), "persistence": np.array([60.0, 40.0, 30.0, 8.0])}
+    pred_cls = {"model": np.array([1, 3, 3, 4]), "persistence": np.array([1, 2, 3, 5])}
     slots = np.array([8 * 4, 12 * 4, 8 * 4, 18 * 4])
     out = evaluate_horizon(pred, pred_cls, true, true_cls, slots, np.arange(4), BM, dow_t=np.array([0, 0, 6, 1]))
     m = out["model"]
@@ -98,6 +99,8 @@ def test_evaluate_horizon_free_flow_jam_and_peak_slices():
     assert m["peak_mae_kmh"] == pytest.approx(2.5)  # satır 0 (Pzt 08) + satır 3 (Sal 18); Pazar 08 hariç
     assert out["persistence"]["jam_mae_kmh"] == pytest.approx(5.0)
     assert m["skill_vs_best_baseline"] == pytest.approx(1 - 2.5 / 5.0)
+    assert m["jam_share_true"] == pytest.approx(0.5)
+    assert (m["jam_precision"], m["jam_recall"]) == (pytest.approx(1.0), pytest.approx(0.5))
 
 
 def test_report_has_required_sections_and_serving_column():
@@ -112,13 +115,17 @@ def test_report_has_required_sections_and_serving_column():
         "val_start": "2026-12-07T00:00:00+00:00", "test_start": "2026-12-14T00:00:00+00:00",
         "train_days": 22, "train_origin_days": 13, "min_history_days": 8, "n_segments": 13534,
         "excluded_days": [{"day": "2026-11-14", "hours": 13}], "min_day_hours": 20, "train_seconds": 1500,
-        "peak_rss_mb": 6100, "bin_minutes": 15, "serving": select_serving(metrics),
+        "peak_rss_mb": 6100, "bin_minutes": 15, "serving": select_serving(metrics), "jam_min_class": 4,
     }
     md = format_report(metrics, meta)
     for needle in ("Ufuk bazında MAE", "Sınıf doğruluğu ve makro-F1", "Yoğun saatler (hafta içi 07–10 ve 17–20, TR)",
-                   "Serbest akış (gerçek sınıf 1–2) ve yoğun (gerçek sınıf 3–4)", "2026-11-14 (13 saat)",
-                   "22 gün", "13534 segment", "25.0 dk", "6100 MB", "2026-12-14 → 2026-12-20"):
+                   "Yoğun olmayan (gerçek sınıf 1–3) ve yoğun (gerçek sınıf 4–5)", "2026-11-14 (13 saat)",
+                   "22 gün", "13534 segment", "25.0 dk", "6100 MB", "2026-12-14 → 2026-12-20",
+                   "1 Serbest · 2 Açık · 3 Akıcı · 4 Yoğun · 5 Çok Yoğun"):
         assert needle in md, needle
+    # jam_min_class'ı olmayan eski artefakt meta'sı ≥ 3 tanımıyla hesaplandı; başlık onu söylemeli
+    old = format_report(metrics, {k: v for k, v in meta.items() if k != "jam_min_class"})
+    assert "Yoğun olmayan (gerçek sınıf 1–2) ve yoğun (gerçek sınıf 3–5)" in old
     assert "| 15 dk | 2.80 | 3.00 | 3.80 | %6.7 | model |" in md
     assert "| 15 dk | 3.80 | 4.00 | 4.80 | 1.200 |" in md
     assert "%10.0 |" in md  # yoğun payı 100 / 1000
@@ -271,8 +278,8 @@ def test_metrics_row_aggregates_hour_with_jam_and_persistence():
     row = sfw.metrics_row(j, pj)
     assert row["n"] == 3 and row["mae"] == pytest.approx(8 / 3, abs=1e-4)
     assert row["acc"] == pytest.approx(2 / 3, abs=1e-4)
-    assert row["jn"] == 2 and row["jmae"] == pytest.approx(3.0)
-    assert row["pmae"] == pytest.approx(17 / 3, abs=1e-4) and row["pjmae"] == pytest.approx(7.0)
+    assert row["jn"] == 1 and row["jmae"] == pytest.approx(2.0)  # yalnız sınıf 4; 3 (Akıcı) yoğun değil
+    assert row["pmae"] == pytest.approx(17 / 3, abs=1e-4) and row["pjmae"] == pytest.approx(0.0)
     assert sfw.metrics_row(j, pd.DataFrame())["pmae"] is None
 
 
@@ -522,6 +529,7 @@ def test_metrics_endpoint_weighted_rows_and_backtest(api, fake_redis):
     assert h["horizon_min"] == 60 and h["n"] == 250_000 and h["skill_vs_persistence"] == pytest.approx(0.3)
     assert h["class_acc"] == 0.7712 and h["served"] == ["model"] and h["model_versions"] == ["v1"]
     assert body["backtest"] == META["backtest"] and body["version"] == "v1" and body["hours"] == 48
+    assert body["jam_min_class"] == 4
     since = api.state.seen[0]["since"]
     assert timedelta(hours=47.9) < datetime.now(UTC) - since < timedelta(hours=48.1)
     assert api.get("/api/v1/segments/forecast/metrics?hours=0").status_code == 422

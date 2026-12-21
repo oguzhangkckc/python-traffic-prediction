@@ -27,7 +27,7 @@ src/
                             #   eğitimle aynı); is_half_day / is_ramadan / day_info. Saf fonksiyonlar
                             #   DB'ye gitmez — async refresh_calendar_overrides() cache'i doldurur
     repositories/
-      traffic_repository.py
+      traffic_repository.py  # + get_free_flow_speeds (28 gün tkm_segment saatlik hızın p90'ı → /locations free_flow_kmh)
       weather_repository.py
       prediction_repository.py
       segment_repository.py  # segment_traffic + tunnel_segments bulk insert/upsert
@@ -130,6 +130,8 @@ src/
                      # Sınıf eşikleri (hız / serbest akış oranı) booster'dan ayrı, eğitimden sonra oturtulur:
                      #  K eşik → 1..K+1 sınıf; meta.json "classes" üretilebilen sınıflar, makro-F1 yalnız onlarda.
                      #  Mevcut artefakt 3 eşik (1–4); TKM 5'i için train --n-classes 5 (yeniden eğitim gerekmez)
+                     # Yoğun (jam_*) = gerçek sınıf ≥ evaluate.JAM_MIN_CLASS = 4 (2026-12-21'e kadar ≥ 3; kolon adları
+                     #  aynı, migration yok, docs/ops.md); meta.json jam_min_class, yoksa format_report ≥ 3 yazar
                      # ingest.aggregate_files: saat dosyası başına bir DuckDB sorgusu, Arrow'da birleşir (tam gün tek
                      #  sorguda Pi'de OOM veriyordu); threads ≤ 2, preserve_insertion_order=false, taşma spill_dir'e
   infrastructure/   # Infrastructure concerns
@@ -292,6 +294,8 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - `GET /api/v1/predictions/{location_code}` - Get predictions (all horizons; her tahminde `degraded: bool`)
 - `GET /api/v1/predictions/{location_code}/{horizon}h` - Specific horizon
 - `GET /api/v1/traffic/{location_code}` - Traffic measurements
+- `GET /api/v1/locations[/{code}]` — lokasyonlar + segment eşlemesi + `free_flow_kmh` (son 28 günün saatlik ölçülmüş
+  hızının p90'ı, < 50 saatte null)
 - `GET/POST /api/v1/admin/calendar-overrides`, `DELETE /api/v1/admin/calendar-overrides/{YYYY-MM-DD}` —
   elle takvim istisnaları (admin JWT; kind = holiday | half_day | workday). Yazma sonrası API
   cache'i anında, worker cache'i saatlik yenilenir. Admin panelinde "Ayarlar → Takvim istisnaları"
@@ -299,7 +303,10 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   `/segments/forecast/meta` (sürüm, sunulan tahminci, backtest), `/segments/forecast/segment/{id}`,
   `/segments/forecast/metrics?hours=24` (segment_forecast_metrics n-ağırlıklı + backtest)
 - Frontend: canlı haritada ufuk seçici (Şimdi + 8 ufuk; tahmin yoksa canlıya düşer). TKM sınıfı → renk / etiket
-  eşlemesinin tek kaynağı `frontend/src/utils/congestion.js` (canlı harita, tahmin ufukları, ComparisonPage)
+  eşlemesinin tek kaynağı `frontend/src/utils/congestion.js` (canlı harita, tahmin ufukları, lokasyon tahminleri,
+  PredictionPanel, ComparisonPage): 1 Serbest · 2 Açık · 3 Akıcı · 4 Yoğun · 5 Çok Yoğun, İBB canlı haritasının
+  paleti; etiketler sınıf renginde çip, koyu/uydu katmanında 5'e açık kontur (segment-casing pane). Lokasyon tahmini: hız ((1 − density) × 120) / free_flow_kmh → RATIO_BOUNDS (0,96 / 0,84 / 0,365 / 0,20,
+  bin deposundan); free_flow_kmh yoksa eski yoğunluk eşikleri (0,25 / 0,5 / 0,75 → 1–4)
 
 ## Configuration
 - `.env` file (see `.env.example` — otonom plan ile eklenen değişkenler orada açıklamalı)
@@ -423,6 +430,9 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - [x] Faz 6b — frontend ufuk seçici + tek sınıf→renk/etiket kaynağı (congestion.js), TKM sınıf anlamı raporu
       (etiket değişikliği kullanıcı kararında), sınıf kümesi meta'da (classes, --n-classes), monitor redis_eviction
       + redis_memory %85 critical
+- [x] Faz 6b2 — sınıf etiketleri ve paleti İBB canlı haritasının eşlemesi (congestion.js tek kaynak, popup çubuğu
+      sınıf / 5), yoğun = sınıf ≥ 4 (backtest raporu, canlı jam_*, /metrics jam_min_class), lokasyon tahminleri 5 sınıf
+      (free_flow_kmh + bin deposundan oran sınırları), PredictionPanel aynı kaynağa bağlı
 - [ ] Faz 6c (aylık trainer), Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
 
 ## STATUS: Future

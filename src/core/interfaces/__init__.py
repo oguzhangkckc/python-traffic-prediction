@@ -62,6 +62,13 @@ class ITrafficRepository(ABC):
         """En son ölçümü getir."""
         ...
 
+    @abstractmethod
+    async def get_free_flow_speeds(
+        self, since: datetime, quantile: float = 0.9, min_hours: int = 50
+    ) -> dict[int, float]:
+        """Lokasyon id → since'ten beri saatlik ölçülmüş hızın quantile'ı (en az min_hours saatli olanlar)."""
+        ...
+
 
 class IWeatherRepository(ABC):
     """Hava durumu verisi için repository sözleşmesi."""

@@ -6,12 +6,12 @@ Her ufuk için test döneminde (eğitimde hiç görülmemiş son N gün) şu tah
     persistence  : "şu an nasılsa öyle kalır" (son geçerli değer; yoksa profil)
     profile      : tarihsel haftalık profil ("bu saatte genelde böyle"; resmi tatil ve arife Pazar)
 
-Metrikler (hız km/h ve TKM sınıfı 1-4 üzerinden):
-    mae_kmh, rmse_kmh, mape (≥ 5 km/h hedeflerde), class_acc (birebir sınıf), macro_f1 (sınıf F1'lerinin
-    ortalaması), class_within1 (±1 sınıf), jam_precision/recall/f1 (sınıf ≥ 3 = "yoğun/çok yoğun"),
+Metrikler (hız km/h ve TKM sınıfı üzerinden; 1 Serbest · 2 Açık · 3 Akıcı · 4 Yoğun · 5 Çok Yoğun):
+    mae_kmh, rmse_kmh, mape (≥ 5 km/h hedeflerde), class_acc (birebir sınıf), macro_f1 (üretilebilen sınıfların
+    F1 ortalaması), class_within1 (±1 sınıf), jam_precision/recall/f1 (sınıf ≥ JAM_MIN_CLASS = "yoğun"),
     skill_vs_best_baseline = 1 − MAE_model / min(MAE_persistence, MAE_profile)
-Kırılımlar: yoğun saat (hafta içi 07–10 ve 17–20 yerel), serbest akış (gerçek sınıf 1–2) ve yoğun
-(gerçek sınıf 3–4). Genel MAE serbest akışın ağırlığıyla iyi görünür; yoğun dilim ayrıca raporlanır.
+Kırılımlar: yoğun saat (hafta içi 07–10 ve 17–20 yerel), yoğun olmayan (gerçek sınıf 1–3) ve yoğun
+(gerçek sınıf 4–5). Genel MAE yoğun olmayan dilimin ağırlığıyla iyi görünür; yoğun dilim ayrıca raporlanır.
 
 Sunum: her ufukta model, en iyi baseline'dan MAE'de en az SERVE_MIN_GAIN iyi değilse baseline sunulur.
 """
@@ -26,6 +26,9 @@ PREDICTORS = ("model", "persistence", "profile")
 BASELINES = ("persistence", "profile")
 SERVE_MIN_GAIN = 0.02
 CLASSES = (1, 2, 3, 4)
+# Yoğun = TKM 4 Yoğun + 5 Çok Yoğun (İBB canlı haritasının eşlemesi, Faz 6b raporu). 2026-12-21'e kadar ≥ 3'tü:
+# jam_min_class'ı olmayan eski artefakt meta'sı ve o tarihten önceki segment_forecast_metrics satırları ≥ 3'le.
+JAM_MIN_CLASS = 4
 SLICES = ("peak", "free", "jam")
 
 
@@ -53,7 +56,7 @@ def regression_metrics(pred_kmh: np.ndarray, true_kmh: np.ndarray) -> dict:
 def macro_f1(p: np.ndarray, t: np.ndarray, classes: tuple[int, ...] = CLASSES) -> float | None:
     """Modelin üretebildiği sınıflardan (eşik sayısı + 1; eski artefaktlarda 1–4) gerçekte ya da tahminde
     görülenlerin F1 ortalaması. Üretilemeyen sınıf (ör. 4 sınıflı artefaktta TKM'nin 5'i) ortalamaya girmez;
-    doğrulukta yanlış, yoğun (≥ 3) kırılımında yoğun sayılır."""
+    doğrulukta yanlış, yoğun (≥ JAM_MIN_CLASS) kırılımında yoğun sayılır."""
     f1s = []
     for c in classes:
         pc_, tc_ = p == c, t == c
@@ -68,7 +71,7 @@ def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray, classes: tuple[int
     p, t = pred_cls[ok].astype(int), true_cls[ok].astype(int)
     if len(t) == 0:
         return {"n_cls": 0}
-    pj, tj = p >= 3, t >= 3
+    pj, tj = p >= JAM_MIN_CLASS, t >= JAM_MIN_CLASS
     tp = int((pj & tj).sum())
     prec = tp / max(int(pj.sum()), 1)
     rec = tp / max(int(tj.sum()), 1)
@@ -111,8 +114,8 @@ def evaluate_horizon(
     out: dict = {}
     masks = {
         "peak": peak_mask(slot_t, bin_minutes, dow_t),
-        "free": (true_cls == 1) | (true_cls == 2),
-        "jam": true_cls >= 3,
+        "free": (true_cls > 0) & (true_cls < JAM_MIN_CLASS),
+        "jam": true_cls >= JAM_MIN_CLASS,
     }
     for name in pred:
         m = regression_metrics(pred[name], true_kmh)
@@ -182,6 +185,7 @@ def format_report(metrics: dict, meta: dict) -> str:
     serving = meta.get("serving") or {}
     min_gain = meta.get("serve_min_gain", SERVE_MIN_GAIN)
     classes = [int(c) for c in meta.get("classes") or CLASSES]
+    jam_min = int(meta.get("jam_min_class") or 3)
     lines = [
         "# Segment Trafik Tahmini — Backtest Raporu",
         "",
@@ -256,9 +260,9 @@ def format_report(metrics: dict, meta: dict) -> str:
         )
     lines += [
         "",
-        "## Serbest akış (gerçek sınıf 1–2) ve yoğun (gerçek sınıf 3–4) — MAE km/s",
+        f"## Yoğun olmayan (gerçek sınıf 1–{jam_min - 1}) ve yoğun (gerçek sınıf {jam_min}–5) — MAE km/s",
         "",
-        "| Ufuk | Serbest model | Serbest persistence | Serbest profil "
+        "| Ufuk | Yoğun olmayan model | Yoğun olmayan persistence | Yoğun olmayan profil "
         "| Yoğun model | Yoğun persistence | Yoğun profil | Yoğun payı |",
         "|---|---|---|---|---|---|---|---|",
     ]
@@ -276,7 +280,8 @@ def format_report(metrics: dict, meta: dict) -> str:
         "",
         "MAE: ortalama mutlak hata (km/s, 15 dk'lık medyan hız). Persistence: origin bin'inin hızı (yoksa son "
         "1 saatteki son değer, o da yoksa profil). Profil: son 56 günün haftalık profili (sızıntısız, blok blok).",
-        "Sınıf: TKM yoğunluk sınıfı (1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun); tahmin edilen hız segmentin "
+        "Sınıf: TKM yoğunluk sınıfı (1 Serbest · 2 Açık · 3 Akıcı · 4 Yoğun · 5 Çok Yoğun; İBB canlı haritasının "
+        "eşlemesi); tahmin edilen hız segmentin "
         "öğrenilmiş eşikleriyle sınıfa çevrilir. Makro-F1: modelin üretebildiği sınıflarda sınıf başına F1'in "
         "ortalaması (az görülen yoğun sınıflar doğrulukta kaybolmasın diye)."
         + (f" TKM 5. sınıf da döndürür: bu model en çok {classes[-1]} tahmin eder, üretemediği sınıflar doğrulukta "

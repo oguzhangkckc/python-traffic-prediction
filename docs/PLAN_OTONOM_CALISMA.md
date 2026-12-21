@@ -593,7 +593,7 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
   - `GET /api/v1/segments/forecast/metrics?hours=24` → `segment_forecast_metrics`'ten ufuk bazında
     n-ağırlıklı MAE, sınıf doğruluğu, persistence MAE + `meta.backtest`.
 - [x] 6.5 **Frontend:** *(Faz 6b; sınıf → renk / etiket tek kaynağı `frontend/src/utils/congestion.js`, sunulan
-      tahminci etikette; sınıf etiketlerinin anlamı kullanıcı kararında, Faz 6b raporu)* haritaya ufuk seçici (Şimdi · +15 dk · +30 dk · +1 sa · +2 sa · +3 sa · +6 sa ·
+      tahminci etikette; etiketler ve palet Faz 6b2'de İBB canlı haritasının eşlemesi)* haritaya ufuk seçici (Şimdi · +15 dk · +30 dk · +1 sa · +2 sa · +3 sa · +6 sa ·
       +12 sa · +24 sa). Seçilen ufukta segment renkleri `/segments/forecast?horizon=` sınıfından gelir;
       "Tahmin: HH:MM için · model sürümü · son güncelleme" etiketi; tahmin yoksa canlıya düş.
 - [ ] 6.6 **Otomatik aylık yeniden eğitim:** Pi'de worker'ın bellek sınırı tam eğitime yetmez.
@@ -620,7 +620,7 @@ backtest raporu. Worker job fonksiyonları `src/services/segment_forecast_worker
       - Hız → sınıf eşikleri booster'dan ayrı, eğitimden sonra oturtulur. 5. sınıf için 4. eşik yeniden eğitim
         gerektirmez: trainer `train --n-classes 5` ile çağırsın (`TrainConfig.n_classes`; artefakt `thr1..thr4`,
         `meta.json` → `classes` [1..5], makro-F1 1–5).
-      - Önce Faz 6b raporundaki sınıf etiketi kararı verilmeli (5'in etiketi ve yoğun tanımı ≥ 3 / ≥ 4).
+      - Sınıf etiketi kararı verildi (Faz 6b2): 5 = Çok Yoğun, yoğun tanımı ≥ 4 (`evaluate.JAM_MIN_CLASS`).
       - Mevcut artefaktta 4. eşiğin etkisi (Faz 6b raporu): model 15 dk sınıf-5 F1 0 → 0,44, doğruluk
         %81,8 → %82,1; gerçek hızla üst sınır doğruluk %93,2 → %94,2.
       - Şampiyon / challenger karşılaştırması aynı sınıf kümesinde yapılmalı. 4 sınıflı şampiyonla 5 sınıflı
@@ -4397,4 +4397,200 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - **4. eşik ölçümü iyimser:** model satırları test haftasını eğitimde görmüş üretim artefaktıyla ölçüldü.
   - **Lokasyon tahmini ölçeği:** "Tahmin Oluştur"daki yoğunluk endeksi → sınıf eşlemesi sezgisel (0,25'lik
     adımlar); TKM sınıfıyla kalibre değil.
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 6b2 — Sınıf etiketleri ve paleti (İBB eşlemesi), yoğun = sınıf ≥ 4, lokasyon tahminleri 5 sınıf
+- **Branch / PR:** `faz-6b2-sinif-etiketleri` (`main` @ `a3ea8b0`'dan) · 
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/20
+- **Kapsam:**
+  - Kullanıcının 2026-12-21 Faz 6b2 talimatındaki 5 madde. Etiket kararı Faz 6b raporundaki öneriyle onaylandı.
+  - Migration yok, yeni env değişkeni yok.
+  - Model tarafı (5. sınıf için 4. eşik, `train --n-classes 5`) 6c'de; dokunulmadı (madde 5, plan 6.6 notu).
+- **Yapılanlar:**
+  - **Etiketler (madde 1).** Tek kaynak `frontend/src/utils/congestion.js`: 1 Serbest · 2 Açık · 3 Akıcı ·
+    4 Yoğun · 5 Çok Yoğun. Hepsi buradan okur: canlı harita, tahmin ufukları, lejant, lokasyon tahminleri (harita
+    vurgusu, yüzen işaretçi, popup'lar), `PredictionPanel`, `ComparisonPage`.
+    - Popup çubuğu sınıf / 5 (`BAR_FULL_CLASS` 4 → 5): 4 Yoğun %80, 5 Çok Yoğun %100.
+    - Lokasyon tahmini popup'larında yoğunluk satırı "[Yoğun] %72" (sınıf çipi + yüzde). Çubuk da sınıf / 5
+      (önce yoğunluk yüzdesiydi).
+    - `PredictionPanel` kendi ölçeğini (0,3 / 0,6 / 0,8; Açık / Orta / Yoğun / Tıkanık) bıraktı. Renk ve etiket
+      sınıftan geliyor (halka rengi, etiket çipi); halka yoğunluk endeksiyle dolmaya devam ediyor (ortadaki
+      yüzdeyle aynı sayı).
+  - **Renkler (madde 2).** İBB canlı haritasının 5'li paleti. Kaynak: https://uym.ibb.gov.tr/yharita6/ →
+    `assets/js/app.fbfecb71.js` (2026-12-21'de okundu; Faz 6b raporundaki sınıf anlamı araştırmasıyla aynı
+    paket). Kaynak congestion.js yorumunda da var.
+
+    | Sınıf | Etiket | Renk | Koyu zemin (~#1a1a1a) kontrastı | Açık zemin (~#f2efe9) kontrastı |
+    |---|---|---|---|---|
+    | 1 | Serbest | `#77b791` | 7,43 | 2,04 |
+    | 2 | Açık | `#4d8463` | 3,98 | 3,82 |
+    | 3 | Akıcı | `#f9a346` | 8,58 | 1,77 |
+    | 4 | Yoğun | `#d85050` | 4,30 | 3,53 |
+    | 5 | Çok Yoğun | `#842320` | **1,86** | 8,16 |
+    | — | Veri yok (önce) | `#475569` | 2,30 | 6,60 |
+    | — | Veri yok (sonra) | `#8b93a1` | 6,23 | 2,95 |
+
+    - Kontrast WCAG göreli parlaklığıyla hesaplandı. Zeminler CARTO dark_all ve voyager'ın kara rengi.
+    - Çizgi grafik öğesi; WCAG 1.4.11'in 3:1 ölçütüne göre değerlendirildi. Açık zeminde 1 ve 3, koyu zeminde 5
+      bu ölçütün altında.
+    - Asıl zemin karodaki yolun kendisi. Ekran görüntülerinden ölçülen baskın renkler: koyu modda yol `#474853`,
+      zemin `#0e0e0f`; açık modda zemin `#fcf9f5`.
+      - Koyu yolda Çok Yoğun **1,03** (görünmüyor), eski "Veri yok" 1,19; Açık 2,07, Yoğun 2,23.
+      - Açık zeminde Serbest 2,23, Akıcı 1,93.
+    - **Karar (ekran görüntüleriyle):** paletin renkleri değişmedi; üç ek önlem alındı.
+      1. **Çok Yoğun'a kontur, yalnız koyu ve uydu katmanında.** Sınıf 5 segmentlerinin altına açık `#ffe4e1`
+         kontur çiziliyor (çizgiden 3 px kalın; yola karşı 7,5, bordoya karşı 7,8). Bu, İBB'nin `thin_line()`
+         dizisindeki "outline" katmanının karşılığı.
+         - Kontur ayrı bir Leaflet pane'inde (`segment-casing`, z-index 399), segment katmanının altında.
+         - Yalnız sınıf 5 segmentleri çiziliyor (görünümde 37 path, tümü ~%1); gündüz katmanında hiç yok.
+         - Lejantta Çok Yoğun noktası aynı renkte halkalı.
+      2. **"Veri yok" `#8b93a1`.** Koyu yola karşı 2,93, açık zemine karşı 2,95. Eski renk koyu yolda hiç
+         görünmüyordu (6b öncesi ekran görüntüsünde de).
+      3. **Etiketler sınıf renginde çip.** Önce metin sınıf rengiyle yazılıyordu:
+         - gece popup'ında (`#1e293b`) Çok Yoğun 1,56;
+         - gündüz popup'ında Serbest 2,34, Akıcı 2,03.
+
+         Metni tonlamak 4 ile 5'i gece neredeyse aynı renge (`#df6d6d` / `#db6f6c`), 1 ile 2'yi gündüz aynı yeşile
+         indiriyordu. Bu yüzden çipin arka planı paletin tam rengi, yazısı koyu (`#0f172a`; 1, 3, 4) ya da
+         beyaz (2, 5). Çip içi kontrast 4,05–9,9.
+         - Popup'lar (canlı, tahmin ufku, lokasyon tahmini), yüzen işaretçi, `PredictionPanel` ve
+           `ComparisonPage` tooltip'i çip kullanıyor.
+         - Panelde yüzde artık nötr metin rengiyle; halka sınıf renginde.
+  - **Yoğun = sınıf ≥ 4 (madde 3).** `src/segment_forecast/evaluate.py` → `JAM_MIN_CLASS = 4`.
+    - Backtest: `class_metrics` (jam precision / recall), `evaluate_horizon` dilimleri (yoğun olmayan 1–3,
+      yoğun 4–5).
+    - `format_report` başlığı "Yoğun olmayan (gerçek sınıf 1–3) ve yoğun (gerçek sınıf 4–5) — MAE km/s",
+      kolonlar "Yoğun olmayan … / Yoğun … / Yoğun payı". Sınıf notunda etiketler yazıyor.
+    - Artefakt `meta.json` → `jam_min_class: 4` (`model.py`). Rapor bu alandan okur; alanı olmayan eski
+      artefakt ≥ 3'le eğitildiği için başlık "1–2 / 3–5" çıkar (test var).
+    - Canlı: `segment_forecast_worker.metrics_row` → `jam_n`, `jam_mae_kmh`, `jam_precision`, `jam_recall`,
+      `persistence_jam_mae_kmh` ≥ 4 ile.
+    - API `/segments/forecast/metrics`: docstring tanımı ve değişiklik tarihini yazar, yanıtta
+      `jam_min_class: 4`.
+    - `jam_*` kolon adları korundu, migration yok. Tarih notu `docs/ops.md` → "Segment tahmini" → "Canlı
+      doğruluk": deploy'a kadar yazılan satırlar ≥ 3'le hesaplandı.
+  - **Lokasyon tahminleri (madde 4).**
+    - Lokasyon modeli yoğunluk endeksi verir: `density_index = 1 − hız / 120` (`prediction_service.MAX_SPEED`).
+    - Frontend hızı lokasyonun serbest akış hızına böler, oranı aşağıdaki sınırlarla 5 sınıfa çevirir
+      (`locationClass`, `ratioClass`, `RATIO_BOUNDS`).
+    - Lokasyonlarda serbest akış yoktu. `/api/v1/locations` ve `/locations/{code}` artık `free_flow_kmh`
+      döndürüyor: son 28 günün `tkm_segment` saatlik ölçülmüş hızının p90'ı, en az 50 saat; azsa `null`.
+      Kod: `TrafficRepository.get_free_flow_speeds` + `ITrafficRepository` sözleşmesi, `routes/traffic.py`.
+      p90, sınıf tablosunun segment serbest akış tanımıyla aynı.
+    - Dev DB'de (2026-11-23 → 12-16, lokasyon başına ~560 saat) 12 lokasyonun hepsinde değer var: CAGLAYAN 79,5 ·
+      CAGLAYAN_DONUS 89,2 · D100_15TEMMUZ_AVRUPA 84,1 · …_DONUS 84,0 · D100_KARTAL 86,8 · …_DONUS 101,0 ·
+      D100_KOZYATAGI 91,8 · …_DONUS 84,0 · FSM_AVRUPA 95,0 · FSM_AVRUPA_DONUS 94,5 · KUMKAPI 53,0 ·
+      KUMKAPI_DONUS 68,0 km/s.
+    - Serbest akış yoksa (`null`) eski davranış: yoğunluk eşikleri 0,25 / 0,5 / 0,75 → 1–4 (`legacyDensityClass`).
+    - Örnek: FSM Avrupa +1 sa tahmini `density_index` 0,7121 → ~34,5 km/s → oran 0,364 → **4 Yoğun**.
+      6b2 öncesi benzer tahmin (0,7183) "%71,8 Yoğun" turuncuydu (eski sınıf 3).
+- **Oran sınırları (madde 4).** Kaynak: bin deposu 2026-11-23 → 12-20 (Faz 6b sınıf tablosuyla aynı veri),
+  32.454.468 adet 15 dk satır, ≥ 50 binli 14.299 segment. Oran = hız / segment p90.
+  - Yöntem: her k = 1..4 için "sınıf > k" ikili ayrımında doğruluğu en yüksek tek global kesim (0,005 adım).
+    `segment_forecast.model.fit_class_thresholds`'ın segment başına değil, havuzlanmış hali. Sonuç monoton.
+  - Sınıf > k ⇔ oran < θk:
+
+    | Sınır | Oran | İkili doğruluk |
+    |---|---|---|
+    | θ1 (1 \| 2+) | 0,96 | %81,95 |
+    | θ2 (≤ 2 \| 3+) | 0,84 | %80,33 |
+    | θ3 (≤ 3 \| 4+) | 0,365 | %96,74 |
+    | θ4 (≤ 4 \| 5) | 0,20 | %99,30 |
+
+  - Bu sınırlarla segment-binlerinde: 5 sınıf doğruluğu %63,2, makro-F1 0,587.
+
+    | Sınıf | Pay | Precision | Recall | F1 | Medyan oran |
+    |---|---|---|---|---|---|
+    | 1 | %23,6 | 0,630 | 0,571 | 0,599 | 0,967 |
+    | 2 | %21,0 | 0,373 | 0,491 | 0,424 | 0,889 |
+    | 3 | %49,6 | 0,784 | 0,743 | 0,763 | 0,739 |
+    | 4 | %4,6 | 0,618 | 0,402 | 0,487 | 0,382 |
+    | 5 | %1,2 | 0,735 | 0,602 | 0,662 | 0,182 |
+
+    Yoğun (≥ 4): precision 0,820, recall 0,561.
+  - Yoğun sınırları (θ3, θ4) keskin. 1 / 2 ayrımı oranla zayıf: TKM 1 ile 2'yi büyük olasılıkla oranla değil,
+    mutlak hız ya da yol tipiyle ayırıyor.
+  - Hesap Mac'te 2,2 sn sürdü, tepe RSS 754 MB. Sınırlar ve kaynakları congestion.js'te sabit.
+- **Plandan sapmalar ve nedenleri:**
+  - **Sınırlar sınıf tablosunun bantlarından alınmadı.** Faz 6b tablosundaki 0,15 / 0,30 / 0,60 oran bantları
+    gösterim aralığıydı, sınıf sınırı değil. Sınırlar aynı 4 haftalık veriden doğruluk-optimal kesimle
+    hesaplandı. Alternatif olarak sınıf medyanlarının orta noktaları (0,928 / 0,814 / 0,56 / 0,282) bakıldı;
+    seçilmedi, çünkü sınıf payları çok dengesiz ve orta nokta yoğun sınıflarını fazla geniş tutuyor.
+  - **"0,25 / 0,5 / 0,75'i kaldır" ile "serbest akış yoksa mevcut davranışa düş" birlikte uygulandı.**
+    - Eşikler birincil kural olmaktan çıktı.
+    - Yalnız serbest akışı olmayan lokasyonun yedeği olarak modül içi `legacyDensityClass` adıyla duruyor.
+    - `densityClass`, `densityColor` ve `densityLabel` export'ları kaldırıldı.
+  - **Serbest akış için backend değişti** (talimatta açıkça yoktu, gerekliydi): `free_flow_kmh` alanı,
+    repository metodu ve arayüz metodu eklendi. Frontend hız tablosu tutmuyor; prod verisi her yeniden
+    hesaplamada güncel.
+  - **Lokasyon popup'larında hız:** "Hız tahmini" artık yoğunluktan hesaplanıyor. API `predicted_speed`
+    döndürmüyor, satır önce hep "—" gösteriyordu. `PredictionPanel` zaten böyle hesaplıyordu.
+  - **"Veri yok" rengi** `#475569` → `#8b93a1`. Talimattaki 5'li palette yoktu. İBB'nin `#A8A8A8`'i açık
+    zeminde 2,2 kalıyor; seçilen gri iki modda da ~2,9.
+  - **Kontur ve çip** talimatta yoktu; "koyu ve açık modda okunur olsun" isteği için eklendi (yukarıda
+    "Karar"). Paletin renkleri değişmedi.
+- **Testler:**
+  - `pytest tests/unit -q` → **517 passed** (`main`'de 515).
+    - Yeni `test_locations_free_flow` 2: `free_flow_kmh` repository'den yuvarlanarak gelir, az veride `null`;
+      pencere 28 gün, p90, ≥ 50 saat; detay uç noktası, 404.
+    - `test_segment_forecast_live` güncellendi: sınıf 3 yoğun değil, 4 ve 5 yoğun (pay, precision, recall);
+      rapor başlığı ve etiketler; eski meta → "1–2 / 3–5"; canlı `metrics_row` yoğun dilimi yalnız 4;
+      `/metrics` → `jam_min_class`.
+  - `pytest tests/integration -m integration` (dev compose, `REDIS_PORT=6380`) → **36 passed**. Konum testi
+    artık gerçek `percentile_cont` sorgusundan dönen `free_flow_kmh`'ı da kontrol ediyor.
+  - `ruff check --select F,E9,B` değişen 10 .py dosyasında → All checks passed.
+  - Frontend: `npm run lint` → sorun yok; `npm run build` → 85 modül, başarılı.
+  - `congestion.js` mantığı node ile denendi: sınır değerleri (0,96 → 1, 0,9599 → 2, …, 0,1999 → 5), `null` / NaN
+    → sınıf yok, serbest akış yok / 0 → eski eşikler, çubuk 20 / 40 / 60 / 80 / 100.
+- **Kabul kanıtları:** ekran görüntüleri `docs/reports/img/faz6b2/` altında.
+  - Ortam: dev DB'deki son canlı anlık görüntü 2026-12-16 15:05 TR. Önce / sonra aynı görünümde.
+  - Önce:
+    1. `1_once_gunduz.jpeg`: Gündüz, [41.055, 28.995] z15, eski etiketler (Açık / Akıcı / Yoğun / Çok Yoğun / 5).
+    2. `2_once_aksam.jpeg`: Akşam, aynı görünüm. "Veri yok" grisi koyu yolda görünmüyor.
+    3. `3_once_tahmin_paneli.jpeg`: FSM Avrupa Gidiş +1 sa, panel "71.8% Yoğun" turuncu (eski sınıf 3).
+  - Sonra:
+    4. `4_sonra_gunduz.jpeg`: aynı görünüm, İBB paleti. Lejant Serbest / Açık / Akıcı / Yoğun / Çok Yoğun /
+       Veri yok; kontur yok.
+    5. `5_sonra_aksam.jpeg`: Akşam. Çok Yoğun segmentler açık konturla seçiliyor (TEM bağlantısı, Tarlabaşı);
+       lejantta halka.
+    6. `6_sonra_aksam_sinif5_popup.jpeg`: gece teması (`theme-day` sınıfı sayfada geçici kaldırıldı; tema güneşe
+       bağlı ve çekim 15:xx'te yapıldı). Segment 1089 (ŞİŞLİ, ~5 km/s) popup'ında "Çok Yoğun" çipi, çubuk dolu.
+    7. `7_sonra_tahmin_paneli.jpeg`: FSM Avrupa Gidiş +1 sa (tahmin yeniden üretildi):
+       - `density_index` 0,7121 → ~34,5 km/s → oran 34,5 / 95 = 0,364 → **4 Yoğun** (0,365 sınırının hemen
+         altında).
+       - Panelde "71.2%" ve "Yoğun" çipi; köprü vurgusu aynı renk (`#d85050`).
+  - Tarayıcı konsolunda hata ya da uyarı yok.
+- **Canlıya alırken yapılacak tek seferlik işler:** migration ve env değişikliği yok; deploy api, worker ve
+  frontend'i yeniler.
+  1. **Deploy zamanını not edin.** `segment_forecast_metrics.jam_*` bu andan sonra ≥ 4'le yazılır; öncesi ≥ 3.
+     ```bash
+     date -u +%FT%TZ   # deploy biter bitmez; docs/ops.md "Canlı doğruluk" notu bu anı kasteder
+     ```
+  2. Lokasyon serbest akışı:
+     ```bash
+     curl -s https://traffic.oguzhangokcekoca.com/api/v1/locations | python3 -c "import json,sys; [print(l['code'], l['free_flow_kmh']) for l in json.load(sys.stdin)]"
+     ```
+     12 lokasyonda da 40–110 km/s arası bir sayı beklenir. `None` olan lokasyonun son 28 günde 50 saatten az
+     ölçümü var: eski eşiklere düşer, `docs/ops.md` "Lokasyon tahminlerinin sınıfı".
+  3. Yoğun tanımı (ilk `:52` değerlendirmesinden sonra):
+     ```bash
+     curl -s "https://traffic.oguzhangokcekoca.com/api/v1/segments/forecast/metrics?hours=24" | python3 -c "import json,sys; print(json.load(sys.stdin).get('jam_min_class'))"   # 4
+     ```
+  4. Harita: https://traffic.oguzhangokcekoca.com
+     - Lejantta Serbest / Açık / Akıcı / Yoğun / Çok Yoğun / Veri yok.
+     - Akşam modunda (gün batımından sonra) Çok Yoğun segmentler okunur olmalı.
+     - "Tahmin Oluştur" → FSM Avrupa → panelde sınıf etiketi ve rengi haritadaki vurguyla aynı olmalı.
+- **Açık kalan riskler:**
+  - **Yoğun metrikleri geçişin iki yanında farklı tanımlı:** kolon adı aynı, eski satırlar yeniden
+    hesaplanmadı. 90 günlük tutma süresi dolana kadar karışık pencere sorgularında dikkat (ops.md notu).
+  - **Lokasyon hızı ortalama:** lokasyon tahmini saatlik, birkaç segmentin ortalaması. Uçlar sıkışır;
+    segment-bin sınırlarıyla lokasyon tahmini 5'e daha seyrek düşer.
+  - **Serbest / Açık ayrımı kaba:** oranla 1 / 2 F1'i 0,60 / 0,42. Lokasyon tahmininde bu iki etiket arasındaki
+    fark güvenilir değil; yoğun ayrımı (θ3, θ4) güvenilir.
+  - **Yedekte etiket kayması:** serbest akışı olmayan lokasyonda eski eşikler sınıf numarasını korur, etiketi
+    değişir. Örneğin 0,5–0,75 yoğunluk eskiden "Yoğun" turuncu, şimdi "Akıcı" turuncu. Dev'de 12 lokasyonun
+    hepsinde serbest akış var.
+  - **Her `/locations` çağrısı** 28 günlük bir percentile sorgusu çalıştırır (12 lokasyon × ~670 satır;
+    ucuz, önbellek yok).
+  - **İBB paleti koddan okundu:** İBB paketi değişirse kaynak satırları değişebilir.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

@@ -1,17 +1,5 @@
 /* eslint-disable react/prop-types */
-function densityColor(d) {
-  if (d < 0.3) return '#22c55e'
-  if (d < 0.6) return '#f59e0b'
-  if (d < 0.8) return '#f97316'
-  return '#ef4444'
-}
-
-function densityLabel(d) {
-  if (d < 0.3) return 'Açık'
-  if (d < 0.6) return 'Orta'
-  if (d < 0.8) return 'Yoğun'
-  return 'Tıkanık'
-}
+import { congestionChipStyle, congestionColor, congestionLabel, locationClass, locationSpeed } from '../utils/congestion'
 
 function formatTime(iso) {
   return new Date(iso).toLocaleString('tr-TR', {
@@ -21,10 +9,11 @@ function formatTime(iso) {
   })
 }
 
-export default function PredictionPanel({ result, locationName, onClose }) {
+export default function PredictionPanel({ result, locationName, freeFlowKmh, onClose }) {
   const { density_index: d, predicted_speed, target_time, model_name, confidence, cached, horizon_hours } = result
-  const color = densityColor(d)
-  const speed = (predicted_speed ?? (1 - d) * 120).toFixed(0)
+  const cls = locationClass(d, freeFlowKmh)
+  const color = congestionColor(cls)
+  const speed = (predicted_speed ?? locationSpeed(d)).toFixed(0)
 
   return (
     <div className="side-panel">
@@ -49,8 +38,8 @@ export default function PredictionPanel({ result, locationName, onClose }) {
           />
         </svg>
         <div className="density-ring-label">
-          <div className="density-pct" style={{ color }}>{(d * 100).toFixed(1)}%</div>
-          <div className="density-text" style={{ color }}>{densityLabel(d)}</div>
+          <div className="density-pct">{(d * 100).toFixed(1)}%</div>
+          <div className="density-text"><span style={congestionChipStyle(cls)}>{congestionLabel(cls)}</span></div>
         </div>
       </div>
 
