@@ -114,6 +114,7 @@ def _settings(ping_url: str | None = None, archive_enabled: bool = True):
         notify=NotifySettings.model_construct(warning_repeat_hours=6, critical_repeat_hours=1),
         tkm=SimpleNamespace(segment_collect_interval_minutes=5),
         prediction=SimpleNamespace(max_data_age_hours=3),
+        segment_forecast=SimpleNamespace(enabled=False, artifacts_dir="/yok"),
     )
 
 
@@ -147,6 +148,29 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
     assert status["disk_used_pct"] == 40.0
     assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
+
+
+async def test_segment_model_missing_and_redis_memory_high_warn(world, fake_redis, notifier, tmp_path):
+    await _healthy_redis(fake_redis)
+    settings = _settings()
+    settings.segment_forecast = SimpleNamespace(enabled=True, artifacts_dir=str(tmp_path))
+    fake_redis.data["__info__"] = {"used_memory": 400 * 2**20, "maxmemory": 512 * 2**20,
+                                   "maxmemory_policy": "volatile-lru"}
+    await _run(fake_redis, notifier, settings)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert {"segfc_model", "redis_memory"} <= set(status["open_alert_keys"])
+    assert status["segfc_version"] is None and status["redis_used_pct"] == 78.1
+    assert any("Segment tahmin modeli yok" in m for m in notifier.sent)
+    assert any("Redis belleği dolmak üzere" in m for m in notifier.sent)
+
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v1" / "meta.json").write_text("{}")
+    (tmp_path / "LATEST").write_text("v1")
+    fake_redis.data["__info__"] = {"used_memory": 40 * 2**20, "maxmemory": 512 * 2**20}
+    await _run(fake_redis, notifier, settings, now=NOW + timedelta(minutes=5))
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["segfc_version"] == "v1"
+    assert not {"segfc_model", "redis_memory"} & set(status["open_alert_keys"])
 
 
 async def test_chunk_backlog_warns_and_reports_oldest_chunk(world, fake_redis, notifier):

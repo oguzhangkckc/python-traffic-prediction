@@ -72,10 +72,14 @@ services:
     container_name: traffic_redis
     logging: *default-logging
     restart: unless-stopped
-    mem_limit: 384m
+    # maxmemory + AOF yeniden yazma (fork) payı
+    mem_limit: 768m
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # volatile-lru: yalnız TTL'li anahtarlar atılır (ARQ kuyruğu gibi TTL'sizler hiç). Heartbeat / alarm / kesici /
+    # backfill işaretleri de TTL'li olduğundan asıl koruma pay: segfc toplamı ölçülü, %70'te redis_memory warning
+    # (docs/ops.md "Redis belleği")
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy volatile-lru
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -167,11 +171,18 @@ services:
       WAIT_TIMEOUT_SECONDS: "120"
       # glibc thread başına arena açar (LightGBM/DuckDB thread'leri); 2 arena, bırakılan belleğin RSS'te kalmasını sınırlar
       MALLOC_ARENA_MAX: "2"
+      # pyarrow'un varsayılan mimalloc havuzu parquet okumalarından sonra belleği tutuyor: segment paneli yüklenince
+      # +230 MB kalıcı (Linux arm64 ölçümü, docs/ops.md "Bellek bütçesi"); system havuzu malloc'a geri verir
+      ARROW_DEFAULT_MEMORY_POOL: system
       # Archive path'leri container içi sabit — .env override etmesin
       ARCHIVE_LOCAL_DIR: /var/lib/traffic-archive/exports
       ARCHIVE_RCLONE_BIN: /usr/bin/rclone
       ARCHIVE_RCLONE_CONFIG: /root/.config/rclone/rclone.conf
       MODELS_DIR: /var/lib/traffic-archive/models
+      # Segment tahmini (Faz 6a): artefakt (LATEST + <sürüm>/), bin deposu ve geometri volume'de; API yalnız Redis okur
+      SEGFC_ARTIFACTS_DIR: /var/lib/traffic-archive/segment_forecast/models
+      SEGFC_BINS_DIR: /var/lib/traffic-archive/segment_bins
+      SEGFC_GEOMETRY_PATH: /var/lib/traffic-archive/segment_forecast/segment_geometry.json
     volumes:
       - traffic_archive:/var/lib/traffic-archive
       - rclone_config:/root/.config/rclone

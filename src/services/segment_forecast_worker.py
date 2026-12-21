@@ -2,24 +2,29 @@
 Tüm segmentler için canlı trafik tahmini — ARQ job'ları.
 
 Job'lar (zamanlamalar job_manager.py'de):
-  aggregate_segment_bins      :01 :16 :31 :46  segment_traffic → segment_traffic_15m (son 2 bin, upsert)  [bağlı]
-  export_daily_segment_bins   her gece 00:40   son 20 günün depoda olmayan saatleri (15m) → bin deposu    [bağlı]
+  aggregate_segment_bins      :01 :16 :31 :46  segment_traffic → segment_traffic_15m (son 2 bin, upsert)
   generate_segment_forecasts  :03 :18 :33 :48  son 7 günlük panel → tüm segmentler × ufuklar → Redis
-  evaluate_segment_forecasts  her saat :52     önceki saatin tahminlerini gerçekleşenle karşılaştır → DB
+  evaluate_segment_forecasts  her saat :52     önceki saatin tahminleri ↔ gerçekleşen → segment_forecast_metrics
+                                               (saat × ufuk tek toplu satır; 90 günden eskisi silinir)
+  export_daily_segment_bins   her gece 00:40   son 20 günün depoda olmayan saatleri (15m) → bin deposu
   refresh_segment_profile     Pazartesi 02:40  haftalık profili son 56 günle yenile (yeniden eğitim yok)
+Kuyruktan: segment_forecast_startup (açılıştan 2 dk sonra; modeli yükler, bir tahmin üretir) ve
+backup_segment_artifact (etkin sürümün B2'de doğrulanmış yedeği yoksa → models/segment/<sürüm>/).
 
-Redis anahtarları:
-  segfc:meta              son çalıştırmanın özeti (sürüm, issued_at, ufuklar, backtest metrikleri)
-  segfc:h:{dk}            ufuk başına compact JSON: segments = [[segment_id, hız, sınıf], ...]
-  segfc:seg               hash: segment_id → [[dk, hız, sınıf], ...]
-  segfc:run:{origin_iso}  online değerlendirme için sıkıştırılmış tahmin (26 saat)
+Redis anahtarları (hepsi TTL'li: Redis volatile-lru yalnız TTL'li anahtarları atar):
+  segfc:meta                    son çalıştırmanın özeti (sürüm, issued_at, ufuklar, sunum, backtest)
+  segfc:h:{dk}                  ufuk başına compact JSON: segments = [[segment_id, hız, sınıf], ...]
+  segfc:seg                     hash: segment_id → [[dk, hız, sınıf], ...] (geçici anahtara yazılıp RENAME)
+  segfc:run:{origin_iso}        online değerlendirme için sıkıştırılmış tahmin (26 saat)
+  segfc:backup_attempt:{sürüm}  B2 yedeği deneme kısıtı (6 saat)
 
-Model artefaktı yoksa (henüz eğitilmediyse) job'lar sessizce atlar; toplama job'u yine çalışır
-ki model geldiğinde geçmiş hazır olsun.
+Model artefaktı yoksa (henüz kopyalanmadıysa) job'lar sessizce atlar, monitor "segment modeli yok"
+warning'i verir; toplama job'u yine çalışır ki model geldiğinde geçmiş hazır olsun.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -28,11 +33,33 @@ import time
 import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+STARTUP_JOB = "segment_forecast_startup"
+BACKUP_JOB = "backup_segment_artifact"
+STARTUP_DELAY = timedelta(minutes=2)
+# Son 2 saat her turda DB'den yeniden okunur: geç toplanan bin'ler panele girsin
+REFETCH_BINS = 8
+# Panelde kalan boşluklar (açılış, toplama gecikmesi, sonradan doldurulan depo) en geç bu sürede kapanır
+FULL_RELOAD_AFTER = timedelta(hours=6)
+SEG_HASH_CHUNK = 2000
+METRICS_RETENTION = timedelta(days=90)
+BACKUP_ATTEMPT_TTL = timedelta(hours=6)
+BACKUP_MARKER = "b2_backup.json"
+BACKUP_ALERT_KEY = "segfc_backup"
+# Profil yenilemede segment parçası: 1500'de tepe +635 MB, 500'de +271 MB (Linux arm64, 56 gün); süre 20 → 28 sn
+PROFILE_CHUNK_ROWS = 500
+BACKUP_ALERT_TITLE = "Segment modeli B2'ye yedeklenemedi"
+META_KEY = "segfc:meta"
+SEG_KEY = "segfc:seg"
+HORIZON_KEY = "segfc:h:{h}"
+RUN_KEY = "segfc:run:{origin}"
+ATTEMPT_KEY = "segfc:backup_attempt:{version}"
 
 _AGG_SQL = """
     INSERT INTO segment_traffic_15m (bin_start, segment_id, speed_kmh, speed_mean, congestion_class, n_obs)
@@ -68,6 +95,20 @@ _HOURS_SQL = """
         SELECT 1 FROM segment_traffic_15m s WHERE s.bin_start >= h AND s.bin_start < h + interval '1 hour'
     )
 """
+_METRICS_UPSERT_SQL = """
+    INSERT INTO segment_forecast_metrics
+        (target_bin, horizon_min, model_version, served, n, mae_kmh, rmse_kmh, class_acc, macro_f1,
+         class_within1, jam_precision, jam_recall, jam_n, jam_mae_kmh, persistence_mae_kmh,
+         persistence_jam_mae_kmh)
+    VALUES (:t, :h, :v, :served, :n, :mae, :rmse, :acc, :mf1, :w1, :jp, :jr, :jn, :jmae, :pmae, :pjmae)
+    ON CONFLICT (target_bin, horizon_min) DO UPDATE SET
+        model_version = EXCLUDED.model_version, served = EXCLUDED.served, n = EXCLUDED.n,
+        mae_kmh = EXCLUDED.mae_kmh, rmse_kmh = EXCLUDED.rmse_kmh, class_acc = EXCLUDED.class_acc,
+        macro_f1 = EXCLUDED.macro_f1, class_within1 = EXCLUDED.class_within1,
+        jam_precision = EXCLUDED.jam_precision, jam_recall = EXCLUDED.jam_recall, jam_n = EXCLUDED.jam_n,
+        jam_mae_kmh = EXCLUDED.jam_mae_kmh, persistence_mae_kmh = EXCLUDED.persistence_mae_kmh,
+        persistence_jam_mae_kmh = EXCLUDED.persistence_jam_mae_kmh, evaluated_at = now()
+"""
 
 
 def _settings():
@@ -76,43 +117,82 @@ def _settings():
     return get_settings().segment_forecast
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _floor(ts: datetime, minutes: int) -> datetime:
     epoch = int(ts.timestamp())
     step = minutes * 60
     return datetime.fromtimestamp(epoch - epoch % step, tz=timezone.utc)
 
 
-# ── Model önbelleği ───────────────────────────────────────────────────────────
+def _day_start(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+
+
+def current_rss_mb() -> float | None:
+    """Süreç belleği (Linux /proc; macOS'ta tepe değer)."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
+    from src.segment_forecast.model import peak_rss_mb
+
+    return peak_rss_mb()
+
+
+# ── Artefakt ──────────────────────────────────────────────────────────────────
+
+def active_version(artifacts_dir: str | Path) -> str | None:
+    """LATEST'in gösterdiği sürüm; dosya ya da sürümün meta.json'u yoksa None."""
+    root = Path(artifacts_dir)
+    try:
+        version = (root / "LATEST").read_text().strip()
+    except OSError:
+        return None
+    return version if version and (root / version / "meta.json").exists() else None
+
+
+def is_backed_up(artifacts_dir: str | Path, version: str) -> bool:
+    return (Path(artifacts_dir) / version / BACKUP_MARKER).exists()
+
 
 _forecaster = None
 _forecaster_key: tuple | None = None
+_generate_lock = asyncio.Lock()
+
+
+def _profile_key(root: Path, version: str) -> tuple:
+    prof = root / version / "profile.npz"
+    return version, prof.stat().st_mtime if prof.exists() else 0
 
 
 def _get_forecaster():
-    """LATEST veya profile.npz değişince artefaktı yeniden yükle. Model yoksa None."""
+    """LATEST veya profile.npz değişince artefaktı yeniden yükle (lazy, önbellekli). Model yoksa None."""
     global _forecaster, _forecaster_key
     from src.segment_forecast.inference import SegmentForecaster
 
     root = Path(_settings().artifacts_dir)
-    latest = root / "LATEST"
-    if not latest.exists():
+    version = active_version(root)
+    if version is None:
         return None
-    version = latest.read_text().strip()
-    prof = root / version / "profile.npz"
-    key = (version, prof.stat().st_mtime if prof.exists() else 0)
+    key = _profile_key(root, version)
     if _forecaster is None or key != _forecaster_key:
         t0 = time.time()
         _forecaster = SegmentForecaster.load(root, version)
         _forecaster_key = key
         _panel_cache.reset()
-        logger.info("Segment tahmin modeli yüklendi: %s (%d segment, %.1fs)",
-                    version, len(_forecaster.seg_ids), time.time() - t0)
+        logger.info("Segment tahmin modeli yüklendi: %s (%d segment, %.1fs, sunum %s)",
+                    version, len(_forecaster.seg_ids), time.time() - t0, _forecaster.serving or "model")
     return _forecaster
 
 
 # ── Veri erişimi ──────────────────────────────────────────────────────────────
 
-async def _fetch_bins_db(lo: datetime, hi: datetime, chunk_hours: int = 6) -> pd.DataFrame:
+async def _fetch_bins_db(lo: datetime, hi: datetime, chunk_hours: int = 2) -> pd.DataFrame:
     from sqlalchemy import text
 
     from src.infrastructure.database.connection import AsyncSessionLocal
@@ -133,39 +213,61 @@ async def _fetch_bins_db(lo: datetime, hi: datetime, chunk_hours: int = 6) -> pd
     return df
 
 
-async def _load_bins(lo: datetime, hi: datetime) -> pd.DataFrame:
-    """Geçmiş tam günleri parquet deposundan, eksikleri / bugünü DB'den oku."""
-    from src.segment_forecast.store import BinStore
+def missing_hour_spans(present: set[int], lo: datetime, hi: datetime) -> list[tuple[datetime, datetime]]:
+    """[lo, hi) içinde (aynı UTC gününde) present'te olmayan saatlerin ardışık aralıkları."""
+    spans: list[tuple[datetime, datetime]] = []
+    cur = lo.replace(minute=0, second=0, microsecond=0)
+    while cur < hi:
+        nxt = cur + timedelta(hours=1)
+        if cur.hour not in present:
+            s_lo, s_hi = max(cur, lo), min(nxt, hi)
+            if spans and spans[-1][1] == s_lo:
+                spans[-1] = (spans[-1][0], s_hi)
+            else:
+                spans.append((s_lo, s_hi))
+        cur = nxt
+    return spans
+
+
+def _fill_from_store(panel, store, lo: datetime, hi: datetime) -> int:
+    from src.segment_forecast.store import fill_panel
+
+    return fill_panel(panel, store.read_range(pd.Timestamp(lo), pd.Timestamp(hi)))
+
+
+async def _fill_panel_range(panel, lo: datetime, hi: datetime, today: date) -> int:
+    """[lo, hi) gün gün: geçmiş günler bin deposundan (depoda olmayan saatler 15m tablosundan), bugün
+    15m'den. Bellek tek günün satırlarıyla sınırlı (tam pencere tek çerçevede birleştirilmez)."""
+    from src.segment_forecast.store import BinStore, fill_panel
 
     store = BinStore(_settings().bins_dir)
-    today = datetime.now(timezone.utc).date()
-    frames = []
+    rows = 0
     day = lo.date()
     while day <= (hi - timedelta(microseconds=1)).date():
-        d_lo = max(lo, datetime(day.year, day.month, day.day, tzinfo=timezone.utc))
-        d_hi = min(hi, datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1))
+        d_lo, d_hi = max(lo, _day_start(day)), min(hi, _day_start(day) + timedelta(days=1))
+        spans = [(d_lo, d_hi)]
         if day < today and store.has_day(day):
-            frames.append(store.read_range(pd.Timestamp(d_lo), pd.Timestamp(d_hi)))
-        else:
-            frames.append(await _fetch_bins_db(d_lo, d_hi))
+            rows += await asyncio.to_thread(_fill_from_store, panel, store, d_lo, d_hi)
+            spans = missing_hour_spans(await asyncio.to_thread(store.day_hours, day), d_lo, d_hi)
+        for s_lo, s_hi in spans:
+            rows += fill_panel(panel, await _fetch_bins_db(s_lo, s_hi))
         day += timedelta(days=1)
-    frames = [f for f in frames if len(f)]
-    if not frames:
-        return pd.DataFrame(columns=["bin_start", "segment_id", "speed_kmh", "congestion_class"])
-    return pd.concat(frames, ignore_index=True)
+    return rows
 
 
 class _LivePanelCache:
-    """Son ~7 günlük paneli bellekte tut; her çalıştırmada yalnızca yeni bin'leri çek."""
+    """Son ~7 günlük paneli bellekte tut; her turda kaydır ve son REFETCH_BINS bin'i DB'den yenile."""
 
     def __init__(self) -> None:
         self.reset()
 
     def reset(self) -> None:
         self.panel = None
+        self.loaded_at: datetime | None = None
 
-    async def get(self, seg_ids: np.ndarray, bin_minutes: int, window_bins: int, origin_end: datetime):
-        from src.segment_forecast.store import Panel, panel_from_frame
+    async def get(self, seg_ids: np.ndarray, bin_minutes: int, window_bins: int, origin_end: datetime,
+                  now: datetime):
+        from src.segment_forecast.store import Panel, empty_panel, fill_panel
 
         delta = timedelta(minutes=bin_minutes)
         start = origin_end - window_bins * delta
@@ -173,31 +275,30 @@ class _LivePanelCache:
         cur_end = None if p is None else (p.t0 + p.T * p.bin_delta).to_pydatetime()
         full = (
             p is None or not np.array_equal(p.seg_ids, seg_ids) or p.bin_minutes != bin_minutes
-            or cur_end is None or origin_end < cur_end or origin_end - cur_end > timedelta(hours=6)
+            or p.T != window_bins or origin_end < cur_end or origin_end - cur_end > FULL_RELOAD_AFTER
+            or self.loaded_at is None or now - self.loaded_at >= FULL_RELOAD_AFTER
         )
         if full:
             t0 = time.time()
-            df = await _load_bins(start, origin_end)
-            self.panel = panel_from_frame(df, pd.Timestamp(start), pd.Timestamp(origin_end), bin_minutes, seg_ids)
+            panel = empty_panel(seg_ids, start, origin_end, bin_minutes)
+            rows = await _fill_panel_range(panel, start, origin_end, now.date())
+            self.panel, self.loaded_at = panel, now
             logger.info("Panel tam yüklendi: %d satır, kapsama %.1f%%, %.1fs",
-                        len(df), 100 * self.panel.coverage(), time.time() - t0)
-            return self.panel
-        # kaydır + son 2 bin'i (geç gelen veri için) yeniden çek
+                        rows, 100 * panel.coverage(), time.time() - t0)
+            return panel, "full"
         shift = int((origin_end - cur_end) / delta)
-        speed = np.concatenate([p.speed, np.full((p.S, shift), np.nan, np.float32)], axis=1)[:, -window_bins:]
-        cc = np.concatenate([p.cc, np.zeros((p.S, shift), np.int8)], axis=1)[:, -window_bins:]
-        if speed.shape[1] < window_bins:  # pencere büyüdüyse
-            pad = window_bins - speed.shape[1]
-            speed = np.concatenate([np.full((p.S, pad), np.nan, np.float32), speed], axis=1)
-            cc = np.concatenate([np.zeros((p.S, pad), np.int8), cc], axis=1)
-        refetch_lo = cur_end - 2 * delta
-        df = await _fetch_bins_db(refetch_lo, origin_end)
-        fresh = panel_from_frame(df, pd.Timestamp(refetch_lo), pd.Timestamp(origin_end), bin_minutes, seg_ids)
-        n = fresh.T
-        speed[:, -n:] = fresh.speed
-        cc[:, -n:] = fresh.cc
-        self.panel = Panel(seg_ids, pd.Timestamp(start), bin_minutes, speed, cc)
-        return self.panel
+        if shift:
+            p = Panel(
+                p.seg_ids, pd.Timestamp(start), bin_minutes,
+                np.concatenate([p.speed[:, shift:], np.full((p.S, shift), np.nan, np.float32)], axis=1),
+                np.concatenate([p.cc[:, shift:], np.zeros((p.S, shift), np.int8)], axis=1),
+            )
+        n = min(REFETCH_BINS, p.T)
+        p.speed[:, -n:] = np.nan
+        p.cc[:, -n:] = 0
+        fill_panel(p, await _fetch_bins_db(origin_end - n * delta, origin_end))
+        self.panel = p
+        return p, "incremental"
 
 
 _panel_cache = _LivePanelCache()
@@ -240,7 +341,7 @@ async def _aggregate_window(lo: datetime, hi: datetime) -> int:
 async def aggregate_segment_bins(ctx: dict, lookback_bins: int = 2) -> int | bool:
     """Son tamamlanmış `lookback_bins` bin'i segment_traffic'ten özetle (idempotent upsert)."""
     bm = _settings().bin_minutes
-    hi = _floor(datetime.now(timezone.utc), bm)
+    hi = _floor(_utcnow(), bm)
     lo = hi - timedelta(minutes=bm * lookback_bins)
     t0 = time.time()
     try:
@@ -261,7 +362,7 @@ async def aggregate_segment_bins_catchup(max_hours: int = 24) -> int:
     from src.infrastructure.database.connection import AsyncSessionLocal
 
     bm = _settings().bin_minutes
-    hi = _floor(datetime.now(timezone.utc), bm)
+    hi = _floor(_utcnow(), bm)
     floor_lo = hi - timedelta(hours=max_hours)
     async with AsyncSessionLocal() as session:
         last = await session.scalar(
@@ -289,6 +390,8 @@ def _encode_run(res) -> str:
         horizons=np.array(res.horizons_min, np.int32),
         speed=np.stack([res.speed_kmh[h] for h in res.horizons_min]).astype(np.float16),
         cls=np.stack([res.congestion_class[h] for h in res.horizons_min]).astype(np.int8),
+        version=np.array(res.version),
+        served=np.array([res.served.get(h, "model") for h in res.horizons_min]),
     )
     return base64.b64encode(zlib.compress(buf.getvalue(), 6)).decode("ascii")
 
@@ -298,34 +401,34 @@ def _decode_run(blob: str) -> dict:
     return {k: z[k] for k in z.files}
 
 
-async def generate_segment_forecasts(ctx: dict) -> dict | None:
+def backtest_summary(meta: dict, horizons: list[int]) -> dict[str, dict]:
+    """Artefakt meta'sından ufuk başına backtest MAE / sınıf metrikleri ve sunulan tahminci."""
+    from src.segment_forecast.evaluate import PREDICTORS
+
+    metrics = meta.get("metrics") or {}
+    serving = meta.get("serving") or {}
+    out = {}
+    for h in map(str, horizons):
+        m = metrics.get(h) or {}
+        out[h] = {
+            "served": (serving.get(h) or {}).get("kind") or "model",
+            "mae_kmh": {n: (m.get(n) or {}).get("mae_kmh") for n in PREDICTORS},
+            "class_acc": {n: (m.get(n) or {}).get("class_acc") for n in PREDICTORS},
+            "macro_f1": {n: (m.get(n) or {}).get("macro_f1") for n in PREDICTORS},
+            "skill_vs_best_baseline": (m.get("model") or {}).get("skill_vs_best_baseline"),
+        }
+    return out
+
+
+async def _publish(res, fc, s, recent_cov: float, extra: dict) -> None:
     from src.infrastructure.cache.redis_manager import get_redis
 
-    s = _settings()
-    if not s.enabled:
-        return None
-    fc = _get_forecaster()
-    if fc is None:
-        logger.info("generate_segment_forecasts: model artefaktı yok (%s/LATEST) — atlandı", s.artifacts_dir)
-        return None
-    t0 = time.time()
-    bm = fc.bin_minutes
-    origin_end = _floor(datetime.now(timezone.utc), bm)
-    window = max(fc.history_bins_needed(), s.history_days * 1440 // bm + 60 // bm)
-    panel = await _panel_cache.get(fc.seg_ids, bm, window, origin_end)
-    recent_cov = float(np.isfinite(panel.speed[:, -1]).mean())
-    if recent_cov < 0.2:
-        logger.warning("generate_segment_forecasts: son bin kapsaması %%%.1f — toplayıcı/aggregate gecikmiş olabilir",
-                       100 * recent_cov)
-    weather = await _weather_for(panel, max(fc.horizons) // bm) if fc.use_weather else None
-    res = fc.predict(panel, weather)
-    t_pred = time.time() - t0
-
+    bm = res.bin_minutes
     issued = res.issued_at.isoformat()
-    redis = await get_redis()
-    pipe = redis.pipeline(transaction=False)
     seg_list = res.seg_ids.tolist()
     per_seg: dict[int, list] = {sid: [] for sid in seg_list}
+    redis = await get_redis()
+    pipe = redis.pipeline(transaction=False)
     for h in res.horizons_min:
         sp = np.round(res.speed_kmh[h].astype(float), 1).tolist()
         cl = res.congestion_class[h].astype(int).tolist()
@@ -334,23 +437,25 @@ async def generate_segment_forecasts(ctx: dict) -> dict | None:
             "version": res.version,
             "issued_at": issued,
             "horizon_min": h,
+            "served": res.served.get(h, "model"),
             "target_start": tgt.isoformat(),
             "target_end": (tgt + pd.Timedelta(minutes=bm)).isoformat(),
             "segments": [[sid, v, c] for sid, v, c in zip(seg_list, sp, cl, strict=True)],
         }
-        pipe.setex(f"segfc:h:{h}", s.latest_ttl_seconds, json.dumps(payload, separators=(",", ":")))
+        pipe.setex(HORIZON_KEY.format(h=h), s.latest_ttl_seconds, json.dumps(payload, separators=(",", ":")))
         for sid, v, c in zip(seg_list, sp, cl, strict=True):
             per_seg[sid].append([h, v, c])
-    pipe.delete("segfc:seg")
-    mapping = {str(sid): json.dumps(vals, separators=(",", ":")) for sid, vals in per_seg.items()}
-    pipe.hset("segfc:seg", mapping=mapping)
-    pipe.expire("segfc:seg", s.latest_ttl_seconds)
-    pipe.setex(f"segfc:run:{res.origin_bin_start.isoformat()}", s.run_ttl_seconds, _encode_run(res))
-    backtest = {
-        h: {k: (fc.meta.get("metrics", {}).get(h, {}).get("model", {}) or {}).get(k)
-            for k in ("mae_kmh", "class_acc", "skill_vs_best_baseline")}
-        for h in map(str, res.horizons_min)
-    }
+    # Okuyucu hiçbir an boş hash görmesin: geçici anahtar doldurulur, TTL'i verilir, sonra RENAME (TTL'i taşır)
+    tmp = SEG_KEY + ":tmp"
+    items = [(str(sid), json.dumps(vals, separators=(",", ":"))) for sid, vals in per_seg.items()]
+    pipe.delete(tmp)
+    for i in range(0, len(items), SEG_HASH_CHUNK):
+        pipe.hset(tmp, mapping=dict(items[i:i + SEG_HASH_CHUNK]))
+        if i == 0:
+            pipe.expire(tmp, s.latest_ttl_seconds)
+    if items:
+        pipe.rename(tmp, SEG_KEY)
+    pipe.setex(RUN_KEY.format(origin=res.origin_bin_start.isoformat()), s.run_ttl_seconds, _encode_run(res))
     meta = {
         "version": res.version,
         "issued_at": issued,
@@ -359,86 +464,242 @@ async def generate_segment_forecasts(ctx: dict) -> dict | None:
         "horizons_min": res.horizons_min,
         "n_segments": len(seg_list),
         "recent_coverage": round(recent_cov, 4),
-        "backtest": backtest,
+        "serving": fc.meta.get("serving") or {},
+        "served": {str(h): res.served.get(h, "model") for h in res.horizons_min},
+        "backtest": backtest_summary(fc.meta, res.horizons_min),
+        "data_start": fc.meta.get("data_start"),
         "trained_until": fc.meta.get("data_end"),
+        "test_start": fc.meta.get("test_start"),
+        **extra,
     }
-    pipe.setex("segfc:meta", s.latest_ttl_seconds, json.dumps(meta))
+    pipe.setex(META_KEY, s.latest_ttl_seconds, json.dumps(meta))
     await pipe.execute()
-    logger.info("generate_segment_forecasts: %d segment × %d ufuk, origin=%s, tahmin %.1fs, toplam %.1fs",
-                len(seg_list), len(res.horizons_min), res.origin_bin_start, t_pred, time.time() - t0)
-    return {"issued_at": issued, "n_segments": len(seg_list)}
+
+
+async def generate_segment_forecasts(ctx: dict) -> dict | None:
+    s = _settings()
+    if not s.enabled:
+        return None
+    if _generate_lock.locked():
+        logger.warning("generate_segment_forecasts: önceki tur sürüyor — atlandı")
+        return None
+    async with _generate_lock:
+        fc = await asyncio.to_thread(_get_forecaster)
+        if fc is None:
+            logger.info("generate_segment_forecasts: model artefaktı yok (%s/LATEST) — atlandı", s.artifacts_dir)
+            return None
+        t0 = time.time()
+        now = _utcnow()
+        bm = fc.bin_minutes
+        origin_end = _floor(now, bm)
+        window = max(fc.history_bins_needed(), s.history_days * 1440 // bm + 60 // bm)
+        panel, mode = await _panel_cache.get(fc.seg_ids, bm, window, origin_end, now)
+        t_panel = time.time() - t0
+        recent_cov = float(np.isfinite(panel.speed[:, -1]).mean())
+        if recent_cov < 0.2:
+            logger.warning("generate_segment_forecasts: son bin kapsaması %%%.1f — toplayıcı/aggregate gecikmiş olabilir",
+                           100 * recent_cov)
+        weather = await _weather_for(panel, max(fc.horizons) // bm) if fc.use_weather else None
+        res = await asyncio.to_thread(fc.predict, panel, weather)
+        t_pred = time.time() - t0 - t_panel
+        timings = {"panel_mode": mode, "panel_seconds": round(t_panel, 2), "predict_seconds": round(t_pred, 2)}
+        await _publish(res, fc, s, recent_cov, timings)
+        total = time.time() - t0
+        rss = current_rss_mb()
+        logger.info("generate_segment_forecasts: %d segment × %d ufuk, origin=%s, panel %s %.1fs, tahmin %.1fs, "
+                    "toplam %.1fs, RSS %s MB", len(res.seg_ids), len(res.horizons_min), res.origin_bin_start,
+                    mode, t_panel, t_pred, total, rss)
+    await _maybe_enqueue_backup(ctx, fc.version)
+    return {"issued_at": res.issued_at.isoformat(), "n_segments": len(res.seg_ids), "seconds": round(total, 1),
+            "rss_mb": rss, **timings}
+
+
+async def segment_forecast_startup(ctx: dict) -> dict | None:
+    """Açılıştan STARTUP_DELAY sonra (lokasyon catch-up'ı 15m'yi doldurmuş olsun): modeli yükler ve bir
+    tahmin üretir; Redis'teki tahminler restart'tan sonra ilk cron'u beklemez."""
+    return await generate_segment_forecasts(ctx)
+
+
+async def enqueue_segment_forecast_startup(ctx: dict) -> None:
+    redis = ctx.get("redis")
+    if redis is None:
+        return
+    try:
+        await redis.enqueue_job(STARTUP_JOB, _defer_by=STARTUP_DELAY)
+    except Exception:
+        logger.exception("segment_forecast_startup kuyruğa atılamadı")
+
+
+# ── Artefakt B2 yedeği ───────────────────────────────────────────────────────
+
+async def _maybe_enqueue_backup(ctx: dict, version: str) -> None:
+    """Etkin sürümün doğrulanmış B2 yedeği yoksa yedek job'unu kuyruğa at (6 saatte en çok bir kez)."""
+    from config.settings import get_settings
+    from src.infrastructure.cache.redis_manager import get_redis
+
+    settings = get_settings()
+    if not settings.archive.enabled or is_backed_up(settings.segment_forecast.artifacts_dir, version):
+        return
+    queue = ctx.get("redis")
+    if queue is None:
+        return
+    try:
+        redis = await get_redis()
+        if not await redis.set(ATTEMPT_KEY.format(version=version), _utcnow().isoformat(), nx=True,
+                               ex=int(BACKUP_ATTEMPT_TTL.total_seconds())):
+            return
+        await queue.enqueue_job(BACKUP_JOB, version)
+    except Exception:
+        logger.exception("backup_segment_artifact kuyruğa atılamadı (%s)", version)
+
+
+def _backup_marker(d: Path, remote_dir: str, now: datetime) -> dict:
+    from src.scripts.archive.checksum import sha1_file
+    from src.segment_forecast.model import MANIFEST
+
+    manifest = json.loads((d / MANIFEST).read_text(encoding="utf-8"))
+    files = {name: {**entry, "sha1": sha1_file(d / name)} for name, entry in manifest["files"].items()}
+    files[MANIFEST] = {"size": (d / MANIFEST).stat().st_size, "sha1": sha1_file(d / MANIFEST)}
+    return {"version": d.name, "remote_dir": remote_dir, "verified_at": now.isoformat(), "files": files}
+
+
+async def backup_segment_artifact(ctx: dict, version: str | None = None, backup: Any = None) -> dict | None:
+    """Sürüm klasörünü (manifest'teki dosyalar + manifest) B2'ye models/segment/<sürüm>/ olarak yükler.
+    Önce yerel manifest (boyut + sha256), sonra listelemeden boyut + B2 SHA-1 doğrulanır; tutarsa
+    b2_backup.json işareti yazılır, bir daha yüklenmez. Hata → warning (6 saat sonra yeniden denenir)."""
+    from config.settings import get_settings
+    from src.infrastructure.cache.redis_manager import get_redis
+    from src.infrastructure.notify import Level
+    from src.segment_forecast.model import MANIFEST, manifest_files, verify_manifest
+    from src.services.model_store import backup_version
+    from src.services.monitor_worker import build_alert_manager
+
+    settings = get_settings()
+    root = Path(settings.segment_forecast.artifacts_dir)
+    version = version or active_version(root)
+    if version is None:
+        return None
+    d = root / version
+    if is_backed_up(root, version):
+        return {"version": version, "status": "zaten yedekli"}
+    if not settings.archive.enabled:
+        logger.info("backup_segment_artifact: ARCHIVE_ENABLED=false — atlandı")
+        return None
+    alerts = build_alert_manager(await get_redis(), settings)
+    remote_dir = f"{settings.archive.b2_remote.rstrip('/')}/models/segment/{version}"
+    problems = await asyncio.to_thread(verify_manifest, d)
+    if problems:
+        detail = f"{d}: manifest tutmuyor, yüklenmedi: {'; '.join(problems)[:300]}"
+    else:
+        files = [d / MANIFEST, *manifest_files(d)]
+        try:
+            bad = await (backup or backup_version)(files, remote_dir, settings.archive, staging_root=root)
+        except Exception as exc:
+            bad, detail = None, f"{remote_dir}: {type(exc).__name__}: {str(exc)[:300]}"
+        else:
+            detail = f"{remote_dir}: boyut/SHA-1 tutmayan: {', '.join(bad)}" if bad else ""
+        if bad == []:
+            marker = await asyncio.to_thread(_backup_marker, d, remote_dir, _utcnow())
+            (d / BACKUP_MARKER).write_text(json.dumps(marker, indent=2), encoding="utf-8")
+            await alerts.resolve(BACKUP_ALERT_KEY)
+            logger.info("backup_segment_artifact: %s → %s doğrulandı (%d dosya)", version, remote_dir, len(files))
+            return {"version": version, "status": "yedeklendi", "remote_dir": remote_dir}
+    logger.error("backup_segment_artifact: %s", detail)
+    await alerts.fire(BACKUP_ALERT_KEY, Level.WARNING, BACKUP_ALERT_TITLE,
+                      detail + f". {int(BACKUP_ATTEMPT_TTL.total_seconds() // 3600)} saat sonra yeniden denenir "
+                      "(docs/ops.md \"Segment tahmini\").")
+    return {"version": version, "status": "hata", "detail": detail}
 
 
 # ── Job: online değerlendirme ────────────────────────────────────────────────
 
+def metrics_row(j: pd.DataFrame, pj: pd.DataFrame) -> dict:
+    """Saatin (hedef bin'ler birleşik) toplu doğruluğu. j: speed, cls, speed_kmh, congestion_class;
+    pj: persistence (p = origin bin'inin gerçek hızı) + speed_kmh, congestion_class."""
+    from src.segment_forecast.evaluate import class_metrics, regression_metrics
+
+    true_cls = j["congestion_class"].fillna(0).to_numpy(int)
+    pred, true = j["speed"].to_numpy(np.float32), j["speed_kmh"].to_numpy(np.float32)
+    m = regression_metrics(pred, true)
+    c = class_metrics(j["cls"].to_numpy(int), true_cls)
+    jam = true_cls >= 3
+    mj = regression_metrics(pred[jam], true[jam])
+    pm, pmj = {}, {}
+    if len(pj):
+        p, pt = pj["p"].to_numpy(np.float32), pj["speed_kmh"].to_numpy(np.float32)
+        pjam = pj["congestion_class"].fillna(0).to_numpy(int) >= 3
+        pm, pmj = regression_metrics(p, pt), regression_metrics(p[pjam], pt[pjam])
+    return {
+        "n": m.get("n", 0), "mae": m.get("mae_kmh"), "rmse": m.get("rmse_kmh"),
+        "acc": c.get("class_acc"), "mf1": c.get("macro_f1"), "w1": c.get("class_within1"),
+        "jp": c.get("jam_precision"), "jr": c.get("jam_recall"),
+        "jn": mj.get("n", 0), "jmae": mj.get("mae_kmh"),
+        "pmae": pm.get("mae_kmh"), "pjmae": pmj.get("mae_kmh"),
+    }
+
+
 async def evaluate_segment_forecasts(ctx: dict) -> int:
-    """Önceki tam saatin 4 hedef bin'i için her ufkun tahminini gerçekleşenle karşılaştır."""
+    """Önceki tam saatin hedef bin'lerini her ufkun tahminiyle karşılaştırır; ufuk başına saatlik tek satır
+    (target_bin = saat başı). Segment başına satır yazılmaz. 90 günden eski satırlar silinir."""
     from sqlalchemy import text
 
     from src.infrastructure.cache.redis_manager import get_redis
     from src.infrastructure.database.connection import AsyncSessionLocal
-    from src.segment_forecast.evaluate import class_metrics, regression_metrics
 
     s = _settings()
     bm = s.bin_minutes
-    now = datetime.now(timezone.utc)
-    hour_end = now.replace(minute=0, second=0, microsecond=0)
-    targets = [hour_end - timedelta(hours=1) + timedelta(minutes=bm * i) for i in range(60 // bm)]
+    hour = _utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    targets = [hour + timedelta(minutes=bm * i) for i in range(60 // bm)]
     redis = await get_redis()
+    runs: dict[datetime, dict | None] = {}
+    bins: dict[datetime, pd.DataFrame] = {}
     written = 0
 
+    async def run_at(origin: datetime) -> dict | None:
+        if origin not in runs:
+            blob = await redis.get(RUN_KEY.format(origin=origin.isoformat()))
+            runs[origin] = _decode_run(blob) if blob else None
+        return runs[origin]
+
     async def bins_at(session, ts: datetime) -> pd.DataFrame:
-        rows = (await session.execute(text(
-            "SELECT segment_id, speed_kmh, congestion_class FROM segment_traffic_15m WHERE bin_start = :t"
-        ), {"t": ts})).all()
-        return pd.DataFrame(rows, columns=["segment_id", "speed_kmh", "congestion_class"]).set_index("segment_id")
+        if ts not in bins:
+            rows = (await session.execute(text(
+                "SELECT segment_id, speed_kmh, congestion_class FROM segment_traffic_15m WHERE bin_start = :t"
+            ), {"t": ts})).all()
+            bins[ts] = pd.DataFrame(rows, columns=["segment_id", "speed_kmh", "congestion_class"]).set_index("segment_id")
+        return bins[ts]
 
     async with AsyncSessionLocal() as session:
-        for tgt in targets:
-            actual = await bins_at(session, tgt)
-            if actual.empty:
-                continue
-            for h in s.horizons:
+        for h in s.horizons:
+            parts, pers, version, served = [], [], None, None
+            for tgt in targets:
                 origin = tgt - timedelta(minutes=h)
-                blob = await redis.get(f"segfc:run:{origin.isoformat()}")
-                if not blob:
+                run = await run_at(origin)
+                if run is None:
                     continue
-                run = _decode_run(blob)
-                hi = np.where(run["horizons"] == h)[0]
-                if not len(hi):
+                idx = np.where(run["horizons"] == h)[0]
+                actual = await bins_at(session, tgt)
+                if not len(idx) or actual.empty:
                     continue
                 pred = pd.DataFrame({
-                    "speed": run["speed"][hi[0]].astype(np.float32),
-                    "cls": run["cls"][hi[0]],
+                    "speed": run["speed"][idx[0]].astype(np.float32),
+                    "cls": run["cls"][idx[0]],
                 }, index=run["seg_ids"].astype(int))
-                j = pred.join(actual, how="inner")
-                if j.empty:
-                    continue
-                m = regression_metrics(j["speed"].to_numpy(), j["speed_kmh"].to_numpy(np.float32))
-                c = class_metrics(j["cls"].to_numpy(), j["congestion_class"].fillna(0).to_numpy(int))
+                parts.append(pred.join(actual, how="inner"))
+                version = str(run["version"]) if "version" in run else version
+                served = str(run["served"][idx[0]]) if "served" in run else served
                 orig = await bins_at(session, origin)
-                pj = orig[["speed_kmh"]].rename(columns={"speed_kmh": "p"}).join(actual, how="inner")
-                pm = regression_metrics(pj["p"].to_numpy(np.float32), pj["speed_kmh"].to_numpy(np.float32)) if len(pj) else {}
-                await session.execute(text("""
-                    INSERT INTO segment_forecast_metrics
-                        (target_bin, horizon_min, model_version, n, mae_kmh, rmse_kmh, class_acc,
-                         class_within1, jam_precision, jam_recall, persistence_mae_kmh)
-                    VALUES (:t, :h, :v, :n, :mae, :rmse, :acc, :w1, :jp, :jr, :pmae)
-                    ON CONFLICT (target_bin, horizon_min) DO UPDATE SET
-                        model_version = EXCLUDED.model_version, n = EXCLUDED.n, mae_kmh = EXCLUDED.mae_kmh,
-                        rmse_kmh = EXCLUDED.rmse_kmh, class_acc = EXCLUDED.class_acc,
-                        class_within1 = EXCLUDED.class_within1, jam_precision = EXCLUDED.jam_precision,
-                        jam_recall = EXCLUDED.jam_recall, persistence_mae_kmh = EXCLUDED.persistence_mae_kmh,
-                        evaluated_at = now()
-                """), {
-                    "t": tgt, "h": h, "v": _forecaster.version if _forecaster else None, "n": m.get("n", 0),
-                    "mae": m.get("mae_kmh"), "rmse": m.get("rmse_kmh"), "acc": c.get("class_acc"),
-                    "w1": c.get("class_within1"), "jp": c.get("jam_precision"), "jr": c.get("jam_recall"),
-                    "pmae": pm.get("mae_kmh"),
-                })
-                written += 1
+                pers.append(orig[["speed_kmh"]].rename(columns={"speed_kmh": "p"}).join(actual, how="inner"))
+            j = pd.concat(parts) if parts else pd.DataFrame()
+            if j.empty:
+                continue
+            row = metrics_row(j, pd.concat(pers) if pers else pd.DataFrame())
+            await session.execute(text(_METRICS_UPSERT_SQL), {"t": hour, "h": h, "v": version, "served": served, **row})
+            written += 1
+        await session.execute(text("DELETE FROM segment_forecast_metrics WHERE target_bin < :cut"),
+                              {"cut": hour - METRICS_RETENTION})
         await session.commit()
-    logger.info("evaluate_segment_forecasts: %d (hedef, ufuk) değerlendirildi", written)
+    logger.info("evaluate_segment_forecasts: %s saati, %d ufuk değerlendirildi", hour.isoformat(), written)
     return written
 
 
@@ -455,17 +716,11 @@ async def _db_bin_hours(lo: datetime, hi: datetime) -> set[datetime]:
     return {r[0].astimezone(timezone.utc) for r in rows}
 
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 async def export_daily_segment_bins(ctx: dict, max_days_back: int = 20) -> list[str]:
     """Son günleri (bugün hariç) segment_traffic_15m'den bin deposuna yazar ya da onarır: gün depoda
     yoksa ya da 15m'de depoda hiç bin'i olmayan saatler varsa, o saatler merge_day ile eklenir
     (mevcut satırlar kalır). Böylece kısmi kaynakla kısalmış bir gün 15m retention'ı (21 gün)
     içinde kendiliğinden tamamlanır."""
-    import asyncio
-
     import pyarrow as pa
 
     from src.segment_forecast.store import BinStore, hour_ranges
@@ -473,8 +728,8 @@ async def export_daily_segment_bins(ctx: dict, max_days_back: int = 20) -> list[
     store = BinStore(_settings().bins_dir)
     today = _utcnow().date()
     first = today - timedelta(days=max_days_back)
-    window_lo = datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
-    window_hi = datetime(today.year, today.month, today.day, tzinfo=timezone.utc)
+    window_lo = _day_start(first)
+    window_hi = _day_start(today)
     db_hours: dict[date, set[int]] = {}
     for h in await _db_bin_hours(window_lo, window_hi):
         db_hours.setdefault(h.date(), set()).add(h.hour)
@@ -485,7 +740,7 @@ async def export_daily_segment_bins(ctx: dict, max_days_back: int = 20) -> list[
         need = sorted(db_hours.get(day, set()) - await asyncio.to_thread(store.day_hours, day))
         if not need:
             continue
-        lo = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        lo = _day_start(day)
         df = await _fetch_bins_db(lo + timedelta(hours=need[0]), lo + timedelta(hours=need[-1] + 1))
         if not df.empty:
             df = df[df["bin_start"].dt.hour.isin(need)]
@@ -505,24 +760,24 @@ async def export_daily_segment_bins(ctx: dict, max_days_back: int = 20) -> list[
 # ── Job: haftalık profil yenileme ────────────────────────────────────────────
 
 async def refresh_segment_profile(ctx: dict) -> dict | None:
-    import asyncio
-
+    global _forecaster_key
     from src.segment_forecast.store import BinStore
 
     s = _settings()
-    fc = _get_forecaster()
+    fc = await asyncio.to_thread(_get_forecaster)
     if fc is None:
         return None
     await export_daily_segment_bins(ctx)
     store = BinStore(s.bins_dir)
-    end = pd.Timestamp(datetime.now(timezone.utc).date(), tz="UTC")
+    end = pd.Timestamp(_utcnow().date(), tz="UTC")
     try:
-        info = await asyncio.to_thread(fc.refresh_profile, store, end, s.profile_window_days)
+        info = await asyncio.to_thread(fc.refresh_profile, store, end, s.profile_window_days, PROFILE_CHUNK_ROWS)
     except ValueError as e:
         logger.warning("refresh_segment_profile atlandı: %s", e)
         return None
-    path = fc.save_profile(s.artifacts_dir)
+    path = await asyncio.to_thread(fc.save_profile, s.artifacts_dir)
+    # Bellekteki model yeni profili zaten taşıyor; mtime değişti diye artefakt yeniden yüklenmesin
+    if _forecaster is fc:
+        _forecaster_key = _profile_key(Path(s.artifacts_dir), fc.version)
     logger.info("refresh_segment_profile: %s → %s", info, path)
     return info
-
-

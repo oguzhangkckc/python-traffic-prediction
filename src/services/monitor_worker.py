@@ -36,8 +36,10 @@ from src.services.monitor_checks import (
     check_job_heartbeat,
     check_predictions,
     check_predictions_degraded,
+    check_redis_memory,
     check_restore_drill,
     check_secret_expiry,
+    check_segment_model,
     check_tkm_frozen,
     check_tkm_schema,
 )
@@ -440,6 +442,20 @@ async def run_checks(
     async def predictions() -> None:
         results.append(check_predictions(await latest_prediction_at(), now))
 
+    async def segment_model() -> None:
+        from src.services.segment_forecast_worker import active_version
+
+        seg = settings.segment_forecast
+        version = active_version(seg.artifacts_dir)
+        results.append(check_segment_model(seg.enabled, version, seg.artifacts_dir))
+        status["segfc_version"] = version
+
+    async def redis_memory() -> None:
+        info = await redis.info("memory")
+        used, maxmemory = info.get("used_memory"), info.get("maxmemory")
+        results.append(check_redis_memory(used, maxmemory, info.get("maxmemory_policy")))
+        status["redis_used_pct"] = round(100 * used / maxmemory, 1) if used and maxmemory else None
+
     async def location_data() -> None:
         # Eşlemesiz lokasyonların canlı kaynağı yok (Faz 3b'ye kadar tasarım gereği degraded);
         # alarm yalnız eşlemelilerde, eşlemesizler health durumunda listelenir.
@@ -474,6 +490,8 @@ async def run_checks(
     await guarded("restore_drill", restore_drill)
     await guarded("disk", disk)
     await guarded("predictions", predictions)
+    await guarded("segment_model", segment_model)
+    await guarded("redis_memory", redis_memory)
     await guarded("location_data", location_data)
     await guarded("secrets", secrets)
     await guarded("calendar", calendar)

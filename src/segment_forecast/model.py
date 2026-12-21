@@ -7,16 +7,21 @@ yerine her ufuk kendi modeline sahip → hata birikmesi yok.
 
 Zaman bölmesi (sızıntısız):
     [ ilk min_history gün: yalnızca geçmiş ] [ eğitim origin'leri ] [ doğrulama (val_days) ] [ test (test_days) ]
+    - Depoda min_day_hours'tan az saati olan UTC günleri (parça günler) baştan/sondan kırpılır, aradakiler
+      maskelenir: eğitim hedefi, origin'i, profil, serbest akış hızı, sınıf eşikleri ve backtest dışında.
     - Eğitim hedefleri doğrulama başlangıcından önce biter.
     - Erken durdurma doğrulama döneminde, raporlanan metrikler test döneminde (hiç görülmemiş).
     - Profil blok blok, yalnızca geçmiş veriden hesaplanır.
     - refit=True ise test sonrası tüm veriyle, bulunan iterasyon sayısıyla yeniden eğitilir
       (production modeli en güncel haftaları da görür).
+    - Ufuk başına sunum (meta.serving): model en iyi baseline'dan MAE'de serve_min_gain iyi değilse
+      canlıda o ufukta baseline (persistence ya da profil) sunulur.
 
 Artefakt düzeni:
-    <models_dir>/segment_forecast/<version>/
+    <artifacts_dir>/<version>/
         meta.json  segments.parquet  profile.npz  graph.npz  model_h{dk}.txt  report.md
-    <models_dir>/segment_forecast/LATEST     (aktif sürüm adı)
+        manifest.json   dosya başına boyut + sha256 (kopyalama/B2 yedeği doğrulaması)
+    <artifacts_dir>/LATEST     (aktif sürüm adı; yalnız manifest doğrulanınca yazılır)
 """
 
 from __future__ import annotations
@@ -24,16 +29,18 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import resource
+import sys
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from src.segment_forecast.calendar import calendar_arrays
-from src.segment_forecast.evaluate import evaluate_horizon, format_report
+from src.segment_forecast.evaluate import SERVE_MIN_GAIN, evaluate_horizon, format_report, select_serving
 from src.segment_forecast.features import (
     CATEGORICAL_FEATURES,
     FeatureContext,
@@ -58,6 +65,9 @@ from src.segment_forecast.weather import weather_arrays
 logger = logging.getLogger(__name__)
 
 DEFAULT_HORIZONS = [15, 30, 60, 120, 180, 360, 720, 1440]
+MANIFEST = "manifest.json"
+# profile.npz haftalık yenilenir (manifest girişi güncellenir); önceki profil ve yedek işareti doğrulanmaz
+MANIFEST_EXCLUDE = frozenset({MANIFEST, "profile.prev.npz", "b2_backup.json"})
 
 
 @dataclass
@@ -70,6 +80,7 @@ class TrainConfig:
     profile_refresh_days: int = 7
     min_history_days: int = 7
     min_coverage: float = 0.05
+    min_day_hours: int = 20
     ff_quantile: float = 90.0
     max_train_rows: int = 1_500_000
     max_val_rows: int = 300_000
@@ -86,10 +97,103 @@ class TrainConfig:
     num_threads: int = 0
     refit: bool = True
     use_weather: bool = False
+    serve_min_gain: float = SERVE_MIN_GAIN
     seed: int = 42
 
 
 # ── Artefakt ──────────────────────────────────────────────────────────────────
+
+class BoosterSet(dict):
+    """Ufuk → LightGBM Booster. Diskten ilk kullanımda yüklenir: baseline sunulan ufukların modeli
+    canlıda belleğe hiç girmez."""
+
+    def __init__(self, files: dict[int, Path] | None = None, loaded: dict | None = None) -> None:
+        super().__init__(loaded or {})
+        self._files = dict(files or {})
+
+    def __missing__(self, h):
+        import lightgbm as lgb
+
+        path = self._files.get(int(h))
+        if path is None:
+            raise KeyError(h)
+        booster = lgb.Booster(model_file=str(path))
+        self[int(h)] = booster
+        return booster
+
+
+def _manifest_entry(path: Path) -> dict:
+    from src.scripts.archive.checksum import sha256_file
+
+    return {"size": path.stat().st_size, "sha256": sha256_file(path)}
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def manifest_files(d: Path) -> list[Path]:
+    return sorted(p for p in Path(d).iterdir()
+                  if p.is_file() and p.name not in MANIFEST_EXCLUDE and not p.name.endswith(".tmp"))
+
+
+def write_manifest(d: Path) -> Path:
+    d = Path(d)
+    files = {p.name: _manifest_entry(p) for p in manifest_files(d)}
+    _write_json_atomic(d / MANIFEST, {"version": d.name, "files": files})
+    return d / MANIFEST
+
+
+def update_manifest_entry(d: Path, name: str) -> None:
+    path = Path(d) / MANIFEST
+    if not path.exists():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.setdefault("files", {})[name] = _manifest_entry(Path(d) / name)
+    _write_json_atomic(path, data)
+
+
+def verify_manifest(d: Path) -> list[str]:
+    """Manifest'e uymayan dosyalar ("ad: neden"); boş liste = doğrulandı."""
+    d = Path(d)
+    path = d / MANIFEST
+    if not path.exists():
+        return [f"{MANIFEST}: yok"]
+    expected = json.loads(path.read_text(encoding="utf-8")).get("files") or {}
+    if not expected:
+        return [f"{MANIFEST}: dosya listesi boş"]
+    problems = []
+    for name, want in sorted(expected.items()):
+        p = d / name
+        if not p.is_file():
+            problems.append(f"{name}: yok")
+            continue
+        got = _manifest_entry(p)
+        if got["size"] != want.get("size"):
+            problems.append(f"{name}: boyut {got['size']} ≠ {want.get('size')}")
+        elif got["sha256"] != want.get("sha256"):
+            problems.append(f"{name}: sha256 uyuşmuyor")
+    return problems
+
+
+def write_latest(root: Path, version: str) -> None:
+    tmp = Path(root) / "LATEST.tmp"
+    tmp.write_text(version)
+    tmp.replace(Path(root) / "LATEST")
+
+
+def activate_version(root: Path, version: str) -> list[str]:
+    """Manifest doğrulanırsa LATEST'i atomik olarak sürüme çevirir; sorun listesi döner (boş = etkin)."""
+    d = Path(root) / version
+    if not (d / "meta.json").exists():
+        return [f"{d}: meta.json yok"]
+    problems = verify_manifest(d)
+    if not problems:
+        write_latest(root, version)
+    return problems
+
 
 @dataclass
 class Artifact:
@@ -103,6 +207,7 @@ class Artifact:
     boosters: dict[int, object]
 
     def save(self, root: Path, make_latest: bool = True) -> Path:
+        """Dosyaları yazar. report.md gibi sonradan eklenenler için write_manifest'i yeniden çağırın."""
         d = Path(root) / self.version
         d.mkdir(parents=True, exist_ok=True)
         pd.DataFrame({
@@ -131,16 +236,13 @@ class Artifact:
         meta = dict(self.meta)
         meta["district_names"] = self.district_names
         (d / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_manifest(d)
         if make_latest:
-            tmp = Path(root) / "LATEST.tmp"
-            tmp.write_text(self.version)
-            tmp.replace(Path(root) / "LATEST")
+            write_latest(root, self.version)
         return d
 
     @classmethod
     def load(cls, root: Path, version: str | None = None) -> "Artifact":
-        import lightgbm as lgb
-
         root = Path(root)
         if version is None:
             version = (root / "LATEST").read_text().strip()
@@ -159,7 +261,7 @@ class Artifact:
         z = np.load(d / "profile.npz")
         profile = Profile(z["dow"].astype(np.float32), z["daytype"].astype(np.float32), z["amp"])
         graph = SegmentGraph.load(d / "graph.npz")
-        boosters = {int(h): lgb.Booster(model_file=str(d / f"model_h{h}.txt")) for h in meta["horizons_min"]}
+        boosters = BoosterSet({int(h): d / f"model_h{h}.txt" for h in meta["horizons_min"]})
         return cls(version, seg_ids, statics, profile, graph, meta.get("district_names", []), meta, boosters)
 
 
@@ -183,8 +285,10 @@ def _lgb_params(cfg: TrainConfig) -> dict:
     }
 
 
-def sample_pairs(ctx: FeatureContext, o_lo: int, o_hi: int, k: int, n_max: int, rng: np.random.Generator):
-    """[o_lo, o_hi) origin aralığından hedefi geçerli (segment, origin) çiftleri."""
+def sample_pairs(ctx: FeatureContext, o_lo: int, o_hi: int, k: int, n_max: int, rng: np.random.Generator,
+                 origin_ok: np.ndarray | None = None):
+    """[o_lo, o_hi) origin aralığından hedefi geçerli (segment, origin) çiftleri. origin_ok (T,) verilirse
+    yalnız origin'i True olan kolonlardan (parça günler dışı)."""
     block_of = ctx.bank.block_of
     valid_o = np.where(block_of[: ctx.T] >= 0)[0]
     if len(valid_o) == 0:
@@ -199,6 +303,8 @@ def sample_pairs(ctx: FeatureContext, o_lo: int, o_hi: int, k: int, n_max: int, 
         si, oi = np.meshgrid(np.arange(S), np.arange(o_lo, o_hi), indexing="ij")
         si, oi = si.ravel(), oi.ravel()
         ok = np.isfinite(ctx.R[si, oi + k])
+        if origin_ok is not None:
+            ok &= origin_ok[oi]
         si, oi = si[ok], oi[ok]
         if len(si) > n_max:
             pick = rng.choice(len(si), n_max, replace=False)
@@ -210,6 +316,8 @@ def sample_pairs(ctx: FeatureContext, o_lo: int, o_hi: int, k: int, n_max: int, 
         si = rng.integers(0, S, m)
         oi = rng.integers(o_lo, o_hi, m)
         ok = np.isfinite(ctx.R[si, oi + k])
+        if origin_ok is not None:
+            ok &= origin_ok[oi]
         out_s.append(si[ok])
         out_o.append(oi[ok])
         got += int(ok.sum())
@@ -225,11 +333,55 @@ def _utc_or(ts, default: pd.Timestamp) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tz is None else ts.tz_convert("UTC")
 
 
-def _persistence_ratio(f: dict) -> np.ndarray:
+def persistence_ratio(f: dict) -> np.ndarray:
+    """Origin bin'inin oranı; yoksa son 1 saatteki son değer, o da yoksa profil. Backtest ve canlı aynı."""
     r = f["r0"].copy()
     for alt in ("r1", "r2", "r3", "prof_t"):
         r = np.where(np.isfinite(r), r, f[alt])
-    return r
+    return np.clip(r, 0.0, RATIO_MAX)
+
+
+def profile_ratio(f: dict) -> np.ndarray:
+    return np.clip(f["prof_t"], 0.0, RATIO_MAX)
+
+
+def model_ratio(f: dict, residual: np.ndarray) -> np.ndarray:
+    return np.clip(f["prof_t"] + residual, 0.02, RATIO_MAX)
+
+
+def peak_rss_mb() -> float:
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(r / 2**20 if sys.platform == "darwin" else r / 1024, 1)
+
+
+def partial_days(store: BinStore, first: date, last: date, min_hours: int) -> dict[date, int]:
+    """[first, last] UTC günlerinden depoda min_hours'tan az saati olanlar → saat sayısı (yok = 0)."""
+    out = {}
+    day = first
+    while day <= last:
+        n = len(store.day_hours(day))
+        if n < min_hours:
+            out[day] = n
+        day += timedelta(days=1)
+    return out
+
+
+def _full_day_bounds(store: BinStore, start: pd.Timestamp, end: pd.Timestamp, min_hours: int
+                     ) -> tuple[pd.Timestamp, pd.Timestamp, dict[date, int], dict[date, int]]:
+    """Baştaki/sondaki parça günler kırpılır. Döner: yeni sınırlar, aralıktaki tüm parça günler (rapor) ve
+    kırpılmadan kalan aradakiler (maskelenecek)."""
+    first, last = start.date(), (end - pd.Timedelta(microseconds=1)).date()
+    partial = partial_days(store, first, last, min_hours)
+    while first <= last and first in partial:
+        first += timedelta(days=1)
+    while last >= first and last in partial:
+        last -= timedelta(days=1)
+    if first > last:
+        raise ValueError(f"Depoda {start.date()} → {end.date()} arasında ≥ {min_hours} saatlik gün yok")
+    new_start = max(start, pd.Timestamp(first, tz="UTC"))
+    new_end = min(end, pd.Timestamp(last + timedelta(days=1), tz="UTC"))
+    inner = {d: n for d, n in partial.items() if first <= d <= last}
+    return new_start, new_end, partial, inner
 
 
 def _build_context(panel: Panel, cal, cfg: TrainConfig, T_ext: int, stat_cols: np.ndarray, geom, district_names,
@@ -283,6 +435,10 @@ def train(
         raise ValueError(f"Bin deposu boş: {store.root}")
     start = _utc_or(start, pd.Timestamp(days[0]))
     end = _utc_or(end, pd.Timestamp(days[-1]) + pd.Timedelta(days=1))
+    start, end, excluded, masked = _full_day_bounds(store, start, end, cfg.min_day_hours)
+    if excluded:
+        logger.info("Parça günler (< %d saat) dışarıda: %s", cfg.min_day_hours,
+                    ", ".join(f"{d} ({n} sa)" for d, n in sorted(excluded.items())))
     bm = cfg.bin_minutes
     per_day = 1440 // bm
     ks = {h: h // bm for h in cfg.horizons_min}
@@ -294,6 +450,14 @@ def train(
     panel = load_panel(store, start, end, bm, min_coverage=cfg.min_coverage)
     T = panel.T
     T_ext = T + max_k
+    origin_ok = np.ones(T, dtype=bool)
+    masked_cols = []
+    for d in masked:
+        lo = panel.index_of(pd.Timestamp(d, tz="UTC"))
+        panel.speed[:, lo:lo + per_day] = np.nan
+        panel.cc[:, lo:lo + per_day] = 0
+        origin_ok[lo:lo + per_day] = False
+        masked_cols.append(lo)
     logger.info("Panel: %d segment × %d bin (%.1f gün), kapsama %.1f%%", panel.S, T, T / per_day, 100 * panel.coverage())
     cal = calendar_arrays(panel.times(extra=max_k), bm)
     weather = weather_arrays(weather_df, panel.times(extra=max_k)) if cfg.use_weather else None
@@ -306,6 +470,9 @@ def train(
             f"Yetersiz veri: en az {cfg.min_history_days + 7 + cfg.val_days + cfg.test_days} gün gerekli, "
             f"elde {T / per_day:.1f} gün var. --test-days/--val-days düşürülebilir."
         )
+
+    def full_days(lo: int, hi: int) -> int:
+        return (hi - lo) // per_day - sum(1 for c in masked_cols if lo <= c < hi)
 
     geom = load_geometry(geometry_path) if geometry_path else None
     graph = build_graph(panel.seg_ids, geom)
@@ -320,8 +487,8 @@ def train(
     for h in cfg.horizons_min:
         k = ks[h]
         t0 = time.time()
-        si, oi = sample_pairs(ctx, 0, val_start - k, k, cfg.max_train_rows, rng)
-        sv, ov = sample_pairs(ctx, val_start, test_start - k, k, cfg.max_val_rows, rng)
+        si, oi = sample_pairs(ctx, 0, val_start - k, k, cfg.max_train_rows, rng, origin_ok)
+        sv, ov = sample_pairs(ctx, val_start, test_start - k, k, cfg.max_val_rows, rng, origin_ok)
         X = ctx.matrix(si, oi, k, names)
         y = ctx.target_residual(si, oi, k, X[:, names.index("prof_t")])
         Xv = ctx.matrix(sv, ov, k, names)
@@ -334,12 +501,12 @@ def train(
         gc.collect()
 
         # test değerlendirmesi
-        st_, ot_ = sample_pairs(ctx, test_start, T - k, k, cfg.max_test_rows, rng)
+        st_, ot_ = sample_pairs(ctx, test_start, T - k, k, cfg.max_test_rows, rng, origin_ok)
         f = ctx.build(st_, ot_, k, use_weather=cfg.use_weather)
         Xt = np.column_stack([f[n] for n in names]).astype(np.float32)
-        r_model = np.clip(f["prof_t"] + booster.predict(Xt, num_iteration=best_iters[h]), 0.02, RATIO_MAX)
-        r_pers = np.clip(_persistence_ratio(f), 0.0, RATIO_MAX)
-        r_prof = np.clip(f["prof_t"], 0.0, RATIO_MAX)
+        r_model = model_ratio(f, booster.predict(Xt, num_iteration=best_iters[h]))
+        r_pers = persistence_ratio(f)
+        r_prof = profile_ratio(f)
         ff = ctx.st.ff[st_]
         thr = ctx.st.thresholds[st_]
         true_kmh = panel.speed[st_, ot_ + k]
@@ -347,7 +514,7 @@ def train(
         preds = {"model": r_model * ff, "persistence": r_pers * ff, "profile": r_prof * ff}
         pcls = {n: ratio_to_class(v / ff, thr) for n, v in preds.items()}
         oracle = ratio_to_class(ctx.R[st_, ot_ + k], thr)
-        m = evaluate_horizon(preds, pcls, true_kmh, true_cls, f["slot_t"], st_, bm, oracle)
+        m = evaluate_horizon(preds, pcls, true_kmh, true_cls, f["slot_t"], st_, bm, oracle, dow_t=f["dow_t"])
         m["train_rows"] = int(len(si))
         m["best_iteration"] = best_iters[h]
         metrics[str(h)] = m
@@ -361,6 +528,9 @@ def train(
             100 * (m["model"].get("class_acc") or 0), best_iters[h], time.time() - t0,
         )
 
+    serving = select_serving(metrics, cfg.serve_min_gain)
+    logger.info("Sunum: %s", {h: v["kind"] for h, v in serving.items()})
+
     # ── 2) Refit: tüm veriyle production modeli ──
     if cfg.refit:
         del ctx, test_boosters
@@ -369,7 +539,7 @@ def train(
         boosters = {}
         for h in cfg.horizons_min:
             k = ks[h]
-            si, oi = sample_pairs(ctx, 0, T - k, k, cfg.max_train_rows, rng)
+            si, oi = sample_pairs(ctx, 0, T - k, k, cfg.max_train_rows, rng, origin_ok)
             X = ctx.matrix(si, oi, k, names)
             y = np.clip(ctx.target_residual(si, oi, k, X[:, names.index("prof_t")]), -RATIO_MAX, RATIO_MAX)
             boosters[h] = _train_one(X, y, None, None, names, cfg, num_rounds=int(best_iters[h] * 1.1))
@@ -395,20 +565,30 @@ def train(
         "use_weather": cfg.use_weather,
         "data_start": str(panel.t0),
         "data_end": str(panel.t0 + T * panel.bin_delta),
+        "train_start": str(panel.t0),
         "test_start": str(panel.t0 + test_start * panel.bin_delta),
         "val_start": str(panel.t0 + val_start * panel.bin_delta),
+        "train_days": full_days(0, val_start),
+        "train_origin_days": full_days(cfg.min_history_days * per_day, val_start),
+        "min_history_days": cfg.min_history_days,
+        "min_day_hours": cfg.min_day_hours,
+        "excluded_days": [{"day": d.isoformat(), "hours": n} for d, n in sorted(excluded.items())],
         "n_segments": int(panel.S),
         "coverage": round(panel.coverage(), 4),
         "best_iterations": {str(h): v for h, v in best_iters.items()},
+        "serving": serving,
+        "serve_min_gain": cfg.serve_min_gain,
         "metrics": metrics,
         "feature_importance": importances,
         "config": asdict(cfg),
         "refit": cfg.refit,
         "train_seconds": round(time.time() - t_all, 1),
+        "peak_rss_mb": peak_rss_mb(),
     }
     art = Artifact(version, panel.seg_ids, ctx.st, live_profile, graph, district_names, meta, boosters)
-    d = art.save(Path(out_root))
-    report = format_report(metrics, meta)
-    (d / "report.md").write_text(report, encoding="utf-8")
-    logger.info("Artefakt kaydedildi: %s (%.0f s)", d, time.time() - t_all)
+    d = art.save(Path(out_root), make_latest=False)
+    (d / "report.md").write_text(format_report(metrics, meta), encoding="utf-8")
+    write_manifest(d)
+    write_latest(Path(out_root), version)
+    logger.info("Artefakt kaydedildi: %s (%.0f s, tepe RSS %.0f MB)", d, time.time() - t_all, meta["peak_rss_mb"])
     return art, metrics

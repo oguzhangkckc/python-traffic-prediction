@@ -5,8 +5,10 @@ Takvim yardımcıları: yerel saat dilimi, gün tipi, resmi/dini tatiller.
 
 Tatil bilgisinin tek kaynağı src/data/preprocessors/holiday_calendar.py (holidays paketi +
 calendar_overrides istisnaları). Burada segment modelinin anlamı korunur:
-  holiday  = resmi tatil (istisnalar dahil) — profil için pazar sayılır
+  holiday  = resmi tatil (istisnalar dahil)
   half_day = arife ve 28 Ekim (tam gün tatil olanlar hariç)
+  dow = 6  = resmi tatil ∪ Ramazan/Kurban arifesi (holiday_calendar.is_holiday, 28 Ekim hariç):
+             profil ve gün tipi bu günleri Pazar sayar (lokasyon profiliyle aynı kural, Faz 5b)
 Ek tatil / köprü günleri için SEGFC_EXTRA_HOLIDAYS="2026-12-31,2027-01-02" gibi bir liste
 verilebilir (admin panelindeki takvim istisnaları tercih edilmeli).
 """
@@ -33,6 +35,10 @@ def _extra_holidays(raw: str) -> frozenset[date]:
 def _day_flags(d: date, extra: frozenset[date]) -> tuple[bool, bool]:
     holiday = d in extra or hc.is_official_holiday(d)
     return holiday, (not holiday) and hc.is_half_day(d)
+
+
+def _sunday_like(d: date, extra: frozenset[date]) -> bool:
+    return d in extra or hc.is_holiday(d)
 
 
 def _year_range() -> range:
@@ -82,7 +88,7 @@ def calendar_arrays(bin_starts_utc: pd.DatetimeIndex, bin_minutes: int) -> dict[
 
     Döner (hepsi uzunluk T):
         slot      : günün kaçıncı bin'i (yerel), 0..(1440/bin_minutes - 1)
-        dow       : 0=Pzt..6=Paz; resmi tatiller 6 (pazar) olarak işaretlenir (profil için)
+        dow       : 0=Pzt..6=Paz; resmi tatil ve dini arife 6 (pazar) olarak işaretlenir (profil için)
         dow_raw   : tatil düzeltmesi olmadan gerçek gün
         daytype   : 0 hafta içi / 1 cumartesi / 2 pazar+tatil
         holiday   : 1/0
@@ -98,11 +104,12 @@ def calendar_arrays(bin_starts_utc: pd.DatetimeIndex, bin_minutes: int) -> dict[
 
     local_dates = local.date
     extra = _extra_holidays(os.getenv("SEGFC_EXTRA_HOLIDAYS", ""))
-    flags = {d: _day_flags(d, extra) for d in set(local_dates)}
+    flags = {d: (*_day_flags(d, extra), _sunday_like(d, extra)) for d in set(local_dates)}
     holiday = np.fromiter((flags[d][0] for d in local_dates), dtype=np.int8, count=len(local_dates))
     half_day = np.fromiter((flags[d][1] for d in local_dates), dtype=np.int8, count=len(local_dates))
+    sunday = np.fromiter((flags[d][2] for d in local_dates), dtype=bool, count=len(local_dates))
 
-    dow = np.where(holiday == 1, 6, dow_raw).astype(np.int8)
+    dow = np.where(sunday, 6, dow_raw).astype(np.int8)
     daytype = np.where(dow == 6, DAYTYPE_SUNDAY, np.where(dow == 5, DAYTYPE_SATURDAY, DAYTYPE_WEEKDAY)).astype(np.int8)
 
     naive_local = local.tz_localize(None)

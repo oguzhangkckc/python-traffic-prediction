@@ -213,21 +213,26 @@ class SegmentTraffic15mDB(Base):
 
 
 class SegmentForecastMetricDB(Base):
-    """Canlı segment tahminlerinin (hedef bin, ufuk) bazında gerçekleşen doğruluğu."""
+    """Canlı segment tahminlerinin saat × ufuk toplu doğruluğu (target_bin = saatin başı; 0022)."""
 
     __tablename__ = "segment_forecast_metrics"
 
     target_bin: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     horizon_min: Mapped[int] = mapped_column(Integer, primary_key=True)
     model_version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    served: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)   # model | persistence | profile
     n: Mapped[int] = mapped_column(Integer, nullable=False)
     mae_kmh: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     rmse_kmh: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     class_acc: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
+    macro_f1: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     class_within1: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     jam_precision: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     jam_recall: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
+    jam_n: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    jam_mae_kmh: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     persistence_mae_kmh: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
+    persistence_jam_mae_kmh: Mapped[Optional[float]] = mapped_column(Float(precision=24), nullable=True)
     evaluated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )

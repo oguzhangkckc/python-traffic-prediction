@@ -1,22 +1,32 @@
 """
-Doğruluk metrikleri ve baseline'lar.
+Doğruluk metrikleri, baseline'lar ve ufuk başına sunum seçimi.
 
 Her ufuk için test döneminde (eğitimde hiç görülmemiş son N gün) şu tahminler karşılaştırılır:
     model        : LightGBM
     persistence  : "şu an nasılsa öyle kalır" (son geçerli değer; yoksa profil)
-    profile      : tarihsel haftalık profil ("bu saatte genelde böyle")
+    profile      : tarihsel haftalık profil ("bu saatte genelde böyle"; resmi tatil ve arife Pazar)
 
 Metrikler (hız km/h ve TKM sınıfı 1-4 üzerinden):
-    mae_kmh, rmse_kmh, mape (≥ 5 km/h hedeflerde), class_acc (birebir sınıf),
-    class_within1 (±1 sınıf), jam_precision/recall/f1 (sınıf ≥ 3 = "yoğun/çok yoğun"),
+    mae_kmh, rmse_kmh, mape (≥ 5 km/h hedeflerde), class_acc (birebir sınıf), macro_f1 (sınıf F1'lerinin
+    ortalaması), class_within1 (±1 sınıf), jam_precision/recall/f1 (sınıf ≥ 3 = "yoğun/çok yoğun"),
     skill_vs_best_baseline = 1 − MAE_model / min(MAE_persistence, MAE_profile)
+Kırılımlar: yoğun saat (hafta içi 07–10 ve 17–20 yerel), serbest akış (gerçek sınıf 1–2) ve yoğun
+(gerçek sınıf 3–4). Genel MAE serbest akışın ağırlığıyla iyi görünür; yoğun dilim ayrıca raporlanır.
+
+Sunum: her ufukta model, en iyi baseline'dan MAE'de en az SERVE_MIN_GAIN iyi değilse baseline sunulur.
 """
 
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 PEAK_SLOTS_LOCAL = [(7 * 60, 10 * 60), (17 * 60, 20 * 60)]
+PREDICTORS = ("model", "persistence", "profile")
+BASELINES = ("persistence", "profile")
+SERVE_MIN_GAIN = 0.02
+CLASSES = (1, 2, 3, 4)
+SLICES = ("peak", "free", "jam")
 
 
 def _safe(x) -> float | None:
@@ -40,6 +50,18 @@ def regression_metrics(pred_kmh: np.ndarray, true_kmh: np.ndarray) -> dict:
     }
 
 
+def macro_f1(p: np.ndarray, t: np.ndarray) -> float | None:
+    """Gerçekte ya da tahminde görülen 1–4 sınıflarının F1 ortalaması. TKM'nin nadir 5. sınıfı (model en çok 4
+    der) ortalamaya girmez; doğrulukta yanlış, yoğun (≥ 3) kırılımında yoğun sayılır."""
+    f1s = []
+    for c in CLASSES:
+        pc_, tc_ = p == c, t == c
+        denom = int(pc_.sum()) + int(tc_.sum())
+        if denom:
+            f1s.append(2 * int((pc_ & tc_).sum()) / denom)
+    return _safe(np.mean(f1s)) if f1s else None
+
+
 def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray) -> dict:
     ok = (pred_cls > 0) & (true_cls > 0)
     p, t = pred_cls[ok].astype(int), true_cls[ok].astype(int)
@@ -53,6 +75,7 @@ def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray) -> dict:
     return {
         "n_cls": int(len(t)),
         "class_acc": _safe(np.mean(p == t)),
+        "macro_f1": macro_f1(p, t),
         "class_within1": _safe(np.mean(np.abs(p - t) <= 1)),
         "jam_share_true": _safe(tj.mean()),
         "jam_precision": _safe(prec) if pj.any() else None,
@@ -61,11 +84,14 @@ def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray) -> dict:
     }
 
 
-def peak_mask(slot_t: np.ndarray, bin_minutes: int) -> np.ndarray:
+def peak_mask(slot_t: np.ndarray, bin_minutes: int, dow_t: np.ndarray | None = None) -> np.ndarray:
+    """Yerel 07–10 ve 17–20; dow_t verilirse yalnız hafta içi (tatil/arife dow=6 sayıldığı için dışarıda)."""
     minute = slot_t.astype(int) * bin_minutes
     m = np.zeros(len(slot_t), dtype=bool)
     for lo, hi in PEAK_SLOTS_LOCAL:
         m |= (minute >= lo) & (minute < hi)
+    if dow_t is not None:
+        m &= np.asarray(dow_t) < 5
     return m
 
 
@@ -78,15 +104,21 @@ def evaluate_horizon(
     seg_idx: np.ndarray,
     bin_minutes: int,
     oracle_cls: np.ndarray | None = None,
+    dow_t: np.ndarray | None = None,
 ) -> dict:
     out: dict = {}
-    peak = peak_mask(slot_t, bin_minutes)
+    masks = {
+        "peak": peak_mask(slot_t, bin_minutes, dow_t),
+        "free": (true_cls == 1) | (true_cls == 2),
+        "jam": true_cls >= 3,
+    }
     for name in pred:
         m = regression_metrics(pred[name], true_kmh)
         m.update(class_metrics(pred_cls[name], true_cls))
-        mp = regression_metrics(pred[name][peak], true_kmh[peak])
-        m["peak_mae_kmh"] = mp.get("mae_kmh")
-        m["peak_n"] = mp.get("n", 0)
+        for label, mask in masks.items():
+            sub = regression_metrics(pred[name][mask], true_kmh[mask])
+            m[f"{label}_mae_kmh"] = sub.get("mae_kmh")
+            m[f"{label}_n"] = sub.get("n", 0)
         out[name] = m
     if "model" in pred:
         # segment bazlı MAE dağılımı (model)
@@ -99,7 +131,7 @@ def evaluate_horizon(
             if len(seg_mae):
                 out["model"]["segment_mae_p50"] = _safe(np.percentile(seg_mae, 50))
                 out["model"]["segment_mae_p90"] = _safe(np.percentile(seg_mae, 90))
-        base = [out[b]["mae_kmh"] for b in ("persistence", "profile") if b in out and out[b].get("mae_kmh")]
+        base = [out[b]["mae_kmh"] for b in BASELINES if b in out and out[b].get("mae_kmh")]
         if base and out["model"].get("mae_kmh"):
             out["model"]["skill_vs_best_baseline"] = _safe(1 - out["model"]["mae_kmh"] / min(base))
     if oracle_cls is not None:
@@ -108,38 +140,143 @@ def evaluate_horizon(
     return out
 
 
+def select_serving(metrics: dict, min_gain: float = SERVE_MIN_GAIN) -> dict[str, dict]:
+    """Ufuk başına sunulacak tahminci. Model, en iyi baseline'dan MAE'de en az min_gain iyiyse sunulur;
+    değilse (ya da modelin MAE'si yoksa) en iyi baseline. Baseline ölçülemediyse model."""
+    out: dict[str, dict] = {}
+    for h, m in metrics.items():
+        if not isinstance(m, dict):
+            continue
+        maes = {n: (m.get(n) or {}).get("mae_kmh") for n in PREDICTORS}
+        bases = {n: maes[n] for n in BASELINES if maes[n] is not None}
+        best = min(bases, key=bases.get) if bases else None
+        model_mae = maes["model"]
+        gain = None
+        if best is not None and model_mae is not None and bases[best]:
+            gain = 1 - model_mae / bases[best]
+        if model_mae is not None and (best is None or (gain is not None and gain >= min_gain)):
+            kind = "model"
+        else:
+            kind = best or "profile"
+        out[str(h)] = {
+            "kind": kind,
+            "mae_kmh": maes.get(kind),
+            "model_mae_kmh": model_mae,
+            "best_baseline": best,
+            "best_baseline_mae_kmh": bases.get(best) if best else None,
+            "gain_vs_best_baseline": round(gain, 4) if gain is not None else None,
+        }
+    return out
+
+
+# ── Rapor ────────────────────────────────────────────────────────────────────
+
+_NAMES_TR = {"model": "model", "persistence": "persistence", "profile": "profil"}
+
+
 def format_report(metrics: dict, meta: dict) -> str:
-    """Markdown özet raporu (Türkçe)."""
+    """Markdown özet raporu (Türkçe). Faz raporuna ve PR açıklamasına aynen girer."""
+    horizons = [h for h in meta.get("horizons_min", []) if (metrics.get(str(h)) or metrics.get(h))]
+    serving = meta.get("serving") or {}
+    min_gain = meta.get("serve_min_gain", SERVE_MIN_GAIN)
     lines = [
         "# Segment Trafik Tahmini — Backtest Raporu",
         "",
         f"- Model sürümü: `{meta.get('version')}`",
-        f"- Veri aralığı: {meta.get('data_start')} → {meta.get('data_end')} (UTC)",
-        f"- Test dönemi: {meta.get('test_start')} → {meta.get('data_end')} (eğitimde görülmedi)",
-        f"- Segment sayısı: {meta.get('n_segments')}",
-        f"- Bin: {meta.get('bin_minutes')} dk · Ufuklar: {', '.join(_hlabel(h) for h in meta.get('horizons_min', []))}",
-        "",
-        "## Ufuk bazında doğruluk (test dönemi)",
-        "",
-        "| Ufuk | MAE model | MAE persistence | MAE profil | Skill | Sınıf doğruluğu | ±1 sınıf | Yoğun F1 | Zirve MAE |",
-        "|---|---|---|---|---|---|---|---|---|",
+        f"- Veri: {_days(meta.get('data_start'), meta.get('data_end'))} (UTC günleri) · "
+        f"{meta.get('n_segments')} segment · panel kapsaması {_pct(meta.get('coverage'))}",
     ]
-    for h in meta.get("horizons_min", []):
-        m = metrics.get(str(h)) or metrics.get(h)
-        if not m:
-            continue
-        mo, pe, pr = m.get("model", {}), m.get("persistence", {}), m.get("profile", {})
+    if meta.get("train_start"):
         lines.append(
-            f"| {_hlabel(h)} | {_f(mo.get('mae_kmh'))} | {_f(pe.get('mae_kmh'))} | {_f(pr.get('mae_kmh'))} "
-            f"| {_pct(mo.get('skill_vs_best_baseline'))} | {_pct(mo.get('class_acc'))} | {_pct(mo.get('class_within1'))} "
-            f"| {_f(mo.get('jam_f1'), 3)} | {_f(mo.get('peak_mae_kmh'))} |"
+            f"- Eğitim: {_days(meta.get('train_start'), meta.get('val_start'))} — "
+            f"{meta.get('train_days')} gün; ilk {meta.get('min_history_days')} gün yalnız profil geçmişi, eğitim "
+            f"örnekleri {meta.get('train_origin_days')} günden (hedefi doğrulamadan önce biten origin'ler)"
+        )
+    lines += [
+        f"- Doğrulama (erken durdurma): {_days(meta.get('val_start'), meta.get('test_start'))} · "
+        f"test: {_days(meta.get('test_start'), meta.get('data_end'))} (eğitimde görülmedi)",
+    ]
+    excluded = meta.get("excluded_days") or []
+    lines.append(
+        f"- Çıkarılan parça günler (< {meta.get('min_day_hours', 20)} saat; eğitim, profil ve backtest dışı): "
+        + (", ".join(f"{d['day']} ({d['hours']} saat)" for d in excluded) if excluded else "yok")
+    )
+    if meta.get("refit"):
+        lines.append("- Üretim modeli: aynı ayarlarla tüm veriyle yeniden eğitildi (test iterasyon sayısı × 1,1)")
+    lines += [
+        f"- Süre: {_duration(meta.get('train_seconds'))} · tepe bellek (RSS): "
+        f"{_f(meta.get('peak_rss_mb'), 0)} MB · hava özelliği: {'var' if meta.get('use_weather') else 'yok'}",
+        f"- Bin: {meta.get('bin_minutes')} dk · ufuklar: {', '.join(_hlabel(h) for h in horizons)}",
+        f"- Sunum kuralı: model, en iyi baseline'dan MAE'de en az %{100 * min_gain:.0f} iyi değilse o ufukta "
+        "baseline sunulur (seçim artefakt meta'sında, `/segments/forecast/meta` → `serving`).",
+        "",
+        "## Ufuk bazında MAE (km/s, test dönemi)",
+        "",
+        "| Ufuk | Model | Persistence | Profil | Model kazancı* | Sunulan |",
+        "|---|---|---|---|---|---|",
+    ]
+    for h in horizons:
+        m = metrics.get(str(h)) or metrics.get(h)
+        sv = serving.get(str(h)) or {}
+        lines.append(
+            f"| {_hlabel(h)} | {_mae(m, 'model')} | {_mae(m, 'persistence')} | {_mae(m, 'profile')} "
+            f"| {_pct(sv.get('gain_vs_best_baseline'))} | {_NAMES_TR.get(sv.get('kind'), '—')} |"
+        )
+    lines += [
+        "",
+        "\\* 1 − MAE_model / en iyi baseline MAE'si.",
+        "",
+        "## Sınıf doğruluğu ve makro-F1 (TKM sınıfı 1–4, test dönemi)",
+        "",
+        "| Ufuk | Doğruluk model | Doğruluk persistence | Doğruluk profil "
+        "| Makro-F1 model | Makro-F1 persistence | Makro-F1 profil |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for h in horizons:
+        m = metrics.get(str(h)) or metrics.get(h)
+        lines.append(
+            f"| {_hlabel(h)} | " + " | ".join(_pct(_get(m, n, "class_acc")) for n in PREDICTORS) + " | "
+            + " | ".join(_f(_get(m, n, "macro_f1"), 3) for n in PREDICTORS) + " |"
+        )
+    lines += [
+        "",
+        "## Yoğun saatler (hafta içi 07–10 ve 17–20, TR) — MAE km/s",
+        "",
+        "| Ufuk | Model | Persistence | Profil | Örnek |",
+        "|---|---|---|---|---|",
+    ]
+    for h in horizons:
+        m = metrics.get(str(h)) or metrics.get(h)
+        lines.append(
+            f"| {_hlabel(h)} | " + " | ".join(_f(_get(m, n, "peak_mae_kmh")) for n in PREDICTORS)
+            + f" | {_int(_get(m, 'model', 'peak_n'))} |"
+        )
+    lines += [
+        "",
+        "## Serbest akış (gerçek sınıf 1–2) ve yoğun (gerçek sınıf 3–4) — MAE km/s",
+        "",
+        "| Ufuk | Serbest model | Serbest persistence | Serbest profil "
+        "| Yoğun model | Yoğun persistence | Yoğun profil | Yoğun payı |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for h in horizons:
+        m = metrics.get(str(h)) or metrics.get(h)
+        free_n, jam_n = _get(m, "model", "free_n") or 0, _get(m, "model", "jam_n") or 0
+        share = jam_n / (free_n + jam_n) if free_n + jam_n else None
+        lines.append(
+            f"| {_hlabel(h)} | " + " | ".join(_f(_get(m, n, "free_mae_kmh")) for n in PREDICTORS) + " | "
+            + " | ".join(_f(_get(m, n, "jam_mae_kmh")) for n in PREDICTORS) + f" | {_pct(share)} |"
         )
     oracle = [metrics[k].get("class_mapping_oracle_acc") for k in metrics if isinstance(metrics[k], dict)]
     oracle = [o for o in oracle if o is not None]
     lines += [
         "",
-        "MAE: ortalama mutlak hata (km/h, 15 dk'lık medyan hız). Skill: en iyi baseline'a göre MAE iyileşmesi.",
-        "Sınıf: TKM yoğunluk sınıfı (1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun). Yoğun F1: sınıf ≥ 3 tespiti.",
+        "MAE: ortalama mutlak hata (km/s, 15 dk'lık medyan hız). Persistence: origin bin'inin hızı (yoksa son "
+        "1 saatteki son değer, o da yoksa profil). Profil: son 56 günün haftalık profili (sızıntısız, blok blok).",
+        "Sınıf: TKM yoğunluk sınıfı (1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun); tahmin edilen hız segmentin "
+        "öğrenilmiş eşikleriyle sınıfa çevrilir. Makro-F1: sınıf başına F1'in ortalaması (az görülen yoğun "
+        "sınıflar doğrulukta kaybolmasın diye). TKM nadiren 5. sınıf da döndürür: model en çok 4 tahmin eder, "
+        "5 doğrulukta yanlış, makro-F1'de yok, yoğun kırılımında yoğun sayılır.",
     ]
     if oracle:
         lines.append(
@@ -148,8 +285,33 @@ def format_report(metrics: dict, meta: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _get(m: dict | None, name: str, key: str):
+    return ((m or {}).get(name) or {}).get(key)
+
+
+def _mae(m: dict | None, name: str) -> str:
+    return _f(_get(m, name, "mae_kmh"))
+
+
+def _days(start, end) -> str:
+    if not start or not end:
+        return "—"
+    s, e = pd.Timestamp(start), pd.Timestamp(end) - pd.Timedelta(microseconds=1)
+    return f"{s.date().isoformat()} → {e.date().isoformat()}"
+
+
+def _duration(seconds) -> str:
+    if seconds is None:
+        return "—"
+    return f"{seconds / 60:.1f} dk" if seconds >= 60 else f"{seconds:.0f} sn"
+
+
 def _hlabel(h: int) -> str:
     return f"{h} dk" if h < 60 else f"{h // 60} sa"
+
+
+def _int(x) -> str:
+    return "—" if x is None else f"{int(x):,}".replace(",", ".")
 
 
 def _f(x, nd: int = 2) -> str:

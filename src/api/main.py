@@ -15,7 +15,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from config.settings import get_settings
-from src.api.v1.routes import health, predictions, traffic, segments, admin
+from src.api.v1.routes import health, predictions, traffic, segments, segment_forecast, admin
 from src.data.preprocessors.holiday_calendar import refresh_calendar_overrides
 from src.infrastructure.cache.redis_manager import close_redis, get_redis
 
@@ -89,6 +89,7 @@ app.include_router(health.router,       prefix=settings.app.api_prefix, tags=["H
 app.include_router(predictions.router,  prefix=settings.app.api_prefix, tags=["Predictions"])
 app.include_router(traffic.router,      prefix=settings.app.api_prefix, tags=["Traffic"])
 app.include_router(segments.router,     prefix=settings.app.api_prefix, tags=["Segments"])
+app.include_router(segment_forecast.router, prefix=settings.app.api_prefix, tags=["Segment Forecast"])
 app.include_router(admin.router,        prefix=settings.app.api_prefix, tags=["Admin"])
 
 

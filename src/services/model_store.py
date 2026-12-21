@@ -190,16 +190,18 @@ def backup_remote_dir(remote: str, code: str, version: str) -> str:
     return f"{remote.rstrip('/')}/models/{code}/{version}"
 
 
-async def backup_version(files: list[Path], remote_dir: str, archive_settings: Any) -> list[str]:
+async def backup_version(files: list[Path], remote_dir: str, archive_settings: Any,
+                         staging_root: Path | None = None) -> list[str]:
     """Tek klasör kopyası + tek listeleme; boyut + SHA-1'i tutmayan dosya adları (boş = doğrulandı).
 
-    Upload remote'unda tek nesneye dokunulmaz (BTK, docs/ops.md). Kota/yetki: uploader.B2RejectedError."""
+    Upload remote'unda tek nesneye dokunulmaz (BTK, docs/ops.md). Kota/yetki: uploader.B2RejectedError.
+    staging_root: geçici kopyanın klasörü (büyük artefakt konteynerin küçük kök diski yerine volume'de)."""
     from src.infrastructure.rclone import list_files
     from src.scripts.archive.uploader import remote_matches_local, upload_dir
 
     if not files:
         raise FileNotFoundError(f"yedeklenecek dosya yok: {remote_dir}")
-    with tempfile.TemporaryDirectory(prefix="model_backup_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="model_backup_", dir=staging_root) as tmp:
         staging = Path(tmp)
         for path in files:
             shutil.copy2(path, staging / path.name)

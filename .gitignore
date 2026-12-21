@@ -49,3 +49,5 @@ logs/
 
 # 15 dk bin deposu (yerelde üretilir, Pi'ye kopyalanır; repoya girmez)
 segment_bins/
+# Yerelde eğitilen segment tahmin artefaktları ve geometri (Pi'ye elle kopyalanır)
+segfc_models/
