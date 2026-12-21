@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.infrastructure.database.models import ArchiveStateDB, SegmentTrafficDB
+from src.infrastructure.database.models import SegmentTrafficDB
 from src.scripts.archive import state as archive_state
 
 logger = logging.getLogger(__name__)
@@ -86,8 +86,9 @@ async def drop_chunks_before(
 
     Silinen chunk sayısını döner.
     """
+    # ":ad::tip" bind sayılmaz (SQLAlchemy text() ardından ':' gelen adı atlar), sorguya ham gider: CAST
     result = await session.execute(
-        text("SELECT drop_chunks(:table::regclass, older_than => :older_than)"),
+        text("SELECT drop_chunks(CAST(:table AS regclass), older_than => CAST(:older_than AS timestamptz))"),
         {"table": table, "older_than": older_than},
     )
     return len(result.fetchall())

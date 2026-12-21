@@ -99,6 +99,8 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `archive_retry` | critical | DB'de verisi duran arşivlenmemiş bir saat 3'ten fazla denendi |
 | `archive_recovery_pending` | warning | DB'de verisi kalmamış ama B2'ye yüklenmemiş saat var. `recover_archive` (her saat :50) yerel kopyadan yükler; sha256'sı tutmayan yerel kopya okunup satır sayısı tutuyorsa yenilenip yüklenir, tutmuyorsa `_quarantine/`'e taşınır. Aşağıdaki "Arşiv" bölümü |
 | `archive_backstop_blocked` | critical | `ARCHIVE_BACKSTOP_DAYS`'ten (10 gün) eski bir saat ne B2'de doğrulanmış ne de geçerli yerel kopyası var; DB'den silinmiyor, disk dolabilir. Arşivleyici ve kurtarma logları, `b2_access` |
+| `archive_drop_chunks` | warning | "drop_chunks başarısız; disk geri kazanılmıyor": `cleanup_archived_data` (ya da disk acil durum yolu) chunk'ları düşüremedi. Satırlar DELETE ile yine silinir ama 1 saatlik chunk dosyaları kalır, DB küçülmez; job başarısız sayılır (`job_stale:cleanup_archived_data`). Mesajda Postgres hatası var. İlk başarılı drop'ta düzelir, biriken boş chunk'lar da o turda düşer. Aşağıdaki "Chunk durumu" |
+| `archive_chunks` | warning | `segment_traffic`'in en eski chunk başlangıcı `ARCHIVE_RETENTION_HOURS` + 48 saatten eski: chunk'lar birikiyor. Sebep ya drop_chunks (`archive_drop_chunks`) ya da arşivin geride kalması (`archive_backlog`). `monitor:status` → `segment_traffic_chunks`, `segment_traffic_oldest_chunk`. Aşağıdaki "Chunk durumu" |
 | `b2_access` | warning / critical | 6 saatte bir: yükleme remote'unda listeleme ya da indirme remote'undan son saatlik `manifest.json` başarısız (30 sn). Mesaj hangi yolun düştüğünü ve hatanın sınıfını yazar: **yetki** (401, `bad_auth_token`, `InvalidAccessKeyId`, listeleme de reddediyorsa gövdesiz 403) → critical "B2 anahtarı reddedildi", anahtarı yenile (aşağıda "Remote'u container'a ekleme / anahtarı yenileme"); **kota** ("cap exceeded", listeleme çalışırken gövdesiz 403) → warning "B2 günlük kotası doldu (00:00 UTC'de sıfırlanır; Caps & Alerts)", iki 00:00 UTC sıfırlamasından sonra da sürüyorsa critical; **ağ** → "B2'de yeni bir alan adı engellenmiş olabilir". Arşiv turu kota/yetki hatasında durunca kontrol bir sonraki monitor turuna öne çekilir. Aşağıdaki "B2 hata sınıfları" |
 | `restore_drill_stale` | warning | Son başarılı geri yükleme tatbikatı 8 günden eski (hiç yoksa izlemenin başladığı andan). Aşağıdaki "Geri yükleme tatbikatı" |
 | `restore_drill_skipped` | warning | Tatbikat 3 gün üst üste atlandı (indirme yolu kapalı: kota / yetki / ağ). Mesaj son nedeni yazar |
@@ -320,7 +322,7 @@ eğitimi depodaki günler için B2'ye gitmez.
 | Job | Zaman (UTC) | Ne yapar |
 |---|---|---|
 | `archive_segment_traffic` | her saat :10 | Önce vadesi gelmiş en yeni saat, kalan bütçeyle (`ARCHIVE_MAX_CATCHUP_HOURS`) en eskiler: export → B2'ye yükleme → doğrulama (yükleme remote'unun listelemesinden boyut + SHA-1; indirme yok) → `verified`. Başarısız saat 1, 2, 4 … 24 saat arayla yeniden denenir. Yerel kopya silinmez |
-| `cleanup_archived_data` | her saat :30 | `verified` saatleri DB'den siler (`cleaned`). Yerel kopyalar: verified/cleaned saatlerin kopyası `ARCHIVE_LOCAL_KEEP_DAYS` (35) gün sonra; disk %80'i aşarsa en eskiden erken. Bitmemiş saatlerin kopyasına dokunmaz |
+| `cleanup_archived_data` | her saat :30 | `ARCHIVE_RETENTION_HOURS`'tan eski `verified` saatleri DB'den siler (`cleaned`): arşivlenmemiş ilk saate kadar `drop_chunks` ile chunk'ları düşürür (disk hemen geri döner; önceki turlardan kalmış boş chunk'lar da gider), sonrasındaki verified saatler satır DELETE. `drop_chunks` başarısızsa satırlar yine silinir, job `False` döner ve `archive_drop_chunks` warning verir. Yerel kopyalar: verified/cleaned saatlerin kopyası `ARCHIVE_LOCAL_KEEP_DAYS` (35) gün sonra; disk %80'i aşarsa en eskiden erken. Bitmemiş saatlerin kopyasına dokunmaz |
 | `enforce_retention_backstop` | her saat :40 | 0012'nin koşulsuz 10 günlük native retention'ı yerine: `ARCHIVE_BACKSTOP_DAYS`'ten eski saatleri yalnız verified ya da geçerli yerel kopyalıysa siler; silemediğini `archive_backstop_blocked` ile bildirir. Disk `ARCHIVE_EMERGENCY_DISK_PCT`'yi (%90) aşarsa acil durum: en eski saatler önce yerel parquet'e alınıp silinir |
 | `recover_archive` | her saat :50 | DB'de verisi kalmamış bitmemiş saatler: yerel kopya sha256 ile tutuyorsa B2'ye yükler (B2'de aynısı varsa yüklemeden `verified`); yerel kopya yoksa ve B2'de varsa `.sha256` eşiyle doğrular; hiçbiri yoksa `lost` yapar. sha256'sı tutmayan yerel kopya: pyarrow ile okunuyor ve satır sayısı `archive_state` ile aynıysa sha256'sı yenilenip yüklenir; değilse saat klasörü `<ARCHIVE_LOCAL_DIR>/_quarantine/`'e taşınır ve saat yerel kopyası yokmuş gibi ele alınır. Tur başına `ARCHIVE_RECOVERY_HOURS_PER_RUN` (12) saat |
 | `backup_schema_metadata` | Pazar 03:00 | Tablo yedeği → `backups/YYYY-MM-DD/`. Aşağıdaki "Tablo yedeği" |
@@ -350,6 +352,29 @@ farklıysa saat klasörü `<ARCHIVE_LOCAL_DIR>/_quarantine/segment_traffic/year=
 taşınır (silinmez; hedef doluysa `hour=HH.1`). Sonra saat yerel kopyası yokmuş gibi ele alınır:
 B2'de nesnesi varsa `.sha256` eşiyle doğrulanır, yoksa `lost` olur ve kayıp özetine girer.
 `_quarantine/`'i yerel kopya temizliği ve backfill görmez; inceledikten sonra elle silinir.
+
+### Chunk durumu (`segment_traffic`)
+
+`segment_traffic` 1 saatlik chunk'lı hypertable (migration 0013); native retention yok (0018). Disk yalnız
+`drop_chunks` ile geri döner: satır DELETE chunk dosyasını küçültmez, geçmiş saatin chunk'ına yeni veri de
+gelmez. Normalde chunk sayısı ≈ `ARCHIVE_RETENTION_HOURS` + arşiv gecikmesi (~26), en eski chunk ~1 gün önce.
+
+```bash
+docker exec -i traffic_timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT count(*) AS chunks, min(range_start) AS en_eski_chunk, max(range_end) AS en_yeni_chunk
+FROM timescaledb_information.chunks WHERE hypertable_name = 'segment_traffic';
+SELECT pg_size_pretty(hypertable_size('segment_traffic')) AS hypertable,
+       pg_size_pretty(pg_database_size(current_database())) AS db;
+SELECT min(collected_at) AS en_eski_satir, max(collected_at) AS en_yeni_satir FROM segment_traffic;
+SQL
+docker exec traffic_redis redis-cli GET monitor:status   # segment_traffic_chunks, segment_traffic_oldest_chunk
+docker logs traffic_worker --since 2h 2>&1 | grep -E "drop_chunks"
+```
+
+En eski chunk en eski satırdan çok eskiyse (örn. 2026-12-21'de chunk'lar 12-07'den, satırlar 12-20'den beri)
+boş chunk birikmiş demektir. Sebep `drop_chunks` hatasıdır (`archive_drop_chunks`, worker logu). Düzelince
+bir sonraki `cleanup_archived_data` turu (:30) arşivlenmemiş ilk saate kadar bütün chunk'ları tek seferde
+düşürür. Arşiv geride kaldığı için düşmeyen chunk'lar arşivlenmemiş veri taşır; onlara elle dokunma.
 
 ### B2 indirme yolu (BTK engeli)
 

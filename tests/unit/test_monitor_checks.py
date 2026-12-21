@@ -13,6 +13,7 @@ from src.services.monitor_checks import (
     check_b2_access,
     check_restore_drill,
     check_calendar_package,
+    check_chunk_backlog,
     check_data_freshness,
     check_disk,
     check_job_heartbeat,
@@ -176,6 +177,20 @@ def test_archive_backlog_from_oldest_unarchived_hour_with_data(oldest, level):
 def test_archive_without_unarchived_data_has_no_backlog():
     assert _archive().backlog(NOW) is None
     assert _by_key(check_archive(_archive(), NOW))["archive_backlog"] is None
+
+
+@pytest.mark.parametrize("age_hours,level", [
+    (None, None),
+    (72, None),                      # sınırda: 24 + 48 sa
+    (73, Level.WARNING),
+    (14 * 24, Level.WARNING),        # Pi 2026-12-21: 2026-12-07'den beri 332 chunk
+])
+def test_chunk_backlog_warns_when_oldest_chunk_older_than_retention_plus_48h(age_hours, level):
+    oldest = None if age_hours is None else NOW - timedelta(hours=age_hours)
+    result = check_chunk_backlog(oldest, 332, 24, NOW)
+    assert result.key == "archive_chunks" and result.level is level
+    if level:
+        assert "332 chunk" in result.detail and "ARCHIVE_RETENTION_HOURS (24) + 48 sa" in result.detail
 
 
 def test_recovery_pending_is_a_separate_warning_and_lost_enters_no_check():
