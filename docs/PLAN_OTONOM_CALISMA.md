@@ -4081,7 +4081,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
 
 ### Faz 6b — Frontend ufuk seçici, TKM sınıf anlamı, Redis tahliye alarmı
-- **Branch / PR:** `faz-6b-frontend` (`main` @ `018da2c`'dan) · PR bağlantısı açıldıktan sonra eklenecek
+- **Branch / PR:** `faz-6b-frontend` (`main` @ `018da2c`'dan) · 
+  https://github.com/oguzhangkckc/python-traffic-prediction/pull/19
 - **Kapsam:**
   - Plan maddesi 6.5 ve kullanıcının 2026-12-21 Faz 6b talimatındaki 4 madde.
   - 6.6 (aylık trainer) yok. 7.3'e ek: tahliye alarmı, `redis_memory` %85 critical.
