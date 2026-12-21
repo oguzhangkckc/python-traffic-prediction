@@ -150,6 +150,26 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert fake_redis.ttl[monitor_worker.STATUS_KEY] == monitor_worker.STATUS_TTL_SECONDS
 
 
+async def test_redis_eviction_increase_is_critical_then_resolves(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    fake_redis.data["__info__"] = {"used_memory": 40 * 2**20, "maxmemory": 512 * 2**20, "evicted_keys": 0}
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["redis_evicted_keys"] == 0 and "redis_eviction" not in status["open_alert_keys"]
+    assert fake_redis.data[monitor_worker.EVICTED_KEY] == "0"
+    assert monitor_worker.EVICTED_KEY not in fake_redis.ttl
+
+    fake_redis.data["__info__"]["evicted_keys"] = 4
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert "redis_eviction" in status["open_alert_keys"] and status["redis_evicted_keys"] == 4
+    assert any("Redis anahtar sildi (eviction)" in m and "4 anahtar atıldı" in m for m in notifier.sent)
+
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=10))
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert "redis_eviction" not in status["open_alert_keys"]
+
+
 async def test_segment_model_missing_and_redis_memory_high_warn(world, fake_redis, notifier, tmp_path):
     await _healthy_redis(fake_redis)
     settings = _settings()

@@ -34,6 +34,7 @@ SECRET_ENV_PREFIX = "SECRET_EXPIRY_"
 # volatile-lru yalnız TTL'li anahtarları atar; TTL'siz olanlar (ARQ kuyruğu, heartbeat, alarm durumu,
 # indirme kesicisi) maxmemory'yi doldurursa yazmalar reddedilir — dolmadan haber ver
 REDIS_MEMORY_WARNING_RATIO = 0.70
+REDIS_MEMORY_CRITICAL_RATIO = 0.85
 
 
 @dataclass(frozen=True)
@@ -302,14 +303,34 @@ def check_redis_memory(used: int | None, maxmemory: int | None, policy: str | No
     if not used or not maxmemory:
         return _ok(key, title)
     ratio = used / maxmemory
-    if ratio > REDIS_MEMORY_WARNING_RATIO:
-        return CheckResult(
-            key, Level.WARNING, title,
-            f"used_memory {used / 2**20:.0f} MB / maxmemory {maxmemory / 2**20:.0f} MB (%{100 * ratio:.0f}, "
-            f"eşik %{100 * REDIS_MEMORY_WARNING_RATIO:.0f}); politika {policy or '?'}: yalnız TTL'li anahtarlar "
-            "atılır, TTL'sizler dolarsa yazmalar reddedilir. Büyük anahtarlar: redis-cli --bigkeys (docs/ops.md).",
-        )
-    return _ok(key, title)
+    if ratio <= REDIS_MEMORY_WARNING_RATIO:
+        return _ok(key, title)
+    critical = ratio > REDIS_MEMORY_CRITICAL_RATIO
+    threshold = REDIS_MEMORY_CRITICAL_RATIO if critical else REDIS_MEMORY_WARNING_RATIO
+    return CheckResult(
+        key, Level.CRITICAL if critical else Level.WARNING, title,
+        f"used_memory {used / 2**20:.0f} MB / maxmemory {maxmemory / 2**20:.0f} MB (%{100 * ratio:.0f}, "
+        f"eşik %{100 * threshold:.0f}); politika {policy or '?'}: heartbeat, alarm durumu ve kesici anahtarları da "
+        "TTL'li, maxmemory'de onlar da atılabilir. Büyük anahtarlar: redis-cli --bigkeys (docs/ops.md).",
+    )
+
+
+def check_redis_evictions(evicted: int | None, previous: int | None) -> CheckResult:
+    """INFO stats evicted_keys sayacı önceki ölçümden büyükse Redis anahtar atmıştır.
+
+    Önceki ölçüm yoksa (ilk tur) ya da sayaç küçüldüyse (Redis yeniden başladı) yalnız taban alınır.
+    """
+    key, title = "redis_eviction", "Redis anahtar sildi (eviction)"
+    if evicted is None or previous is None or evicted <= previous:
+        return _ok(key, title)
+    return CheckResult(
+        key, Level.CRITICAL, title,
+        f"Son ölçümden beri {evicted - previous} anahtar atıldı (toplam evicted_keys {evicted}). "
+        "volatile-lru heartbeat, alarm durumu, B2 indirme kesicisi ve backfill işaretlerini de silebilir: "
+        "job_stale alarmları yanlış olabilir, B2 indirme yolu süresi dolmadan yeniden açılmış olabilir. "
+        "redis-cli INFO memory, "
+        "redis-cli --bigkeys (docs/ops.md \"Redis belleği\").",
+    )
 
 
 def check_predictions(latest_created: datetime | None, now: datetime) -> CheckResult:

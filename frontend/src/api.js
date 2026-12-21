@@ -52,6 +52,16 @@ export async function fetchSegmentTraffic() {
   return res.json();
 }
 
+// Yanıt: {version, issued_at, horizon_min, served, target_start, target_end, segments: [[id, hız, sınıf], ...]}
+export async function fetchSegmentForecast(horizonMin) {
+  const res = await fetch(`${BASE}/segments/forecast?horizon=${encodeURIComponent(horizonMin)}`);
+  if (!res.ok) {
+    const message = await getErrorMessage(res)
+    throw Object.assign(new Error(message), { status: res.status })
+  }
+  return res.json();
+}
+
 export async function fetchComparison(locationCode) {
   const res = await fetch(`${BASE}/predictions/${locationCode}/comparison`);
   if (!res.ok) throw new Error(await res.text());

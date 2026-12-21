@@ -19,6 +19,8 @@ from src.services.monitor_checks import (
     check_job_heartbeat,
     check_predictions,
     check_predictions_degraded,
+    check_redis_evictions,
+    check_redis_memory,
     check_secret_expiry,
     check_tkm_frozen,
     check_tkm_schema,
@@ -351,3 +353,23 @@ def test_predictions_degraded_lists_only_stale_locations():
     assert result.level is Level.WARNING
     assert result.detail.startswith("2 lokasyonda son gerçek ölçüm 3 saatten eski: A (hiç ölçüm yok), B (3.0 sa).")
     assert "C" not in result.detail.split(":")[1]
+
+
+def test_redis_memory_critical_above_85_percent():
+    mb = 2**20
+    assert check_redis_memory(400 * mb, 512 * mb, "volatile-lru").level is Level.WARNING
+    assert check_redis_memory(435 * mb, 512 * mb, "volatile-lru").level is Level.WARNING
+    result = check_redis_memory(436 * mb, 512 * mb, "volatile-lru")
+    assert result.level is Level.CRITICAL and "eşik %85" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("evicted", "previous", "level"),
+    [(0, None, None), (5, 5, None), (2, 7, None), (None, 3, None), (8, 5, Level.CRITICAL)],
+)
+def test_redis_evictions(evicted, previous, level):
+    result = check_redis_evictions(evicted, previous)
+    assert result.key == "redis_eviction" and result.level is level
+    if level:
+        assert result.title == "Redis anahtar sildi (eviction)"
+        assert "3 anahtar atıldı (toplam evicted_keys 8)" in result.detail

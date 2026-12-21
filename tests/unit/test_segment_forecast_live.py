@@ -254,9 +254,10 @@ def test_run_blob_roundtrip_keeps_version_and_served():
         seg_ids=np.array([7, 9]), horizons_min=[15, 60], version="v3",
         speed_kmh={15: np.array([41.24, 12.5]), 60: np.array([38.0, 20.0])},
         congestion_class={15: np.array([2, 4]), 60: np.array([2, 3])},
-        served={15: "model", 60: "persistence"},
+        served={15: "model", 60: "persistence"}, classes=(1, 2, 3, 4, 5),
     )
     run = sfw._decode_run(sfw._encode_run(res))
+    assert run["classes"].tolist() == [1, 2, 3, 4, 5]
     assert run["seg_ids"].tolist() == [7, 9] and run["horizons"].tolist() == [15, 60]
     assert str(run["version"]) == "v3" and run["served"].tolist() == ["model", "persistence"]
     assert run["cls"][1].tolist() == [2, 3]
@@ -525,3 +526,64 @@ def test_metrics_endpoint_weighted_rows_and_backtest(api, fake_redis):
     assert timedelta(hours=47.9) < datetime.now(UTC) - since < timedelta(hours=48.1)
     assert api.get("/api/v1/segments/forecast/metrics?hours=0").status_code == 422
     assert api.get("/api/v1/segments/forecast/metrics?hours=5000").status_code == 422
+
+
+# ── sınıf kümesi (Faz 6b): eşik sayısı → üretilebilen sınıflar ─────────────
+
+def test_five_class_thresholds_produce_class_5():
+    from src.segment_forecast.profile import classes_of, fit_class_thresholds, ratio_to_class
+
+    rng = np.random.default_rng(1)
+    S, T = 30, 4000
+    true_thr = np.clip(np.array([0.7, 0.5, 0.3, 0.15]) + rng.normal(0, 0.02, (S, 1)), 0.05, 0.9)
+    ratio = rng.uniform(0.02, 1.1, (S, T)).astype(np.float32)
+    cc = (1 + (ratio[:, :, None] < true_thr[:, None, :]).sum(axis=2)).astype(np.int8)
+    thr = fit_class_thresholds(ratio, cc, n_classes=5)
+    assert thr.shape == (S, 4) and np.abs(thr - true_thr).max() < 0.02
+    assert (np.diff(thr, axis=1) <= 0).all()
+    cls = ratio_to_class(ratio[:, 0], thr)
+    assert (cls == cc[:, 0]).mean() > 0.95 and set(np.unique(cc[:, :50])) >= {5}
+    assert classes_of(thr) == (1, 2, 3, 4, 5)
+    assert fit_class_thresholds(ratio, cc).shape == (S, 3)
+    assert classes_of(fit_class_thresholds(ratio, cc)) == (1, 2, 3, 4)
+    with pytest.raises(ValueError):
+        fit_class_thresholds(ratio, cc, n_classes=6)
+    assert ratio_to_class(np.array([np.nan, 0.1], np.float32), thr[:2]).tolist()[0] == 0
+
+
+def test_macro_f1_over_given_classes():
+    p, t = np.array([5, 5, 1]), np.array([5, 4, 1])
+    assert macro_f1(p, t) == pytest.approx(0.5, abs=1e-4)                     # 1 ve 4; 5 ortalamada yok
+    assert macro_f1(p, t, (1, 2, 3, 4, 5)) == pytest.approx((1 + 0 + 2 / 3) / 3, abs=1e-4)
+    assert class_metrics(p, t, (1, 2, 3, 4, 5))["macro_f1"] == pytest.approx((1 + 2 / 3) / 3, abs=1e-4)
+
+
+def test_metrics_row_uses_run_classes():
+    j = pd.DataFrame({"speed": [50.0, 8.0, 7.0], "cls": [1, 5, 5],
+                      "speed_kmh": [52.0, 9.0, 12.0], "congestion_class": [1, 5, 4]})
+    assert sfw.metrics_row(j, pd.DataFrame())["mf1"] == pytest.approx(0.5, abs=1e-4)
+    assert sfw.metrics_row(j, pd.DataFrame(), (1, 2, 3, 4, 5))["mf1"] == pytest.approx((1 + 0 + 2 / 3) / 3, abs=1e-4)
+
+
+def test_artifact_classes_from_meta_or_threshold_columns(trained, tmp_path):
+    import dataclasses
+
+    from src.segment_forecast.inference import SegmentForecaster
+    from src.segment_forecast.model import Artifact, threshold_columns
+
+    assert json.loads((trained.root / "t1" / "meta.json").read_text())["classes"] == [1, 2, 3, 4]
+    art = Artifact.load(trained.root, "t1")
+    assert SegmentForecaster(art).classes == (1, 2, 3, 4)
+
+    thr5 = np.column_stack([art.statics.thresholds, np.minimum(art.statics.thresholds[:, 2], 0.15)])
+    old_meta = {k: v for k, v in art.meta.items() if k != "classes"}  # Faz 6a artefaktlarında alan yok
+    art5 = dataclasses.replace(art, version="t5", meta=old_meta,
+                               statics=dataclasses.replace(art.statics, thresholds=thr5))
+    art5.save(tmp_path, make_latest=False)
+    cols = pd.read_parquet(tmp_path / "t5" / "segments.parquet").columns
+    assert threshold_columns(cols) == ["thr1", "thr2", "thr3", "thr4"]
+    loaded = Artifact.load(tmp_path, "t5")
+    assert loaded.statics.thresholds.shape == thr5.shape
+    assert SegmentForecaster(loaded).classes == (1, 2, 3, 4, 5)
+    assert threshold_columns(["thr10", "thr2", "x", "thr1"]) == ["thr1", "thr2", "thr10"]
+

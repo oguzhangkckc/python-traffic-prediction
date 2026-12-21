@@ -29,6 +29,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import re
 import resource
 import sys
 import time
@@ -53,6 +54,7 @@ from src.segment_forecast.profile import (
     RATIO_MAX,
     Profile,
     build_profile_bank,
+    classes_of,
     compute_profile,
     fit_class_thresholds,
     free_flow_speed,
@@ -83,6 +85,7 @@ class TrainConfig:
     min_day_hours: int = 20
     ff_quantile: float = 90.0
     max_train_rows: int = 1_500_000
+    n_classes: int = 4                 # 5: TKM'nin 5. sınıfı için 4. eşik (Faz 6b raporu, 6c trainer'ı)
     max_val_rows: int = 300_000
     max_test_rows: int = 1_000_000
     learning_rate: float = 0.05
@@ -217,9 +220,7 @@ class Artifact:
             "std_ratio": self.statics.std_ratio,
             "length_m": self.statics.length_m,
             "district_id": self.statics.district_id,
-            "thr1": self.statics.thresholds[:, 0],
-            "thr2": self.statics.thresholds[:, 1],
-            "thr3": self.statics.thresholds[:, 2],
+            **{f"thr{j + 1}": self.statics.thresholds[:, j] for j in range(self.statics.thresholds.shape[1])},
             "n_down": self.graph.n_down,
             "n_up": self.graph.n_up,
         }).to_parquet(d / "segments.parquet", index=False)
@@ -256,7 +257,7 @@ class Artifact:
             std_ratio=seg["std_ratio"].to_numpy(np.float32),
             length_m=seg["length_m"].to_numpy(np.float32),
             district_id=seg["district_id"].to_numpy(np.int16),
-            thresholds=seg[["thr1", "thr2", "thr3"]].to_numpy(np.float32),
+            thresholds=seg[threshold_columns(seg.columns)].to_numpy(np.float32),
         )
         z = np.load(d / "profile.npz")
         profile = Profile(z["dow"].astype(np.float32), z["daytype"].astype(np.float32), z["amp"])
@@ -349,6 +350,12 @@ def model_ratio(f: dict, residual: np.ndarray) -> np.ndarray:
     return np.clip(f["prof_t"] + residual, 0.02, RATIO_MAX)
 
 
+def threshold_columns(columns) -> list[str]:
+    """segments.parquet'teki eşik kolonları sırayla (thr1..thrK); eski artefaktlarda thr1–thr3."""
+    cols = [c for c in columns if re.fullmatch(r"thr\d+", str(c))]
+    return sorted(cols, key=lambda c: int(c[3:]))
+
+
 def peak_rss_mb() -> float:
     r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(r / 2**20 if sys.platform == "darwin" else r / 1024, 1)
@@ -389,7 +396,7 @@ def _build_context(panel: Panel, cal, cfg: TrainConfig, T_ext: int, stat_cols: n
     per_day = 1440 // cfg.bin_minutes
     ff = free_flow_speed(panel.speed[:, stat_cols], q=cfg.ff_quantile)
     R = to_ratio(panel.speed, ff)
-    thr = fit_class_thresholds(R[:, stat_cols], panel.cc[:, stat_cols], seed=cfg.seed)
+    thr = fit_class_thresholds(R[:, stat_cols], panel.cc[:, stat_cols], seed=cfg.seed, n_classes=cfg.n_classes)
     mean_r, std_r = segment_ratio_stats(R, stat_cols)
     length_m, district_id, district_names = segment_static(panel.seg_ids, geom, district_names)
     statics = SegmentStatics(ff, mean_r, std_r, length_m, district_id, thr)
@@ -514,7 +521,8 @@ def train(
         preds = {"model": r_model * ff, "persistence": r_pers * ff, "profile": r_prof * ff}
         pcls = {n: ratio_to_class(v / ff, thr) for n, v in preds.items()}
         oracle = ratio_to_class(ctx.R[st_, ot_ + k], thr)
-        m = evaluate_horizon(preds, pcls, true_kmh, true_cls, f["slot_t"], st_, bm, oracle, dow_t=f["dow_t"])
+        m = evaluate_horizon(preds, pcls, true_kmh, true_cls, f["slot_t"], st_, bm, oracle, dow_t=f["dow_t"],
+                             classes=classes_of(ctx.st.thresholds))
         m["train_rows"] = int(len(si))
         m["best_iteration"] = best_iters[h]
         metrics[str(h)] = m
@@ -574,6 +582,7 @@ def train(
         "min_day_hours": cfg.min_day_hours,
         "excluded_days": [{"day": d.isoformat(), "hours": n} for d, n in sorted(excluded.items())],
         "n_segments": int(panel.S),
+        "classes": list(classes_of(ctx.st.thresholds)),
         "coverage": round(panel.coverage(), 4),
         "best_iterations": {str(h): v for h, v in best_iters.items()},
         "serving": serving,

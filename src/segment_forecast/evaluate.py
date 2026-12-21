@@ -50,11 +50,12 @@ def regression_metrics(pred_kmh: np.ndarray, true_kmh: np.ndarray) -> dict:
     }
 
 
-def macro_f1(p: np.ndarray, t: np.ndarray) -> float | None:
-    """Gerçekte ya da tahminde görülen 1–4 sınıflarının F1 ortalaması. TKM'nin nadir 5. sınıfı (model en çok 4
-    der) ortalamaya girmez; doğrulukta yanlış, yoğun (≥ 3) kırılımında yoğun sayılır."""
+def macro_f1(p: np.ndarray, t: np.ndarray, classes: tuple[int, ...] = CLASSES) -> float | None:
+    """Modelin üretebildiği sınıflardan (eşik sayısı + 1; eski artefaktlarda 1–4) gerçekte ya da tahminde
+    görülenlerin F1 ortalaması. Üretilemeyen sınıf (ör. 4 sınıflı artefaktta TKM'nin 5'i) ortalamaya girmez;
+    doğrulukta yanlış, yoğun (≥ 3) kırılımında yoğun sayılır."""
     f1s = []
-    for c in CLASSES:
+    for c in classes:
         pc_, tc_ = p == c, t == c
         denom = int(pc_.sum()) + int(tc_.sum())
         if denom:
@@ -62,7 +63,7 @@ def macro_f1(p: np.ndarray, t: np.ndarray) -> float | None:
     return _safe(np.mean(f1s)) if f1s else None
 
 
-def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray) -> dict:
+def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray, classes: tuple[int, ...] = CLASSES) -> dict:
     ok = (pred_cls > 0) & (true_cls > 0)
     p, t = pred_cls[ok].astype(int), true_cls[ok].astype(int)
     if len(t) == 0:
@@ -75,7 +76,7 @@ def class_metrics(pred_cls: np.ndarray, true_cls: np.ndarray) -> dict:
     return {
         "n_cls": int(len(t)),
         "class_acc": _safe(np.mean(p == t)),
-        "macro_f1": macro_f1(p, t),
+        "macro_f1": macro_f1(p, t, classes),
         "class_within1": _safe(np.mean(np.abs(p - t) <= 1)),
         "jam_share_true": _safe(tj.mean()),
         "jam_precision": _safe(prec) if pj.any() else None,
@@ -105,6 +106,7 @@ def evaluate_horizon(
     bin_minutes: int,
     oracle_cls: np.ndarray | None = None,
     dow_t: np.ndarray | None = None,
+    classes: tuple[int, ...] = CLASSES,
 ) -> dict:
     out: dict = {}
     masks = {
@@ -114,7 +116,7 @@ def evaluate_horizon(
     }
     for name in pred:
         m = regression_metrics(pred[name], true_kmh)
-        m.update(class_metrics(pred_cls[name], true_cls))
+        m.update(class_metrics(pred_cls[name], true_cls, classes))
         for label, mask in masks.items():
             sub = regression_metrics(pred[name][mask], true_kmh[mask])
             m[f"{label}_mae_kmh"] = sub.get("mae_kmh")
@@ -179,6 +181,7 @@ def format_report(metrics: dict, meta: dict) -> str:
     horizons = [h for h in meta.get("horizons_min", []) if (metrics.get(str(h)) or metrics.get(h))]
     serving = meta.get("serving") or {}
     min_gain = meta.get("serve_min_gain", SERVE_MIN_GAIN)
+    classes = [int(c) for c in meta.get("classes") or CLASSES]
     lines = [
         "# Segment Trafik Tahmini — Backtest Raporu",
         "",
@@ -226,7 +229,7 @@ def format_report(metrics: dict, meta: dict) -> str:
         "",
         "\\* 1 − MAE_model / en iyi baseline MAE'si.",
         "",
-        "## Sınıf doğruluğu ve makro-F1 (TKM sınıfı 1–4, test dönemi)",
+        f"## Sınıf doğruluğu ve makro-F1 (üretilebilen sınıflar {classes[0]}–{classes[-1]}, test dönemi)",
         "",
         "| Ufuk | Doğruluk model | Doğruluk persistence | Doğruluk profil "
         "| Makro-F1 model | Makro-F1 persistence | Makro-F1 profil |",
@@ -274,9 +277,10 @@ def format_report(metrics: dict, meta: dict) -> str:
         "MAE: ortalama mutlak hata (km/s, 15 dk'lık medyan hız). Persistence: origin bin'inin hızı (yoksa son "
         "1 saatteki son değer, o da yoksa profil). Profil: son 56 günün haftalık profili (sızıntısız, blok blok).",
         "Sınıf: TKM yoğunluk sınıfı (1 Açık · 2 Akıcı · 3 Yoğun · 4 Çok Yoğun); tahmin edilen hız segmentin "
-        "öğrenilmiş eşikleriyle sınıfa çevrilir. Makro-F1: sınıf başına F1'in ortalaması (az görülen yoğun "
-        "sınıflar doğrulukta kaybolmasın diye). TKM nadiren 5. sınıf da döndürür: model en çok 4 tahmin eder, "
-        "5 doğrulukta yanlış, makro-F1'de yok, yoğun kırılımında yoğun sayılır.",
+        "öğrenilmiş eşikleriyle sınıfa çevrilir. Makro-F1: modelin üretebildiği sınıflarda sınıf başına F1'in "
+        "ortalaması (az görülen yoğun sınıflar doğrulukta kaybolmasın diye)."
+        + (f" TKM 5. sınıf da döndürür: bu model en çok {classes[-1]} tahmin eder, üretemediği sınıflar doğrulukta "
+           "yanlış, makro-F1'de yok, yoğun kırılımında yoğun sayılır." if classes[-1] < 5 else ""),
     ]
     if oracle:
         lines.append(

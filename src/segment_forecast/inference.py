@@ -29,7 +29,7 @@ from src.segment_forecast.model import (
     profile_ratio,
     update_manifest_entry,
 )
-from src.segment_forecast.profile import ProfileBank, ratio_to_class, to_ratio
+from src.segment_forecast.profile import ProfileBank, classes_of, ratio_to_class, to_ratio
 from src.segment_forecast.store import Panel
 
 logger = logging.getLogger(__name__)
@@ -45,9 +45,10 @@ class ForecastResult:
     horizons_min: list[int]
     speed_kmh: dict[int, np.ndarray]        # h → (S,) float32
     ratio: dict[int, np.ndarray]
-    congestion_class: dict[int, np.ndarray] # h → (S,) int8 (1..4)
+    congestion_class: dict[int, np.ndarray] # h → (S,) int8 (1..len(classes))
     has_recent_data: np.ndarray             # (S,) son 1 saatte veri var mı
     served: dict[int, str]                  # h → model | persistence | profile
+    classes: tuple[int, ...] = (1, 2, 3, 4) # eşiklerin üretebildiği sınıflar
 
     def target_bin_start(self, h: int) -> pd.Timestamp:
         # h dk ufuk = origin'den k bin sonrası; k=1 → origin bitişinde başlayan bin
@@ -76,6 +77,7 @@ class SegmentForecaster:
         self.features = list(self.meta["features"])
         self.use_weather = bool(self.meta.get("use_weather"))
         self.serving = {int(h): (v or {}).get("kind") or "model" for h, v in (self.meta.get("serving") or {}).items()}
+        self.classes = tuple(int(c) for c in self.meta.get("classes") or classes_of(artifact.statics.thresholds))
 
     def served(self, h: int) -> str:
         return self.serving.get(int(h), "model")
@@ -205,4 +207,5 @@ class SegmentForecaster:
             congestion_class=classes,
             has_recent_data=recent,
             served=served,
+            classes=self.classes,
         )
