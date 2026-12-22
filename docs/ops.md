@@ -114,7 +114,6 @@ değişkeninde ve `.env`'de durur. Kabuk geçmişine `NEW_PW=$(openssl …)` met
 ```bash
 cd /home/www/traffic-prediction
 cp -p .env ".env.bak.$(date +%F)" && chmod 600 ".env.bak.$(date +%F)"
-grep -q '^APP_ENV=' .env || echo 'APP_ENV=production' >> .env
 grep -q '^ADMIN_PASSWORD=' .env || echo 'ADMIN_PASSWORD=' >> .env
 grep -q '^ADMIN_JWT_SECRET=' .env || echo 'ADMIN_JWT_SECRET=' >> .env
 NEW_PW=$(openssl rand -base64 18)               # 24 karakter; + ve / içerebilir (sed ayırıcısı |)
@@ -134,6 +133,10 @@ docker exec traffic_api python -c "from config.settings import get_settings as g
   hepsini yeniden oluşturur.
 - **Doğrulama:** her şey tamamsa yedeği sil: `rm ".env.bak.$(date +%F)"`.
 - **Değerin yanına aynı satırda yorum yazma:** python-dotenv yorumu değere katar.
+- **`APP_ENV`:** kontrol yalnız `APP_ENV=production` iken çalışır. `production` api loglarını da JSON'a çevirir
+  (`src/infrastructure/logging/setup.py`). Ayarlamak için:
+  `grep -q '^APP_ENV=' .env && sed -i 's|^APP_ENV=.*|APP_ENV=production|' .env || echo 'APP_ENV=production' >> .env`,
+  ardından `up -d --force-recreate api worker`.
 
 ## Alarm anahtarları
 
