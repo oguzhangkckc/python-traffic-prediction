@@ -5,6 +5,9 @@
 # Akış: trainer bekle → imajları çek → IMAGE_TAG=<etiket> up -d → smoke test → başarılıysa .deploy_state'i ilerlet,
 # değilse önceki etikete dön. Sonuç Redis deploy:last'e (monitor deploy_rollback) ve "SUMMARY|" satırlarına yazılır.
 set -euo pipefail
+# SSH koparsa betik yarıda kalmasın (up bitmiş, smoke / geri dönüş / state yazılmamış). pty'li oturum SIGHUP gönderir;
+# pty'siz oturumda (deploy.yml) öldüren, kapanan stdout'a ilk yazıştaki SIGPIPE'tır. Yok sayma çocuklara da geçer.
+trap '' HUP PIPE
 
 TAG=${1:?kullanım: deploy.sh <sha-etiketi> [commit-sha] [tetikleyen]}
 COMMIT=${2:-}
@@ -40,6 +43,15 @@ compose() { docker compose -f docker-compose.prod.yml "$@"; }
 if command -v flock >/dev/null 2>&1; then
   exec 9>.deploy.lock
   flock -n 9 || { summary "Başka bir deploy sürüyor; hiçbir şey değişmedi."; exit 1; }
+fi
+
+# Çıktı .deploy.log'a da yazılır. Bağlantı kopunca GNU tee (warn-nopipe) yalnız dosyaya yazmaya devam eder; betik ve
+# docker compose kapalı bir boruya hiç yazmaz
+LOG=.deploy.log
+if tee --output-error=warn-nopipe </dev/null >/dev/null 2>&1; then
+  exec > >(tee --output-error=warn-nopipe "$LOG") 2>&1
+else
+  exec > >(tee "$LOG") 2>&1
 fi
 
 state_get() {

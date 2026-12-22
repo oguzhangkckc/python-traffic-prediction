@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -52,6 +54,7 @@ F="$FAKE_DIR"
 echo "python3 $*" >> "$F/smoke_calls"
 if [[ " $* " == *" --timeout 0 "* ]]; then [ -f "$F/baseline_fail" ] && exit 1; exit 0; fi
 tag=$(cat "$F/current_up" 2>/dev/null)
+if [ -f "$F/smoke_sleep" ]; then touch "$F/smoke_started"; sleep "$(cat "$F/smoke_sleep")"; fi
 [ -f "$F/smoke_fail_$tag" ] && { echo "SMOKE FAIL"; exit 1; }
 echo "SMOKE OK"; exit 0
 """
@@ -104,6 +107,25 @@ class World:
     def smoke_calls(self) -> list[str]:
         p = self.fake / "smoke_calls"
         return p.read_text().splitlines() if p.exists() else []
+
+    def env(self, **env: str) -> dict[str, str]:
+        base_env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_DIR": str(self.fake), "GITHUB_REPOSITORY": REPO,
+            "TRAINER_POLL_SECONDS": "0", "HOME": str(self.dir),
+        }
+        base_env.update(env)
+        return base_env
+
+    def popen(self, tag: str, **kw) -> subprocess.Popen:
+        return subprocess.Popen(
+            ["bash", str(self.dir / "deploy" / "deploy.sh"), tag, "", "push"], env=self.env(), **kw,
+        )
+
+    def wait_for(self, name: str, timeout: float = 20) -> None:
+        deadline = time.monotonic() + timeout
+        while not (self.fake / name).exists():
+            assert time.monotonic() < deadline, f"{name} oluşmadı"
+            time.sleep(0.05)
 
     def run(self, tag: str, commit: str = "", trigger: str = "push", **env: str) -> subprocess.CompletedProcess:
         base_env = {
@@ -284,3 +306,46 @@ def test_rejects_malformed_arguments(world, args):
 def test_script_is_valid_bash():
     assert subprocess.run(["bash", "-n", str(ROOT / "deploy" / "deploy.sh")]).returncode == 0
     assert os.access(ROOT / "deploy" / "deploy.sh", os.R_OK)
+
+
+def _assert_finished_ok(world: World, proc: subprocess.Popen) -> None:
+    assert proc.wait(timeout=30) == 0
+    assert world.state()["current"] == "sha-2222222"
+    assert world.last()["status"] == "ok"
+    log = (world.dir / ".deploy.log").read_text()
+    assert "SUMMARY| ✅ sha-2222222 canlıda" in log
+
+
+def test_survives_sighup_to_process_group_mid_smoke(world):
+    """pty'li SSH oturumu koparsa oturumun tüm süreç grubu SIGHUP alır: betik ve çocukları devam etmeli."""
+    world.set_state("sha-1111111")
+    world.add_images("sha-1111111")
+    world.touch("smoke_sleep", "1")
+    proc = world.popen("sha-2222222", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    world.wait_for("smoke_started")
+    os.killpg(proc.pid, signal.SIGHUP)
+    _assert_finished_ok(world, proc)
+
+
+def test_survives_closed_stdout_mid_smoke(world):
+    """pty'siz SSH (deploy.yml) koparsa okuyan taraf kapanır; sonraki yazışlar SIGPIPE/EPIPE almamalı, sonuç
+    .deploy_state, deploy:last ve .deploy.log'a yine yazılmalı."""
+    world.set_state("sha-1111111")
+    world.add_images("sha-1111111")
+    world.touch("smoke_sleep", "1")
+    proc = world.popen("sha-2222222", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    world.wait_for("smoke_started")
+    proc.stdout.close()
+    _assert_finished_ok(world, proc)
+
+
+def test_without_traps_closed_stdout_kills_the_script(world, tmp_path):
+    """Koruma olmadan aynı senaryoda betik ölür: testin gerçekten koparmayı canlandırdığının kanıtı."""
+    script = tmp_path / "bare.sh"
+    script.write_text('set -euo pipefail\nfor i in 1 2 3 4 5 6; do echo "satır $i"; sleep 0.2; done\n'
+                      f'touch {tmp_path / "bitti"}\n')
+    proc = subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE)
+    proc.stdout.readline()
+    proc.stdout.close()
+    proc.wait(timeout=10)
+    assert not (tmp_path / "bitti").exists()

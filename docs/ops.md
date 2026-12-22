@@ -1202,6 +1202,21 @@ docker exec traffic_redis redis-cli --raw GET deploy:last   # {"tag","sha","stat
 docker images ghcr.io/oguzhangkckc/python-traffic-prediction/traffic-api --format '{{.Tag}} {{.CreatedSince}}'
 ```
 
+### Workflow kırmızı ama Pi'de deploy sürmüş olabilir
+
+`deploy.sh` SSH bağlantısı koparsa (Tailscale kesintisi) ölmez: SIGHUP ve SIGPIPE yok sayılır, çıktı
+`.deploy.log`'a da yazılır. Bağlantı kopunca GitHub job'u hata verir, Pi'deki betik ise smoke test, geri dönüş ve
+durum yazımı dahil sonuna kadar çalışır. Sonucu job değil Pi söyler:
+```bash
+cd /home/www/traffic-prediction
+cat .deploy_state                                            # canlıdaki etiket (current) ve geri dönüş hedefi
+docker exec traffic_redis redis-cli --raw GET deploy:last    # status: ok | rolled_back | rollback_failed | failed
+grep '^SUMMARY|' .deploy.log; tail -40 .deploy.log           # son deploy'un tam çıktısı (her deploy'da yenilenir)
+pgrep -af deploy/deploy.sh                                   # hâlâ sürüyorsa (trainer beklemesi ya da smoke) bekle
+```
+`deploy:last`'in `at`'i job'un başlangıcından eskiyse betik o tura hiç başlamamış demektir; workflow'u yeniden
+çalıştır.
+
 ### Belirli bir etikete elle dönmek ya da ilerlemek
 
 GitHub → Actions → **Deploy to Server** → **Run workflow** → `main`, **tag** alanına etiketi yaz (ör.

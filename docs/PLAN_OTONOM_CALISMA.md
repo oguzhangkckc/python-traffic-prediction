@@ -5235,4 +5235,19 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - **Elle çalıştırılan `deploy.sh`** Pi'deki son kopyalanan sürümdür (her deploy yeniler).
   - **Geri dönüş şemayı geri almaz** (tasarım gereği). Eski kod yeni şemayla çalışır, çünkü migration'lar yalnız
     ekleme yapar.
+- **Review eki (PR #24, 2026-12-22): SSH kopması.** Bağlantı koparsa betik yarıda kalabiliyordu: `up -d` yeni
+  etiketle bitmiş, smoke test / geri dönüş / `state_write` yapılmamış.
+  - **Değişiklik:** istenen `trap '' HUP` `trap '' HUP PIPE` olarak eklendi. Çıktı `tee` ile `.deploy.log`'a da
+    yazılıyor; GNU tee `--output-error=warn-nopipe` bağlantı kopunca yalnız dosyaya yazmaya devam eder.
+  - **Neden yalnız HUP yetmedi (plandan sapma):** deploy.yml `ssh`'ı pty'siz çağırıyor. Pty'siz oturumda kopma
+    SIGHUP getirmez; betiği kapanan stdout'a ilk yazıştaki SIGPIPE öldürür. Yalnız HUP yok sayılırsa betik kendi
+    yazdığı satırda ya da docker compose'un ilerleme çıktısında yine ölürdü. Bu, macOS ve Linux'ta okuyucusu
+    kapanan boruya yazan bir betikle denendi.
+  - **Testler:**
+    - Smoke sırasında süreç grubuna SIGHUP; smoke sırasında stdout okuyucusunun kapanması. İkisinde de çıkış 0,
+      `.deploy_state` + `deploy:last` + `.deploy.log` yazılı.
+    - Korumasız bir betiğin aynı koparmada öldüğünü gösteren kontrol testi.
+    - Mutasyon: yalnız `trap '' HUP`, tee yok → iki test de düştü.
+    - macOS bash 3.2 / BSD tee ve Linux bash 5.2 / GNU tee 9.7'de 34/34; shellcheck temiz.
+  - **Belge:** ops.md "Workflow kırmızı ama Pi'de deploy sürmüş olabilir".
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
