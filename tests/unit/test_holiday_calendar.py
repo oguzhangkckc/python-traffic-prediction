@@ -183,7 +183,8 @@ def test_matches_previous_training_tatil_algorithm():
     import holidays
 
     previous = set()
-    for x, name in holidays.Turkey(years=range(2015, 2041)).items():
+    # Adlar yerel dile göre gelir (LANG=C.UTF-8 → İngilizce); eğitim Türkçe adları arıyordu, dili sabitle
+    for x, name in holidays.Turkey(years=range(2015, 2041), language="tr").items():
         previous.add(pd.Timestamp(x))
         if "Ramazan Bayramı" in name or "Kurban Bayramı" in name:
             previous.add(pd.Timestamp(x - timedelta(days=1)))

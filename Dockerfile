@@ -1,4 +1,6 @@
-FROM python:3.11-slim
+# Debian sürümü sabit: slim etiketi yeni Debian sürümüne geçince postgresql-client (pg_dump) majörü ve sistem
+# kütüphaneleri sessizce değişir. Pi'deki imaj 2026-12 itibarıyla trixie (Debian 13, pg_dump 17); yükseltme docs/ops.md.
+FROM python:3.11-slim-trixie
 
 WORKDIR /app
 

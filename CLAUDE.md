@@ -117,7 +117,16 @@ src/
                            #   segfc_model (segment artefaktı yok), redis_memory (used_memory > %70 maxmemory
                            #   warning, > %85 critical), redis_eviction (INFO stats evicted_keys önceki turdan
                            #   büyük → critical; taban monitor:redis_evicted_keys, TTL'siz ki LRU atamasın),
-                           #   segfc_trainer (son başarılı aylık trainer > 35 gün; hiç yoksa artefaktın created_at'i)
+                           #   segfc_trainer (son başarılı aylık trainer > 35 gün; hiç yoksa artefaktın created_at'i),
+                           #   Faz 7a: admin_credentials (critical; api'nin Redis raporu, yoksa worker ortamı),
+                           #   archive_download_remote (boş ya da native b2 tipi; rclone listremotes --long, B2
+                           #   erişim kontrolüyle 6 sa'te bir), worker_memory (cgroup memory.current − inactive_file /
+                           #   memory.max, %70/%85; yerel gün tepesi monitor:worker_mem_peak:<gün> 8 gün TTL),
+                           #   disk_forecast (günlük monitor:disk_daily:<gün> 15 gün TTL, ≥ 4 gün doğrusal eğilim
+                           #   14 günde %90 → warning)
+    admin_credentials.py   # Faz 7.4: APP_ENV=production'da ADMIN_PASSWORD (< 12 kr) / ADMIN_JWT_SECRET (< 32 bayt) boş,
+                           #   bilinen varsayılan ya da zayıfsa admin login + token doğrulaması 503 (site etkilenmez);
+                           #   api açılışta + saatlik security:admin_credentials (3 sa TTL, değer yok) yazar
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
     tkm_metrics.py         # collect_segment_traffic'in Redis'e yazdığı kayıt/atlanan sayıları, Date takibi
   segment_forecast/  # ~12K TKM segmenti için 15 dk–24 sa hız + yoğunluk sınıfı tahmini
@@ -183,7 +192,7 @@ config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, Tk
                     #                    SegmentForecast, Retrain)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
 docker/init.sql     # DB schema with hypertables
-migrations/         # Alembic migrations (0001→0022)
+migrations/         # Alembic migrations (0001→0023; 0023 predictions retention 180 gün)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
 docs/ops.md                  # İşletim: alarm anahtarları, Telegram/healthchecks.io/UptimeRobot kurulumu
 ```
@@ -285,6 +294,9 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   DB ile karşılaştırır; hâlâ eksik tablo varsa `alembic_version` yanlış revision'da takılı
   kalmış demektir → `stamp base` + tüm zincir yeniden koşar (self-heal). Kontrol upgrade'den
   önce yapılmaz; yoksa yeni tablo ekleyen her migration deploy'da tüm zinciri tetiklerdi.
+- DB koddan ileride (önceki imaja geri dönüş; DB'deki revision bu imajın migration'larında yok ya da upgrade
+  "Can't locate revision"): migrate uyarı loglar, exit 0; upgrade / stamp / self-heal yok, şema geri alınmaz
+  (Faz 7.6, docs/ops.md "Geri dönüş ve şema"). Migration'lar yalnız ekleme yapar ki eski kod yeni şemayla çalışsın.
 - `segment_geometry` verisi worker başlangıcında boşsa otomatik doldurulur
   (`_ensure_segment_geometry`), ardından lokasyon koordinatları segment orta
   noktalarına hizalanır.
@@ -336,6 +348,12 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - Prod bellek: worker `mem_limit: 2560m` + `MALLOC_ARENA_MAX=2` + `ARROW_DEFAULT_MEMORY_POOL=system` (compose;
   mimalloc havuzu parquet okumasından sonra ~230 MB tutuyordu); worker süreci, segment tahmini (+378 MB kalıcı),
   retrain alt süreci ve DuckDB (SEGFC_DUCKDB_MEMORY_LIMIT) bu sınırı paylaşır. Bütçe docs/ops.md "Bellek bütçesi (Pi)"
+- APP_ENV=production (Pi) + ADMIN_PASSWORD / ADMIN_JWT_SECRET: varsayılan, boş ya da zayıfsa admin girişi kapalı +
+  admin_credentials critical; değeri openssl rand ile üretip sed ile .env'e yazma, api --force-recreate (docs/ops.md
+  "Admin kimlik bilgileri"). Bilinen varsayılanlar admin_credentials.KNOWN_DEFAULT_*; .env.example'la testte eşitlenir
+- Saklama süreleri tek tabloda: docs/ops.md "Saklama süreleri" (predictions 180 gün native, 15m 21 gün native,
+  segment_forecast_metrics 90 gün job, segment_traffic arşive bağlı; traffic_measurements / weather süresiz)
+- Dockerfile tabanı `python:3.11-slim-trixie` (Debian 13, pg_dump 17); etiket sabit ki Debian sessizce değişmesin
 - Redis: maxmemory 512mb + volatile-lru (compose); yalnız TTL'li anahtarlar atılır, yeni cache anahtarı TTL'siz
   yazılmaz. monitor redis_memory %70'te warning, %85'te critical; evicted_keys artarsa redis_eviction critical
   (docs/ops.md "Redis belleği")
@@ -454,7 +472,11 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
       (şampiyon yalnız train_to sonrası, < 6 gün karar yok, %2 terfi kuralı) + activate + B2, segfc:trainer:last,
       monitor segfc_trainer; 120 günün 3 GB'a sığması için özellik/eşik/profil bellek düzeltmeleri (çıktı aynı);
       review: geometri her tur DB'den (yoksa tur atlanır), sürüm temizliği (son 3 + aktif + şampiyon)
-- [ ] Faz 7–8: plan dosyasında; raporlar "Faz Raporları"nda
+- [x] Faz 7a — güvenlik ve izleme (kod tarafı): admin kimlik bilgisi kapısı (7.4), migrate DB-ileride toleransı (7.6 kod
+      kısmı), indirme remote'u uyarısı (7.8), holiday testi yerelden bağımsız (7.9), worker belleği + disk dolma tahmini
+      alarmları, predictions retention 180 gün (migration 0023), parça gün logu özet, Dockerfile trixie
+- [ ] Faz 7b (deploy güvenliği: 7.1, 7.2, 7.5 deploy, 7.6 SHA + smoke + geri dönüş), 7c (7.7 runbook + 7.5 yayın
+      yolu), Faz 8: plan dosyasında; raporlar "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

@@ -46,6 +46,8 @@ def fake_alembic(monkeypatch):
         monkeypatch.setattr(migrate, "Config", lambda _path: object())
         monkeypatch.setattr(migrate, "command", fake)
         monkeypatch.setattr(migrate, "_missing_tables", fake.missing_tables)
+        monkeypatch.setattr(migrate, "_db_heads", lambda: ("0022",))
+        monkeypatch.setattr(migrate, "_unknown_revisions", lambda cfg, heads: [])
         return fake
 
     return _install
@@ -87,3 +89,58 @@ def test_migrations_do_not_import_application_code():
                 [a.name for a in node.names] if isinstance(node, ast.Import) else [])
             offenders += [f"{path.name}: {n}" for n in names if n == "src" or n.startswith("src.")]
     assert offenders == []
+
+
+# ── DB koddan ileride (Faz 7.6: önceki imaja geri dönüş) ─────────────────────
+
+def test_known_revisions_come_from_this_images_migrations():
+    from alembic.config import Config
+
+    cfg = Config("alembic.ini")
+    assert migrate._unknown_revisions(cfg, ("0022",)) == []
+    assert migrate._unknown_revisions(cfg, ()) == []
+    # Kısmi kimlik eşleşmesi yok: "002" bilinen bir revision değildir
+    assert migrate._unknown_revisions(cfg, ("0999", "002")) == ["002", "0999"]
+
+
+def test_db_ahead_of_code_warns_and_exits_zero_without_touching_schema(fake_alembic, monkeypatch, caplog):
+    fake = fake_alembic("never")
+    monkeypatch.setattr(migrate, "_db_heads", lambda: ("0999",))
+    monkeypatch.setattr(migrate, "_unknown_revisions", lambda cfg, heads: ["0999"])
+    monkeypatch.setattr(migrate, "_code_head", lambda cfg: "0023")
+
+    with caplog.at_level(logging.WARNING, logger=migrate.logger.name):
+        assert migrate.main() == 0
+
+    assert fake.calls == []  # ne upgrade, ne stamp base (self-heal alembic_version'ı geri çekerdi)
+    assert "0999" in caplog.text and "geri ALINMIYOR" in caplog.text
+
+
+def test_cant_locate_revision_during_upgrade_is_treated_as_db_ahead(fake_alembic, monkeypatch, caplog):
+    from alembic.util import CommandError
+
+    fake = fake_alembic("never")
+    monkeypatch.setattr(migrate, "_code_head", lambda cfg: "0023")
+
+    def upgrade(cfg, revision):
+        fake.calls.append(("upgrade", revision))
+        raise CommandError("Can't locate revision identified by '0999'")
+
+    fake.upgrade = upgrade
+    with caplog.at_level(logging.WARNING, logger=migrate.logger.name):
+        assert migrate.main() == 0
+    assert fake.calls == [("upgrade", "head")]
+    assert "0999" in caplog.text
+
+
+def test_other_upgrade_errors_still_fail(fake_alembic):
+    from alembic.util import CommandError
+
+    fake = fake_alembic("never")
+
+    def upgrade(cfg, revision):
+        raise CommandError("Multiple head revisions are present")
+
+    fake.upgrade = upgrade
+    with pytest.raises(CommandError):
+        migrate.main()

@@ -297,3 +297,12 @@ def test_train_and_forecast_roundtrip(tmp_path):
         assert res.speed_kmh[h].shape == (len(fc.seg_ids),)
         assert np.isfinite(res.speed_kmh[h]).all()
         assert set(np.unique(res.congestion_class[h])) <= {1, 2, 3, 4}
+
+
+def test_partial_day_summary_is_one_line():
+    from src.segment_forecast.model import summarize_partial_days
+
+    partial = {date(2026, 8, 24): 0, date(2026, 9, 1): 3, date(2026, 10, 2): 13, date(2026, 11, 14): 0}
+    assert summarize_partial_days(partial) == "4 gün dışarıda: 2026-08-24 → 2026-11-14; verisiz 2 gün, 3–13 saatli 2 gün"
+    assert summarize_partial_days({date(2026, 9, 1): 7}) == "1 gün dışarıda: 2026-09-01 → 2026-09-01; 7 saatli 1 gün"
+    assert summarize_partial_days({date(2026, 9, 1): 0}) == "1 gün dışarıda: 2026-09-01 → 2026-09-01; verisiz 1 gün"

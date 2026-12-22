@@ -373,3 +373,71 @@ def test_redis_evictions(evicted, previous, level):
     if level:
         assert result.title == "Redis anahtar sildi (eviction)"
         assert "3 anahtar atıldı (toplam evicted_keys 8)" in result.detail
+
+
+# ── Faz 7a ────────────────────────────────────────────────────────────────────
+
+def test_admin_credentials_check_is_critical_with_source():
+    from src.services.monitor_checks import check_admin_credentials
+
+    assert check_admin_credentials([], "api").level is None
+    r = check_admin_credentials(["ADMIN_PASSWORD boş"], "api")
+    assert r.key == "admin_credentials" and r.level is Level.CRITICAL
+    assert "ADMIN_PASSWORD boş (api raporu)" in r.detail and "--force-recreate" in r.detail
+    assert "worker ortamı" in check_admin_credentials(["x"], "worker").detail
+
+
+@pytest.mark.parametrize("configured, remote, rtype, warns", [
+    ("b2s3:traffic-archive", "b2s3:traffic-archive", "s3", False),
+    ("b2s3:traffic-archive", "b2s3:traffic-archive", None, False),   # tip okunamadı: susar
+    ("", "b2:traffic-archive", "b2", True),                           # boş → b2_remote'a düşer
+    ("", "b2:traffic-archive", None, True),
+    ("b2:traffic-archive", "b2:traffic-archive", "b2", True),         # native b2
+])
+def test_download_remote_check(configured, remote, rtype, warns):
+    from src.services.monitor_checks import check_download_remote
+
+    r = check_download_remote(configured, remote, rtype)
+    assert r.key == "archive_download_remote"
+    assert (r.level is Level.WARNING) is warns
+
+
+def test_worker_memory_thresholds():
+    from src.services.monitor_checks import check_worker_memory
+
+    limit = 1000
+    assert check_worker_memory(700, limit).level is None
+    assert check_worker_memory(701, limit).level is Level.WARNING
+    assert check_worker_memory(850, limit).level is Level.WARNING
+    r = check_worker_memory(851, limit)
+    assert r.level is Level.CRITICAL and "eşik %85" in r.detail
+    assert check_worker_memory(None, limit).level is None
+    assert check_worker_memory(900, None).level is None
+
+
+def _samples(start: date, pcts, db=None):
+    return [(start + timedelta(days=i), p, (db[i] if db else None)) for i, p in enumerate(pcts)]
+
+
+def test_disk_forecast_needs_enough_rising_samples():
+    from src.services.monitor_checks import check_disk_forecast
+
+    d0 = date(2026, 12, 1)
+    assert check_disk_forecast(_samples(d0, [50, 60, 70]), "/d").level is None           # 3 örnek az
+    assert check_disk_forecast(_samples(d0, [60, 59, 60, 58, 59]), "/d").level is None    # düz / düşüş
+    assert check_disk_forecast(_samples(d0, [40, 41, 42, 43, 44]), "/d").level is None    # günde %1: 46 gün
+    assert check_disk_forecast(_samples(d0, [80, 84, 88, 92]), "/d").level is None        # zaten %90+: disk alarmı
+
+
+def test_disk_forecast_warns_within_14_days_with_db_growth():
+    from src.services.monitor_checks import check_disk_forecast
+
+    d0 = date(2026, 12, 1)
+    db = [g * 1024**3 for g in (10, 11, 12, 13, 14)]
+    # Günde %2: son gün %58, %90'a 16 gün → uyarı yok
+    r = check_disk_forecast(_samples(d0, [50, 52, 54, 56, 58], db), "/var/lib/traffic-archive")
+    assert r.key == "disk_forecast" and r.level is None
+    # Günde %3: ~10,7 gün → uyarı; tarih ve DB büyümesi mesajda
+    r2 = check_disk_forecast(_samples(d0, [46, 49, 52, 55, 58], db), "/d")
+    assert r2.level is Level.WARNING and "~2026-12-15" in r2.detail and "günde +1024 MB" in r2.detail
+    assert "günde %+3.00" in r2.detail

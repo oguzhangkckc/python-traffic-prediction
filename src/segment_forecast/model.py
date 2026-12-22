@@ -380,6 +380,21 @@ def partial_days(store: BinStore, first: date, last: date, min_hours: int) -> di
     return out
 
 
+def summarize_partial_days(partial: dict[date, int]) -> str:
+    """'86 gün dışarıda: 2026-08-24 → 2026-11-14; verisiz 81 gün, 3–13 saatli 5 gün' (Pi'de gün gün satır 80+)."""
+    days = sorted(partial)
+    text = f"{len(days)} gün dışarıda: {days[0]} → {days[-1]}"
+    empty = sum(1 for d in days if partial[d] == 0)
+    hours = sorted(n for n in partial.values() if n > 0)
+    parts = []
+    if empty:
+        parts.append(f"verisiz {empty} gün")
+    if hours:
+        span = f"{hours[0]}" if hours[0] == hours[-1] else f"{hours[0]}–{hours[-1]}"
+        parts.append(f"{span} saatli {len(hours)} gün")
+    return text + ("; " + ", ".join(parts) if parts else "")
+
+
 def _full_day_bounds(store: BinStore, start: pd.Timestamp, end: pd.Timestamp, min_hours: int
                      ) -> tuple[pd.Timestamp, pd.Timestamp, dict[date, int], dict[date, int]]:
     """Baştaki/sondaki parça günler kırpılır. Döner: yeni sınırlar, aralıktaki tüm parça günler (rapor) ve
@@ -456,8 +471,8 @@ def train(
     end = _utc_or(end, pd.Timestamp(days[-1]) + pd.Timedelta(days=1))
     start, end, excluded, masked = _full_day_bounds(store, start, end, cfg.min_day_hours)
     if excluded:
-        logger.info("Parça günler (< %d saat) dışarıda: %s", cfg.min_day_hours,
-                    ", ".join(f"{d} ({n} sa)" for d, n in sorted(excluded.items())))
+        logger.info("Parça günler (< %d saat): %s", cfg.min_day_hours, summarize_partial_days(excluded))
+        logger.debug("Parça günler: %s", ", ".join(f"{d} ({n} sa)" for d, n in sorted(excluded.items())))
     bm = cfg.bin_minutes
     per_day = 1440 // bm
     ks = {h: h // bm for h in cfg.horizons_min}
