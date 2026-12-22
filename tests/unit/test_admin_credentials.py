@@ -1,4 +1,5 @@
-"""Faz 7.4: production'da varsayılan / boş / zayıf admin kimlik bilgisi → admin girişi ve token doğrulaması kapalı."""
+"""Faz 7.4: ADMIN_CREDENTIALS_ENFORCE=true iken varsayılan / boş / zayıf admin kimlik bilgisi → admin girişi ve token
+doğrulaması kapalı. APP_ENV sonucu değiştirmez (yalnız log biçimi)."""
 
 from __future__ import annotations
 
@@ -18,9 +19,16 @@ STRONG_PASSWORD = "dogru-at-pil-zimba-42"
 STRONG_SECRET = "x" * 48
 
 
-def test_development_never_blocks():
-    assert ac.credential_problems("admin123", "change-me-in-production-32bytes!!", "development") == []
-    assert ac.credential_problems("", "", "staging") == []
+def test_not_enforced_never_blocks():
+    assert ac.credential_problems("admin123", "change-me-in-production-32bytes!!", False) == []
+    assert ac.credential_problems("", "", False) == []
+
+
+def test_enforce_setting_reads_env_and_defaults_to_false(monkeypatch):
+    monkeypatch.delenv("ADMIN_CREDENTIALS_ENFORCE", raising=False)
+    assert AdminSettings(_env_file=None).credentials_enforce is False
+    monkeypatch.setenv("ADMIN_CREDENTIALS_ENFORCE", "true")
+    assert AdminSettings(_env_file=None).credentials_enforce is True
 
 
 @pytest.mark.parametrize("password, secret, expected", [
@@ -34,21 +42,21 @@ def test_development_never_blocks():
     (STRONG_PASSWORD, "y" * 31, ["ADMIN_JWT_SECRET 32 bayttan kısa"]),
     ("admin123", "", ["ADMIN_PASSWORD varsayılan değerde", "ADMIN_JWT_SECRET boş"]),
 ])
-def test_production_problems(password, secret, expected):
-    assert ac.credential_problems(password, secret, "production") == expected
+def test_enforced_problems(password, secret, expected):
+    assert ac.credential_problems(password, secret, True) == expected
 
 
 def test_strong_values_pass_and_limits_are_inclusive():
-    assert ac.credential_problems(STRONG_PASSWORD, STRONG_SECRET, "production") == []
-    assert ac.credential_problems("a" * 12, "b" * 32, "production") == []
+    assert ac.credential_problems(STRONG_PASSWORD, STRONG_SECRET, True) == []
+    assert ac.credential_problems("a" * 12, "b" * 32, True) == []
     # Bayt sayılır, karakter değil: 16 Türkçe harf = 32 bayt
-    assert ac.credential_problems(STRONG_PASSWORD, "ş" * 16, "production") == []
-    assert ac.credential_problems(STRONG_PASSWORD, "ş" * 15 + "a", "production") == ["ADMIN_JWT_SECRET 32 bayttan kısa"]
+    assert ac.credential_problems(STRONG_PASSWORD, "ş" * 16, True) == []
+    assert ac.credential_problems(STRONG_PASSWORD, "ş" * 15 + "a", True) == ["ADMIN_JWT_SECRET 32 bayttan kısa"]
 
 
 def test_problem_texts_never_contain_the_value():
     value = "gizli-ama-kisa"
-    problems = ac.credential_problems(value[:8], value[:8], "production")
+    problems = ac.credential_problems(value[:8], value[:8], True)
     assert problems and all(value[:8] not in p for p in problems)
     assert value[:8] not in ac.disabled_detail(problems)
 
@@ -68,15 +76,23 @@ def test_known_defaults_cover_settings_and_env_example():
         assert value == "" or value in known, key
 
 
-def _settings(password: str, secret: str, env: str):
-    return SimpleNamespace(admin=SimpleNamespace(username="admin", password=password, jwt_secret=secret),
-                           app=SimpleNamespace(app_env=env))
+def _settings(password: str, secret: str, enforce: bool, app_env: str = "development"):
+    return SimpleNamespace(
+        admin=SimpleNamespace(username="admin", password=password, jwt_secret=secret, credentials_enforce=enforce),
+        app=SimpleNamespace(app_env=app_env),
+    )
+
+
+@pytest.mark.parametrize("app_env", ["development", "staging", "production"])
+def test_app_env_does_not_change_the_result(app_env):
+    assert ac.settings_problems(_settings("admin123", STRONG_SECRET, True, app_env)) == ["ADMIN_PASSWORD varsayılan değerde"]
+    assert ac.settings_problems(_settings("admin123", STRONG_SECRET, False, app_env)) == []
 
 
 @pytest.fixture
 def make_client(monkeypatch):
-    def _make(password: str, secret: str, env: str) -> TestClient:
-        monkeypatch.setattr(admin, "get_settings", lambda: _settings(password, secret, env))
+    def _make(password: str, secret: str, enforce: bool, app_env: str = "development") -> TestClient:
+        monkeypatch.setattr(admin, "get_settings", lambda: _settings(password, secret, enforce, app_env))
 
         async def no_db():
             yield None
@@ -89,8 +105,9 @@ def make_client(monkeypatch):
     return _make
 
 
-def test_production_default_password_rejects_login_with_clear_message(make_client):
-    client = make_client("admin123", STRONG_SECRET, "production")
+@pytest.mark.parametrize("app_env", ["development", "production"])
+def test_enforced_default_password_rejects_login_with_clear_message(make_client, app_env):
+    client = make_client("admin123", STRONG_SECRET, True, app_env)
     resp = client.post("/api/v1/admin/login", json={"username": "admin", "password": "admin123"})
     assert resp.status_code == 503
     detail = resp.json()["detail"]
@@ -98,25 +115,26 @@ def test_production_default_password_rejects_login_with_clear_message(make_clien
     assert "admin123" not in detail
 
 
-def test_production_default_jwt_secret_rejects_forged_tokens(make_client):
+def test_enforced_default_jwt_secret_rejects_forged_tokens(make_client):
     # Varsayılan secret herkesçe bilinir: onunla imzalanmış token girişsiz admin yetkisi verirdi
-    client = make_client(STRONG_PASSWORD, "change-me-in-production-32bytes!!", "production")
+    client = make_client(STRONG_PASSWORD, "change-me-in-production-32bytes!!", True)
     token = admin._make_token("admin")
     resp = client.get("/api/v1/admin/calendar-overrides", headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 503
     assert "ADMIN_JWT_SECRET varsayılan değerde" in resp.json()["detail"]
 
 
-def test_production_strong_credentials_allow_login(make_client):
-    client = make_client(STRONG_PASSWORD, STRONG_SECRET, "production")
+def test_enforced_strong_credentials_allow_login(make_client):
+    client = make_client(STRONG_PASSWORD, STRONG_SECRET, True)
     resp = client.post("/api/v1/admin/login", json={"username": "admin", "password": STRONG_PASSWORD})
     assert resp.status_code == 200 and resp.json()["access_token"]
     wrong = client.post("/api/v1/admin/login", json={"username": "admin", "password": "yanlis-parola-123"})
     assert wrong.status_code == 401
 
 
-def test_development_defaults_still_allow_login(make_client):
-    client = make_client("admin123", "change-me-in-production-32bytes!!", "development")
+@pytest.mark.parametrize("app_env", ["development", "production"])
+def test_not_enforced_defaults_still_allow_login(make_client, app_env):
+    client = make_client("admin123", "change-me-in-production-32bytes!!", False, app_env)
     resp = client.post("/api/v1/admin/login", json={"username": "admin", "password": "admin123"})
     assert resp.status_code == 200
 
@@ -124,6 +142,6 @@ def test_development_defaults_still_allow_login(make_client):
 async def test_report_round_trip_has_ttl_and_no_values(fake_redis):
     from datetime import datetime, timezone
 
-    await ac.write_report(fake_redis, ["ADMIN_PASSWORD boş"], "production", datetime(2026, 12, 22, tzinfo=timezone.utc))
+    await ac.write_report(fake_redis, ["ADMIN_PASSWORD boş"], True, datetime(2026, 12, 22, tzinfo=timezone.utc))
     assert fake_redis.ttl[ac.REPORT_KEY] == ac.REPORT_TTL_SECONDS
     assert (await ac.read_report(fake_redis))["problems"] == ["ADMIN_PASSWORD boş"]

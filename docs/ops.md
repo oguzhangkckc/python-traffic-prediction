@@ -88,8 +88,10 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 
 ### 5. Admin kimlik bilgileri
 
-`APP_ENV=production` iken api, `ADMIN_PASSWORD` ve `ADMIN_JWT_SECRET`'ı her girişte ve her admin isteğinde
-denetler (Faz 7.4). Değer boşsa, bilinen bir varsayılandaysa (`admin123`,
+`ADMIN_CREDENTIALS_ENFORCE=true` iken api, `ADMIN_PASSWORD` ve `ADMIN_JWT_SECRET`'ı her girişte ve her admin
+isteğinde denetler (Faz 7.4). Prod'da `docker-compose.prod.yml` bunu api ve worker'a `"true"` olarak verir
+(`.env`'deki değeri ezer). Varsayılanı `false`: dev'de kontrol yok. `APP_ENV`'e bakılmaz. Pi'deki değeri
+belirsiz, `production` da logları JSON'a çevirir. Değer boşsa, bilinen bir varsayılandaysa (`admin123`,
 `change-me-in-production-32bytes!!`, `.env.example`'daki `change-me`) ya da zayıfsa (parola < 12 karakter,
 JWT secret < 32 bayt):
 - `/admin/login` ve token isteyen admin uçları **503** döner. Mesaj hangi değişkenin neden reddedildiğini
@@ -100,12 +102,12 @@ JWT secret < 32 bayt):
 
 Kontrolü api yapar ve sonucu açılışta ve saatte bir Redis'e yazar (`security:admin_credentials`, 3 sa TTL,
 yalnız sorun metinleri). Monitor bunu okur: `.env` düzeltilip yalnız api yeniden oluşturulsa da alarm düzelir.
-Api raporu yoksa worker kendi ortamını değerlendirir. `APP_ENV` production değilse kontrol hiç çalışmaz.
+Api raporu yoksa worker kendi ortamını değerlendirir.
 
 Önce durumu gör (değer yazdırılmaz; çıktı yalnız sorun listesi ya da `tamam`):
 ```bash
 cd /home/www/traffic-prediction
-docker exec traffic_api printenv APP_ENV        # production beklenir
+docker exec traffic_api printenv ADMIN_CREDENTIALS_ENFORCE      # true beklenir (compose verir)
 docker exec traffic_api python -c "from config.settings import get_settings as g; from src.services.admin_credentials import settings_problems as p; print(p(g()) or 'tamam')"
 ```
 
@@ -133,10 +135,8 @@ docker exec traffic_api python -c "from config.settings import get_settings as g
   hepsini yeniden oluşturur.
 - **Doğrulama:** her şey tamamsa yedeği sil: `rm ".env.bak.$(date +%F)"`.
 - **Değerin yanına aynı satırda yorum yazma:** python-dotenv yorumu değere katar.
-- **`APP_ENV`:** kontrol yalnız `APP_ENV=production` iken çalışır. `production` api loglarını da JSON'a çevirir
-  (`src/infrastructure/logging/setup.py`). Ayarlamak için:
-  `grep -q '^APP_ENV=' .env && sed -i 's|^APP_ENV=.*|APP_ENV=production|' .env || echo 'APP_ENV=production' >> .env`,
-  ardından `up -d --force-recreate api worker`.
+- **`APP_ENV`:** admin kontrolünü etkilemez, yalnız log biçimini belirler (`production` → JSON;
+  `src/infrastructure/logging/setup.py`). Logları grep ile okuyabilmek için Pi'de development kalabilir.
 
 ## Alarm anahtarları
 

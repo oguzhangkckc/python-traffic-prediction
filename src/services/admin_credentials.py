@@ -1,8 +1,10 @@
 """Production'da admin kimlik bilgisi kontrolü (Faz 7.4).
 
-APP_ENV=production iken ADMIN_PASSWORD / ADMIN_JWT_SECRET bilinen bir varsayılansa, boşsa ya da zayıfsa admin
-girişi ve token doğrulaması reddedilir (sitenin geri kalanı etkilenmez), monitor critical alarm verir. Sorun
-metinleri değeri ya da uzunluğunu içermez: log'a, Redis'e, alarma girer.
+ADMIN_CREDENTIALS_ENFORCE=true iken (prod compose api ve worker'a verir) ADMIN_PASSWORD / ADMIN_JWT_SECRET bilinen
+bir varsayılansa, boşsa ya da zayıfsa admin girişi ve token doğrulaması reddedilir (sitenin geri kalanı etkilenmez),
+monitor critical alarm verir. Sorun metinleri değeri ya da uzunluğunu içermez: log'a, Redis'e, alarma girer.
+APP_ENV'e bakılmaz: Pi'deki değeri bilinmiyor (.env.example'dan kopyalandıysa development) ve production logları
+JSON'a çevirir.
 
 Sonucu API yazar (REPORT_KEY): monitor worker'da çalışır, ama .env değişince yalnız api yeniden oluşturulabilir;
 alarm api'nin gerçekte kullandığı değeri izlesin. Rapor yoksa (api kapalı) monitor kendi ortamını değerlendirir.
@@ -25,8 +27,8 @@ REPORT_TTL_SECONDS = 3 * 3600
 OPS_DOC = 'docs/ops.md "Admin kimlik bilgileri"'
 
 
-def credential_problems(password: str | None, jwt_secret: str | None, app_env: str) -> list[str]:
-    if app_env != "production":
+def credential_problems(password: str | None, jwt_secret: str | None, enforce: bool) -> list[str]:
+    if not enforce:
         return []
     problems = []
     if not password or not password.strip():
@@ -45,7 +47,7 @@ def credential_problems(password: str | None, jwt_secret: str | None, app_env: s
 
 
 def settings_problems(settings: Any) -> list[str]:
-    return credential_problems(settings.admin.password, settings.admin.jwt_secret, settings.app.app_env)
+    return credential_problems(settings.admin.password, settings.admin.jwt_secret, settings.admin.credentials_enforce)
 
 
 def disabled_detail(problems: list[str]) -> str:
@@ -53,8 +55,8 @@ def disabled_detail(problems: list[str]) -> str:
             f"kadar admin paneli kullanılamaz ({OPS_DOC}).")
 
 
-async def write_report(redis: Any, problems: list[str], app_env: str, now: datetime) -> None:
-    payload = {"problems": problems, "app_env": app_env, "checked_at": now.isoformat()}
+async def write_report(redis: Any, problems: list[str], enforce: bool, now: datetime) -> None:
+    payload = {"problems": problems, "enforce": enforce, "checked_at": now.isoformat()}
     await redis.set(REPORT_KEY, json.dumps(payload), ex=REPORT_TTL_SECONDS)
 
 

@@ -118,7 +118,8 @@ def _settings(ping_url: str | None = None, archive_enabled: bool = True):
         tkm=SimpleNamespace(segment_collect_interval_minutes=5),
         prediction=SimpleNamespace(max_data_age_hours=3),
         segment_forecast=SimpleNamespace(enabled=False, artifacts_dir="/yok"),
-        admin=SimpleNamespace(password="admin123", jwt_secret="change-me-in-production-32bytes!!"),
+        admin=SimpleNamespace(password="admin123", jwt_secret="change-me-in-production-32bytes!!",
+                              credentials_enforce=False),
         app=SimpleNamespace(app_env="development"),
     )
 
@@ -621,7 +622,7 @@ async def test_admin_credentials_follow_api_report_over_worker_env(world, fake_r
 
     await _healthy_redis(fake_redis)
     settings = _settings()
-    settings.app = SimpleNamespace(app_env="production")
+    settings.admin.credentials_enforce = True  # APP_ENV development kalır: kontrol ona bakmaz
     # api raporu yok: worker kendi ortamını değerlendirir (varsayılan parola + secret)
     await _run(fake_redis, notifier, settings)
     status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
@@ -631,7 +632,7 @@ async def test_admin_credentials_follow_api_report_over_worker_env(world, fake_r
     assert not any("admin123" in m for m in notifier.sent)
 
     # .env düzeltilip yalnız api yeniden oluşturuldu: api'nin raporu worker'ın eski ortamından önce gelir
-    await admin_credentials.write_report(fake_redis, [], "production", NOW)
+    await admin_credentials.write_report(fake_redis, [], True, NOW)
     await _run(fake_redis, notifier, settings, now=NOW + timedelta(minutes=5))
     status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
     assert status["admin_credentials"] == {"ok": True, "source": "api", "problems": []}
