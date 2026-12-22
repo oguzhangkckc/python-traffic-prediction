@@ -4914,7 +4914,7 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 
 ### Faz 7a — Güvenlik ve izleme (kod tarafı)
 
-- **Branch / PR:** `faz-7a-guvenlik-izleme` (main `f331cbd`'den) / PR bağlantısı aşağıda. Faz 7 üç PR'a bölündü:
+- **Branch / PR:** `faz-7a-guvenlik-izleme` (main `f331cbd`'den) / https://github.com/oguzhangkckc/python-traffic-prediction/pull/22. Faz 7 üç PR'a bölündü:
   - 7a: Pi bilgisi ya da GitHub ayarı gerektirmeyen kod;
   - 7b: deploy güvenliği (7.1, 7.2, 7.5 deploy, 7.6 SHA + smoke + geri dönüş);
   - 7c: 7.7 runbook + 7.5 yayın yolu.
