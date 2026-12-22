@@ -36,6 +36,8 @@ class World:
         self.probes: list[datetime] = []
         self.previous: list[dict | None] = []
         self.disk: float | None = 40.0
+        self.download_type: str | None = "s3"
+        self.cgroup: tuple[int | None, int | None] = (None, None)
         self.secrets: dict[str, str] = {}
         self.pings: list[tuple[str, str | None]] = []
         self.locations: list[tuple[str, bool, datetime | None]] = [
@@ -77,7 +79,7 @@ def world(monkeypatch) -> World:
         w.previous.append(previous)
         return {
             "checked_at": now.isoformat(), "upload_remote": "b2:traffic-archive",
-            "download_remote": "b2s3:traffic-archive", **w.probe_error,
+            "download_remote": "b2s3:traffic-archive", "download_remote_type": w.download_type, **w.probe_error,
         }
 
     async def ping(url, failure_reason):
@@ -97,6 +99,7 @@ def world(monkeypatch) -> World:
     monkeypatch.setattr(monitor_worker, "secret_env", lambda: w.secrets)
     monkeypatch.setattr(monitor_worker, "_ping_healthcheck", ping)
     monkeypatch.setattr(monitor_worker, "location_data_latest", locations)
+    monkeypatch.setattr(monitor_worker, "cgroup_memory", lambda: w.cgroup)
 
     @asynccontextmanager
     async def no_db():
@@ -109,12 +112,14 @@ def world(monkeypatch) -> World:
 
 def _settings(ping_url: str | None = None, archive_enabled: bool = True):
     return SimpleNamespace(
-        archive=SimpleNamespace(enabled=archive_enabled, retention_hours=24),
+        archive=SimpleNamespace(enabled=archive_enabled, retention_hours=24, download_remote="b2s3:traffic-archive"),
         monitor=SimpleNamespace(enabled=True, disk_path="/var/lib/traffic-archive", healthcheck_ping_url=ping_url),
         notify=NotifySettings.model_construct(warning_repeat_hours=6, critical_repeat_hours=1),
         tkm=SimpleNamespace(segment_collect_interval_minutes=5),
         prediction=SimpleNamespace(max_data_age_hours=3),
         segment_forecast=SimpleNamespace(enabled=False, artifacts_dir="/yok"),
+        admin=SimpleNamespace(password="admin123", jwt_secret="change-me-in-production-32bytes!!"),
+        app=SimpleNamespace(app_env="development"),
     )
 
 
@@ -142,7 +147,8 @@ async def test_all_healthy_sends_nothing_and_writes_status(world, fake_redis, no
     assert status["segment_traffic_oldest_chunk"] == (NOW - timedelta(hours=26)).isoformat()
     assert status["b2_access"] == {
         "checked_at": NOW.isoformat(), "upload_ok": True, "download_ok": True, "upload_kind": None,
-        "download_kind": None, "download_closed_until": None, "download_closed_reason": None,
+        "download_kind": None, "download_remote_type": "s3", "download_closed_until": None,
+        "download_closed_reason": None,
     }
     assert status["restore_drill_last_ok"] is None
     assert status["jobs"]["collect_segment_traffic"] == (NOW - timedelta(minutes=1)).isoformat()
@@ -606,3 +612,100 @@ async def test_calendar_check_crash_is_guarded(world, fake_redis, notifier, monk
     assert "İzleme kontrolü çalışmadı: calendar" in titles
     assert "disk_used_pct" in json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
 
+
+
+# ── Faz 7a: admin kimlik bilgisi, indirme remote'u, worker belleği, disk dolma tahmini ──────────
+
+async def test_admin_credentials_follow_api_report_over_worker_env(world, fake_redis, notifier):
+    from src.services import admin_credentials
+
+    await _healthy_redis(fake_redis)
+    settings = _settings()
+    settings.app = SimpleNamespace(app_env="production")
+    # api raporu yok: worker kendi ortamını değerlendirir (varsayılan parola + secret)
+    await _run(fake_redis, notifier, settings)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["admin_credentials"]["source"] == "worker"
+    assert "admin_credentials" in status["open_alert_keys"]
+    assert any("Admin kimlik bilgileri güvensiz" in m and "worker ortamı" in m for m in notifier.sent)
+    assert not any("admin123" in m for m in notifier.sent)
+
+    # .env düzeltilip yalnız api yeniden oluşturuldu: api'nin raporu worker'ın eski ortamından önce gelir
+    await admin_credentials.write_report(fake_redis, [], "production", NOW)
+    await _run(fake_redis, notifier, settings, now=NOW + timedelta(minutes=5))
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["admin_credentials"] == {"ok": True, "source": "api", "problems": []}
+    assert "admin_credentials" not in status["open_alert_keys"]
+
+
+async def test_native_b2_download_remote_warns(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    world.download_type = "b2"
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert "archive_download_remote" in status["open_alert_keys"]
+    assert status["b2_access"]["download_remote_type"] == "b2"
+    assert any("B2 indirme remote'u engelli yola işaret ediyor" in m and "rclone tipi: b2" in m
+               for m in notifier.sent)
+
+
+async def test_worker_memory_warns_and_keeps_daily_peaks_with_ttl(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    limit = 2560 * 2**20
+    world.cgroup = (int(0.75 * limit), limit)
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert "worker_memory" in status["open_alert_keys"]
+    assert status["worker_memory"]["pct"] == 75.0
+    today = NOW.astimezone(monitor_worker.ISTANBUL).date().isoformat()
+    key = monitor_worker.WORKER_MEM_PEAK_KEY.format(day=today)
+    assert fake_redis.ttl[key] == 8 * 86400
+    assert status["worker_memory"]["peaks_mb"] == {today: 1920}
+
+    # Daha düşük ölçüm tepeyi düşürmez; alarm düzelir
+    world.cgroup = (int(0.40 * limit), limit)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["worker_memory"]["peaks_mb"] == {today: 1920}
+    assert "worker_memory" not in status["open_alert_keys"]
+
+    # cgroup okunamıyorsa (dev makinesi) kontrol yok, alarm yok
+    world.cgroup = (None, None)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=10))
+    assert json.loads(fake_redis.data[monitor_worker.STATUS_KEY])["worker_memory"] is None
+
+
+async def test_disk_forecast_from_daily_samples(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    # Günde %3 artış, son gün %60 → ~10 günde %90
+    for i, pct in enumerate([45.0, 48.0, 51.0, 54.0, 57.0]):
+        day = (NOW - timedelta(days=5 - i)).astimezone(monitor_worker.ISTANBUL).date().isoformat()
+        fake_redis.data[monitor_worker.DISK_DAILY_KEY.format(day=day)] = json.dumps(
+            {"disk_used_pct": pct, "db_size_bytes": (10 + i) * 1024**3})
+    world.disk = 60.0
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert len(status["disk_daily"]) == 6 and status["disk_daily"][-1]["disk_used_pct"] == 60.0
+    today = NOW.astimezone(monitor_worker.ISTANBUL).date().isoformat()
+    assert fake_redis.ttl[monitor_worker.DISK_DAILY_KEY.format(day=today)] == 15 * 86400
+    assert "disk_forecast" in status["open_alert_keys"]
+    assert any("Disk dolma tahmini" in m and "günde %+3.00" in m for m in notifier.sent)
+
+
+def test_cgroup_memory_reads_v2_and_v1(tmp_path):
+    v2 = tmp_path / "v2"
+    v2.mkdir()
+    (v2 / "memory.current").write_text("900\n")
+    (v2 / "memory.max").write_text("2000\n")
+    (v2 / "memory.stat").write_text("anon 500\nfile 400\ninactive_file 300\nactive_file 100\n")
+    assert monitor_worker.cgroup_memory(v2) == (600, 2000)
+    (v2 / "memory.max").write_text("max\n")
+    assert monitor_worker.cgroup_memory(v2) == (600, None)
+
+    v1 = tmp_path / "v1"
+    (v1 / "memory").mkdir(parents=True)
+    (v1 / "memory" / "memory.usage_in_bytes").write_text("1000")
+    (v1 / "memory" / "memory.limit_in_bytes").write_text(str(2**63 - 4096))
+    (v1 / "memory" / "memory.stat").write_text("total_inactive_file 250\n")
+    assert monitor_worker.cgroup_memory(v1) == (750, None)
+    assert monitor_worker.cgroup_memory(tmp_path / "yok") == (None, None)

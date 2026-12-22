@@ -141,3 +141,58 @@ def test_cat_file_and_list_top_dirs(tmp_path):
     with pytest.raises(rclone.RcloneError):
         rclone.cat_file(settings, str(remote / "yok.json"))
     assert sorted(rclone.list_top_dirs(settings, str(remote))) == ["daily_manifests", "segment_traffic"]
+
+
+# ── remote_type (Faz 7.8) ─────────────────────────────────────────────────────
+
+def _remote_settings():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(rclone_bin="rclone", rclone_config="/cfg/rclone.conf")
+
+
+def test_remote_type_reads_listremotes_long(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="b2:   b2 \nb2s3: s3 \n", stderr="")
+
+    monkeypatch.setattr(rclone.subprocess, "run", fake_run)
+    s = _remote_settings()
+    assert rclone.remote_type(s, "b2:traffic-archive") == "b2"
+    assert rclone.remote_type(s, "b2s3:traffic-archive/x") == "s3"
+    assert rclone.remote_type(s, "yok:traffic-archive") is None
+    assert calls[0] == ["rclone", "--config", "/cfg/rclone.conf", "listremotes", "--long"]
+
+
+def test_remote_type_connection_string_and_failures(monkeypatch):
+    s = _remote_settings()
+    assert rclone.remote_type(s, ":s3,provider=Other,endpoint=x:traffic-archive") == "s3"
+    assert rclone.remote_type(s, ":b2:traffic-archive") == "b2"
+    assert rclone.remote_type(s, "/yerel/klasor") is None
+
+    def failing(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="config yok")
+
+    monkeypatch.setattr(rclone.subprocess, "run", failing)
+    assert rclone.remote_type(s, "b2:traffic-archive") is None
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError("rclone")
+
+    monkeypatch.setattr(rclone.subprocess, "run", missing)
+    assert rclone.remote_type(s, "b2:traffic-archive") is None
+
+
+def test_remote_type_with_real_rclone(tmp_path):
+    from types import SimpleNamespace
+
+    binary = shutil.which("rclone")
+    if not binary:
+        pytest.skip("rclone kurulu değil")
+    cfg = tmp_path / "rclone.conf"
+    cfg.write_text("[b2]\ntype = b2\naccount = x\nkey = y\n\n[b2s3]\ntype = s3\nprovider = Other\n")
+    s = SimpleNamespace(rclone_bin=binary, rclone_config=str(cfg))
+    assert rclone.remote_type(s, "b2:traffic-archive") == "b2"
+    assert rclone.remote_type(s, "b2s3:traffic-archive") == "s3"

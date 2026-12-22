@@ -103,6 +103,28 @@ def download_remote(settings: Any) -> str:
     return getattr(settings, "download_remote", "") or settings.b2_remote
 
 
+def remote_type(settings: Any, remote: str, *, timeout: float = 15) -> str | None:
+    """'ad:yol' remote'unun rclone backend tipi (b2, s3, …); bilinmiyorsa None. Bağlantı dizesi (':s3,…:yol') ise
+    tip dizenin içinden okunur. listremotes --long yalnız ad ve tip yazar, config'teki sırları değil."""
+    if remote.startswith(":"):
+        return remote[1:].split(",", 1)[0].split(":", 1)[0] or None
+    name = remote.split(":", 1)[0]
+    if not name or ":" not in remote:
+        return None
+    cmd = [settings.rclone_bin] + (["--config", settings.rclone_config] if settings.rclone_config else [])
+    try:
+        proc = subprocess.run(cmd + ["listremotes", "--long"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == f"{name}:":
+            return parts[1]
+    return None
+
+
 def _tail(text: str, limit: int = 300) -> str:
     lines = [ln for ln in (text or "").strip().splitlines() if ln.strip()]
     return (lines[-1] if lines else "")[-limit:]

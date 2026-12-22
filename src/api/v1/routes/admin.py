@@ -18,6 +18,7 @@ from config.settings import get_settings
 from src.data.preprocessors import holiday_calendar
 from src.data.repositories.calendar_override_repository import CalendarOverrideRepository
 from src.infrastructure.database.connection import get_db
+from src.services.admin_credentials import disabled_detail, settings_problems
 from src.infrastructure.database.models import (
     LocationDB,
     PredictionDB,
@@ -75,8 +76,16 @@ def _make_token(username: str) -> str:
     return jwt.encode(payload, settings.admin.jwt_secret, algorithm="HS256")
 
 
+def _ensure_admin_enabled(settings) -> None:
+    # Varsayılan JWT secret'la token taklit edilebilir: giriş kadar token doğrulaması da kapanır (Faz 7.4)
+    problems = settings_problems(settings)
+    if problems:
+        raise HTTPException(status_code=503, detail=disabled_detail(problems))
+
+
 def _verify_token(credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)]) -> str:
     settings = get_settings()
+    _ensure_admin_enabled(settings)
     try:
         payload = jwt.decode(
             credentials.credentials,
@@ -111,6 +120,7 @@ def _default_sort(model: Any) -> str:
 @router.post("/login", response_model=TokenResponse)
 async def login(body: LoginRequest) -> TokenResponse:
     settings = get_settings()
+    _ensure_admin_enabled(settings)
     ok_user = secrets.compare_digest(body.username, settings.admin.username)
     ok_pass = secrets.compare_digest(body.password, settings.admin.password)
     if not (ok_user and ok_pass):

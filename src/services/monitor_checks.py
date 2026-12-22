@@ -441,3 +441,101 @@ def check_calendar_package(
             "holidays sürümünü yükseltin; o güne kadar admin panelinden takvim istisnası girilebilir.",
         )
     return _ok(key, title)
+
+
+def check_admin_credentials(problems: Sequence[str], source: str) -> CheckResult:
+    """Faz 7.4: production'da admin parolası / JWT secret'ı varsayılan, boş ya da zayıf → critical (sorun sürdükçe
+    açık kalır). source: "api" (api'nin raporu) ya da "worker" (rapor yokken worker'ın kendi ortamı)."""
+    key, title = "admin_credentials", "Admin kimlik bilgileri güvensiz; admin girişi kapalı"
+    if not problems:
+        return _ok(key, title)
+    where = "api raporu" if source == "api" else "api raporu yok, worker ortamı"
+    return CheckResult(
+        key, Level.CRITICAL, title,
+        f"{'; '.join(problems)} ({where}). Admin girişi ve token doğrulaması 503 dönüyor, site etkilenmiyor. Değeri "
+        "openssl rand ile üretip .env'e yaz, api'yi --force-recreate et (docs/ops.md \"Admin kimlik bilgileri\").",
+    )
+
+
+def check_download_remote(configured: str, remote: str, remote_type: str | None) -> CheckResult:
+    """Faz 7.8: içerik indiren yollar ARCHIVE_DOWNLOAD_REMOTE'u kullanır; boşsa ya da native b2 tipindeyse tek nesne
+    okuyan yollar (cat_file, copy_file) B2'nin f00X indirme host'una gider, o da BTK engelli."""
+    key, title = "archive_download_remote", "B2 indirme remote'u engelli yola işaret ediyor"
+    if configured.strip() and remote_type != "b2":
+        return _ok(key, title)
+    why = ("ARCHIVE_DOWNLOAD_REMOTE boş, indirme ARCHIVE_B2_REMOTE'a düşüyor" if not configured.strip()
+           else f"ARCHIVE_DOWNLOAD_REMOTE={remote}")
+    kind = f" (rclone tipi: {remote_type})" if remote_type else ""
+    return CheckResult(
+        key, Level.WARNING, title,
+        f"{why}{kind}. Native b2 backend'i tek dosyayı f00X.backblazeb2.com'dan okur, Türkiye'den engelli: backfill, "
+        "restore drill ve B2 erişim kontrolü indiremez. S3 endpoint'li salt okunur remote (ör. b2s3:traffic-archive) "
+        "ver (docs/ops.md \"B2 indirme yolu\").",
+    )
+
+
+WORKER_MEMORY_WARNING_RATIO = 0.70
+WORKER_MEMORY_CRITICAL_RATIO = 0.85
+
+
+def check_worker_memory(used: int | None, limit: int | None) -> CheckResult:
+    """Worker konteynerinin cgroup belleği (page cache'in geri kazanılabilir kısmı hariç, docker stats gibi) /
+    memory.max. Sınır yoksa (memory.max = max) ya da cgroup okunamıyorsa kontrol yok."""
+    key, title = "worker_memory", "Worker belleği sınıra yaklaşıyor"
+    if not used or not limit:
+        return _ok(key, title)
+    ratio = used / limit
+    if ratio <= WORKER_MEMORY_WARNING_RATIO:
+        return _ok(key, title)
+    critical = ratio > WORKER_MEMORY_CRITICAL_RATIO
+    threshold = WORKER_MEMORY_CRITICAL_RATIO if critical else WORKER_MEMORY_WARNING_RATIO
+    return CheckResult(
+        key, Level.CRITICAL if critical else Level.WARNING, title,
+        f"{used / 2**20:.0f} MB / {limit / 2**20:.0f} MB (%{100 * ratio:.0f}, eşik %{100 * threshold:.0f}). Sınırda "
+        "konteyner OOM ile ölür (önce retrain alt süreci). docker stats traffic_worker; günlük tepeler "
+        "monitor:status worker_memory.peaks (docs/ops.md \"Bellek bütçesi (Pi)\").",
+    )
+
+
+DISK_FORECAST_DAYS = 14
+DISK_FORECAST_MIN_SAMPLES = 4
+
+
+def check_disk_forecast(samples: Sequence[tuple[date, float, int | None]], path: str) -> CheckResult:
+    """Günlük disk doluluk örneklerinin (gün, %, DB baytı) doğrusal eğilimi DISK_FORECAST_DAYS içinde
+    DISK_CRITICAL_PCT'ye ulaşıyorsa warning. En az DISK_FORECAST_MIN_SAMPLES gün gerekir; zaten eşikteyse disk
+    kontrolü critical verdiği için burada susulur."""
+    key, title = "disk_forecast", "Disk dolma tahmini"
+    pts = sorted(samples)
+    if len(pts) < DISK_FORECAST_MIN_SAMPLES:
+        return _ok(key, title)
+    slope, intercept = _linear_fit([(d - pts[0][0]).days for d, _, _ in pts], [p for _, p, _ in pts])
+    last_day, last_pct, _ = pts[-1]
+    if slope <= 0 or last_pct >= DISK_CRITICAL_PCT:
+        return _ok(key, title)
+    x_last = (last_day - pts[0][0]).days
+    days_to = (DISK_CRITICAL_PCT - (intercept + slope * x_last)) / slope
+    if days_to > DISK_FORECAST_DAYS:
+        return _ok(key, title)
+    db = [(d, b) for d, _, b in pts if b is not None]
+    db_txt = ""
+    if len(db) >= 2 and db[-1][0] > db[0][0]:
+        per_day = (db[-1][1] - db[0][1]) / (db[-1][0] - db[0][0]).days
+        db_txt = f"; veritabanı {db[-1][1] / 1024**3:.2f} GB, günde {per_day / 1024**2:+.0f} MB"
+    reach = last_day + timedelta(days=max(days_to, 0))
+    return CheckResult(
+        key, Level.WARNING, title,
+        f"{path}: %{last_pct:.1f} dolu, son {len(pts)} günde günde %{slope:+.2f}; bu eğilimle ~{reach.isoformat()} "
+        f"(~{max(days_to, 0):.0f} gün) %{DISK_CRITICAL_PCT:.0f}'a ulaşır{db_txt}. Büyüyen tabloya bak: "
+        "hypertable_size / chunk birikimi (archive_chunks), retention tablosu docs/ops.md \"Saklama süreleri\".",
+    )
+
+
+def _linear_fit(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float]:
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return 0.0, my
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / sxx
+    return slope, my - slope * mx

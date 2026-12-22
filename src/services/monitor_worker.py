@@ -1,8 +1,9 @@
 """İzleme job'ları.
 
 monitor_system  — her 5 dk: veri tazeliği, TKM format/donma, job heartbeat, arşiv, B2 erişimi (6 saatte bir;
-                  yetki/kota/ağ sınıfına göre), geri yükleme tatbikatı tazeliği, disk, tahmin tazeliği, lokasyon ölçüm yaşı (degraded tahmin), takvim paketi,
-                  sır son kullanma tarihleri → alarm + health durumu
+                  yetki/kota/ağ sınıfına göre) + indirme remote'u, geri yükleme tatbikatı tazeliği, disk + dolma
+                  tahmini, worker belleği (cgroup), tahmin tazeliği, lokasyon ölçüm yaşı (degraded tahmin), takvim
+                  paketi, sır son kullanma tarihleri, admin kimlik bilgileri → alarm + health durumu
                   + dış ölü adam anahtarı (HEALTHCHECK_PING_URL) ping'i
 daily_summary   — her gün 06:00 UTC (09:00 İstanbul): tek mesajlık günlük özet
 
@@ -16,23 +17,28 @@ import logging
 import os
 import shutil
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import text
 
 from src.infrastructure.notify.base import Level, istanbul_time
 from src.services.monitor_checks import (
+    DISK_FORECAST_DAYS,
     ArchiveStats,
     CheckResult,
+    check_admin_credentials,
     check_archive,
     check_b2_access,
     check_calendar_package,
     check_chunk_backlog,
     check_data_freshness,
     check_disk,
+    check_disk_forecast,
+    check_download_remote,
     check_job_heartbeat,
     check_predictions,
     check_predictions_degraded,
@@ -44,6 +50,7 @@ from src.services.monitor_checks import (
     check_segment_trainer,
     check_tkm_frozen,
     check_tkm_schema,
+    check_worker_memory,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +68,13 @@ B2_ACCESS_INTERVAL = timedelta(hours=6)
 B2_ACCESS_TIMEOUT_SECONDS = 30
 # TTL'siz: volatile-lru TTL'siz anahtarı atmaz. TTL'li olsaydı tahliye tam bu anahtarı silip artışı gizleyebilirdi.
 EVICTED_KEY = "monitor:redis_evicted_keys"
+
+ISTANBUL = ZoneInfo("Europe/Istanbul")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+# Günlük örnekler yerel gün başına bir anahtar, TTL'li (volatile-lru atabilir; kaybı yalnız eğilimi kısaltır)
+WORKER_MEM_PEAK_KEY = "monitor:worker_mem_peak:{day}"
+WORKER_MEM_PEAK_DAYS = 7
+DISK_DAILY_KEY = "monitor:disk_daily:{day}"
 
 # o.h: segment_traffic'teki en eski verinin saati. Ondan eski bitmemiş saatlerin DB'de verisi yok
 # (kurtarma bekler); failed/retry yalnız verisi duran saatlerden sayılır; lost hiçbir sayıya girmez.
@@ -201,6 +215,7 @@ async def probe_b2_access(
         classify_failure,
         download_remote,
         list_top_dirs,
+        remote_type,
     )
     from src.scripts.archive.config import remote_dir_for
 
@@ -230,6 +245,7 @@ async def probe_b2_access(
             probe["download_kind"] = await asyncio.to_thread(classify_failure, archive_settings, exc, hour_dir)
     else:
         probe["download_skipped"] = "arşivlenmiş saat yok"
+    probe["download_remote_type"] = await asyncio.to_thread(remote_type, archive_settings, probe["download_remote"])
     if QUOTA in (probe.get("upload_kind"), probe.get("download_kind")):
         probe["quota_since"] = (previous or {}).get("quota_since") or now.isoformat()
     return probe
@@ -240,6 +256,75 @@ def disk_used_pct(path: str) -> float | None:
         return None
     usage = shutil.disk_usage(path)
     return 100.0 * usage.used / usage.total
+
+
+def _read_int(path: Path) -> int | None:
+    try:
+        raw = path.read_text().strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def _stat_value(path: Path, field: str) -> int:
+    try:
+        for line in path.read_text().splitlines():
+            name, _, value = line.partition(" ")
+            if name == field:
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def cgroup_memory(root: Path = CGROUP_ROOT) -> tuple[int | None, int | None]:
+    """Bu konteynerin (monitor worker'da çalışır) bellek kullanımı ve sınırı, bayt. Kullanım docker stats gibi
+    inactive_file hariç: memory.current page cache'i de sayar, parquet yazan worker'da sınırı yalancı doldurur.
+    cgroup v2, yoksa v1; sınır yoksa (max / dev makinesi) limit None."""
+    if (root / "memory.current").exists():
+        current, limit = _read_int(root / "memory.current"), _read_int(root / "memory.max")
+        inactive = _stat_value(root / "memory.stat", "inactive_file")
+    else:
+        v1 = root / "memory"
+        current, limit = _read_int(v1 / "memory.usage_in_bytes"), _read_int(v1 / "memory.limit_in_bytes")
+        inactive = _stat_value(v1 / "memory.stat", "total_inactive_file")
+        if limit is not None and limit >= 2**60:
+            limit = None
+    if current is None:
+        return None, limit
+    return max(current - inactive, 0), limit
+
+
+def _local_days(now: datetime, n: int) -> list[str]:
+    today = now.astimezone(ISTANBUL).date()
+    return [(today - timedelta(days=i)).isoformat() for i in range(n)]
+
+
+async def record_worker_memory_peak(redis: Any, used: int, limit: int | None, now: datetime) -> dict[str, int]:
+    """Bugünün (yerel gün) tepe değerini günceller; son WORKER_MEM_PEAK_DAYS günün tepeleri (MB) döner."""
+    days = _local_days(now, WORKER_MEM_PEAK_DAYS)
+    key = WORKER_MEM_PEAK_KEY.format(day=days[0])
+    raw = await redis.get(key)
+    if raw is None or used > json.loads(raw)["peak_bytes"]:
+        payload = {"peak_bytes": used, "limit_bytes": limit, "at": now.isoformat()}
+        await redis.set(key, json.dumps(payload), ex=(WORKER_MEM_PEAK_DAYS + 1) * 86400)
+    values = await redis.mget(*(WORKER_MEM_PEAK_KEY.format(day=d) for d in days))
+    return {d: round(json.loads(v)["peak_bytes"] / 2**20) for d, v in zip(days, values, strict=True) if v}
+
+
+async def record_disk_sample(redis: Any, pct: float, db_size: int | None, now: datetime,
+                             days: int) -> list[tuple[date, float, int | None]]:
+    """Bugünün disk örneğini yazar (gün içinde son ölçüm kalır); son `days` günün örnekleri döner."""
+    day_keys = _local_days(now, days)
+    payload = {"disk_used_pct": round(pct, 2), "db_size_bytes": db_size, "at": now.isoformat()}
+    await redis.set(DISK_DAILY_KEY.format(day=day_keys[0]), json.dumps(payload), ex=(days + 1) * 86400)
+    values = await redis.mget(*(DISK_DAILY_KEY.format(day=d) for d in day_keys))
+    samples = []
+    for d, v in zip(day_keys, values, strict=True):
+        if v:
+            data = json.loads(v)
+            samples.append((date.fromisoformat(d), float(data["disk_used_pct"]), data.get("db_size_bytes")))
+    return sorted(samples)
 
 
 def secret_env() -> dict[str, str]:
@@ -407,6 +492,9 @@ async def run_checks(
             probe = await probe_b2_access(settings.archive, await latest_archived_hour(), now, previous=probe)
             await redis.set(B2_ACCESS_KEY, json.dumps(probe), ex=int(2 * B2_ACCESS_INTERVAL.total_seconds()))
         results.append(check_b2_access(probe, now))
+        results.append(check_download_remote(
+            settings.archive.download_remote, probe.get("download_remote", ""), probe.get("download_remote_type")
+        ))
         breaker = DownloadBreaker(redis, now)
         open_until = await breaker.open_until()
         status["b2_access"] = {
@@ -415,6 +503,7 @@ async def run_checks(
             "download_ok": None if probe.get("download_skipped") else not probe.get("download_error"),
             "upload_kind": probe.get("upload_kind"),
             "download_kind": probe.get("download_kind"),
+            "download_remote_type": probe.get("download_remote_type"),
             "download_closed_until": open_until.isoformat() if open_until else None,
             "download_closed_reason": await breaker.open_reason(),
         }
@@ -442,6 +531,34 @@ async def run_checks(
             logger.debug("monitor_system: %s yok, disk kontrolü atlandı", settings.monitor.disk_path)
             return
         results.append(check_disk(pct, settings.monitor.disk_path, db_size))
+        samples = await record_disk_sample(redis, pct, db_size, now, DISK_FORECAST_DAYS)
+        results.append(check_disk_forecast(samples, settings.monitor.disk_path))
+        status["disk_daily"] = [
+            {"day": d.isoformat(), "disk_used_pct": p, "db_size_bytes": b} for d, p, b in samples
+        ]
+
+    async def worker_memory() -> None:
+        used, limit = cgroup_memory()
+        if used is None:
+            status["worker_memory"] = None
+            return
+        results.append(check_worker_memory(used, limit))
+        status["worker_memory"] = {
+            "used_bytes": used, "limit_bytes": limit,
+            "pct": round(100 * used / limit, 1) if limit else None,
+            "peaks_mb": await record_worker_memory_peak(redis, used, limit, now),
+        }
+
+    async def admin_creds() -> None:
+        from src.services import admin_credentials
+
+        report = await admin_credentials.read_report(redis)
+        if report is not None:
+            problems, source = list(report.get("problems") or []), "api"
+        else:
+            problems, source = admin_credentials.settings_problems(settings), "worker"
+        results.append(check_admin_credentials(problems, source))
+        status["admin_credentials"] = {"ok": not problems, "source": source, "problems": problems}
 
     async def predictions() -> None:
         results.append(check_predictions(await latest_prediction_at(), now))
@@ -525,6 +642,7 @@ async def run_checks(
     await guarded("b2_access", b2_access)
     await guarded("restore_drill", restore_drill)
     await guarded("disk", disk)
+    await guarded("worker_memory", worker_memory)
     await guarded("predictions", predictions)
     await guarded("segment_model", segment_model)
     await guarded("segment_trainer", segment_trainer)
@@ -533,6 +651,7 @@ async def run_checks(
     await guarded("location_data", location_data)
     await guarded("secrets", secrets)
     await guarded("calendar", calendar)
+    await guarded("admin_credentials", admin_creds)
     return results, status
 
 

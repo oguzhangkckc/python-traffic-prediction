@@ -649,13 +649,14 @@ tetiklenip champion/challenger kararını vermiş.
       anahtarları da TTL'li, ayrıntı Faz 6a raporunda. Faz 6b: `evicted_keys` artarsa `redis_eviction` critical,
       `redis_memory` %85'te critical)* Redis `maxmemory-policy allkeys-lru` → `volatile-lru` (ARQ kuyruk anahtarları
       atılmasın); tüm cache anahtarlarının TTL'li olduğunu kontrol et.
-- [ ] 7.4 Production açılış kontrolü: `APP_ENV=production` iken `ADMIN_PASSWORD` veya
+- [x] 7.4 *(Faz 7a)* Production açılış kontrolü: `APP_ENV=production` iken `ADMIN_PASSWORD` veya
       `ADMIN_JWT_SECRET` varsayılan değerdeyse `critical` alarm + admin login'i reddet.
 - [ ] 7.5 **Pi'ye erişim:** PPPoE IP değişince SSH deploy kırılır. Tailscale (GitHub Action'ı var)
       veya Cloudflare Tunnel ile deploy'u sabit adrese taşı; alternatif DDNS. Sitenin yayın yolu
       (reverse proxy / tunnel / SSL yenilemesi) repoda yok — `docs/ops.md`'ye mevcut kurulumu ve
       yenileme mekanizmasını yaz; UptimeRobot SSL süresi takibi (Faz 1.4) bunu izler.
-- [ ] 7.6 **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
+- [ ] 7.6 *(kod kısmı — migrate'in DB-ileride toleransı — Faz 7a'da yapıldı; SHA etiketi, smoke test ve geri dönüş
+      Faz 7b'de)* **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
       (`/api/v1/health` 200 + `data_age_seconds < 600`, 5 dk bekleyerek); başarısızsa önceki SHA
       etiketine geri dön ve Telegram'a bildir.
       **Geri dönüşte DB koddan ileride olabilir:** önceki imaja dönülünce DB, kodun bilmediği
@@ -666,8 +667,16 @@ tetiklenip champion/challenger kararını vermiş.
       almadan** exit 0 ile devam etmeli. Birim testiyle gelir.
 - [ ] 7.7 `docs/ops.md` runbook: her alarm anahtarı ne demek, ne yapılır; sır yenileme tarihleri;
       B2'den geri yükleme; model geri alma; trainer'ı elle çalıştırma.
-- [ ] 7.8 *(PR #13 notu)* `ARCHIVE_DOWNLOAD_REMOTE` boşsa ya da native `b2` tipinde bir remote'a işaret ediyorsa monitor `warning` versin (tek nesne okuyan yollar — `cat_file`, `copy_file` — BTK engeline düşer).
-- [ ] 7.9 *(PR #21 notu)* `tests/unit/test_holiday_calendar.py::test_matches_previous_training_tatil_algorithm` kabuğun yerel dil ayarına bağlı: `LANG=C.UTF-8` altında `holidays` tatil adlarını İngilizce veriyor, test Türkçe adı aradığı için düşüyor (`main`'de de; `LC_ALL=C` ile geçiyor). Üretim kodu `language="tr"` ile çağırdığı için etkilenmiyor. Test yerelden bağımsız hale getirilsin (adı değil tatil türünü / tarihi karşılaştırsın ya da `language="tr"`'yi açıkça versin).
+- [x] 7.8 *(PR #13 notu; Faz 7a)* `ARCHIVE_DOWNLOAD_REMOTE` boşsa ya da native `b2` tipinde bir remote'a işaret ediyorsa monitor `warning` versin (tek nesne okuyan yollar — `cat_file`, `copy_file` — BTK engeline düşer).
+- [x] 7.9 *(PR #21 notu; Faz 7a)* `tests/unit/test_holiday_calendar.py::test_matches_previous_training_tatil_algorithm` kabuğun yerel dil ayarına bağlı: `LANG=C.UTF-8` altında `holidays` tatil adlarını İngilizce veriyor, test Türkçe adı aradığı için düşüyor (`main`'de de; `LC_ALL=C` ile geçiyor). Üretim kodu `language="tr"` ile çağırdığı için etkilenmiyor. Test yerelden bağımsız hale getirilsin (adı değil tatil türünü / tarihi karşılaştırsın ya da `language="tr"`'yi açıkça versin).
+
+- [x] 7.10 *(Faz 7a)* Worker belleği alarmı: cgroup `memory.current` − `inactive_file` / `memory.max` → %70 warning,
+      %85 critical; son 7 günün günlük tepesi Redis'te (TTL'li), Faz 8 raporu için.
+- [x] 7.11 *(Faz 7a)* Disk dolma tahmini: `disk_used_pct` + `db_size_bytes` günlük örneği (14 gün, TTL'li); doğrusal
+      eğilim 14 günde %90'a ulaşıyorsa warning.
+- [x] 7.12 *(Faz 7a)* `predictions` retention 180 gün (migration 0023); saklama süreleri tek tabloda `docs/ops.md`.
+- [x] 7.13 *(Faz 7a)* `model.py` "Parça günler" logu tek satır özet (sayı + aralık), ayrıntı DEBUG.
+- [x] 7.14 *(Faz 7a)* Dockerfile tabanı `python:3.11-slim-trixie` (Debian 13, pg_dump 17).
 
 **Kabul kriterleri:** deploy PAT olmadan (ya da süresi izlenerek) çalışıyor; sürümler sabit;
 açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runbook var.
@@ -4899,4 +4908,171 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - Entegrasyon: trainer turu gerçek dev DB'den geometriyi yazar (`source` = `db`, dosyadaki satır sayısı =
     `segment_geometry` satır sayısı, 13.534).
   - Sonuç: `pytest tests/unit` 540 passed, `pytest tests/integration -m integration` 37 passed, ruff temiz.
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+---
+
+### Faz 7a — Güvenlik ve izleme (kod tarafı)
+
+- **Branch / PR:** `faz-7a-guvenlik-izleme` (main `f331cbd`'den) / https://github.com/oguzhangkckc/python-traffic-prediction/pull/22. Faz 7 üç PR'a bölündü:
+  - 7a: Pi bilgisi ya da GitHub ayarı gerektirmeyen kod;
+  - 7b: deploy güvenliği (7.1, 7.2, 7.5 deploy, 7.6 SHA + smoke + geri dönüş);
+  - 7c: 7.7 runbook + 7.5 yayın yolu.
+
+- **Yapılanlar:**
+  - **7.4 admin kimlik bilgisi kapısı.** Yeni `src/services/admin_credentials.py`. `APP_ENV=production` iken
+    `ADMIN_PASSWORD`/`ADMIN_JWT_SECRET` için:
+    - Ret koşulları: boş, bilinen varsayılan (settings varsayılanları + `.env.example`'daki `change-me`), parola
+      < 12 karakter ya da JWT secret < 32 bayt.
+    - API: `/admin/login` ve token isteyen tüm admin uçları **503** döner (`src/api/v1/routes/admin.py`
+      `_ensure_admin_enabled`). Mesaj değişkeni ve nedeni yazar, değeri yazmaz. Panelin giriş ekranı bu
+      `detail`'i gösteriyor (`frontend/src/api.js` `adminFetch`). Diğer uçlara dokunulmadı.
+    - Rapor: api açılışta ve saatte bir sonucu `security:admin_credentials`'a yazar (3 sa TTL, yalnız sorun
+      metinleri; `src/api/main.py`). Sorun varsa `critical` log basar.
+    - Alarm: monitor `admin_credentials` critical, sorun sürdükçe açık. Kaynak api raporu; rapor yoksa worker'ın
+      kendi ortamı.
+    - Belge: `docs/ops.md` "Admin kimlik bilgileri". Değer `openssl rand` ile kabuk değişkenine üretilip
+      `sed -i` ile `.env`'e yazılır, ardından `api --force-recreate`. Komutlar değeri içermez.
+  - **7.6 (kod kısmı) migrate DB-ileride toleransı.** `src/scripts/migrate.py`:
+    - Tanıma: önce `MigrationContext.get_current_heads()` ile DB'nin revision'ı imajdaki migration kümesiyle
+      karşılaştırılır (tam kimlik; `get_revision`'ın kısmi eşleşmesi kullanılmıyor). Ön kontrolden sonra
+      upgrade'de gelen `CommandError("Can't locate revision …")` da aynı yola gider.
+    - Davranış: uyarı + exit 0. Upgrade, `stamp base` ve self-heal yok; diğer `CommandError`'lar yine düşer.
+  - **7.8 indirme remote'u uyarısı:**
+    - `rclone.remote_type()`: `rclone listremotes --long` çıktısında yalnız ad ve tip vardır, sır yoktur.
+      Bağlantı dizesi (`:s3,…:`) ise tipi dizenin içinden okur.
+    - Tip, B2 erişim kontrolünün probe'una yazılır (6 sa'te bir, `download_remote_type`).
+    - `check_download_remote`: `ARCHIVE_DOWNLOAD_REMOTE` boşsa ya da tip `b2` ise `archive_download_remote`
+      warning verir.
+  - **7.9 holiday testi:** `holidays.Turkey(..., language="tr")`. Test `LANG=C.UTF-8`, `en_US.UTF-8`,
+    `tr_TR.UTF-8` ve `C` altında, ayrıca imajın kendi `LANG=C.UTF-8`'inde geçiyor.
+  - **5a worker belleği** (`monitor_worker.cgroup_memory`, `check_worker_memory`):
+    - Ölçüm: cgroup v2 `memory.current` − `memory.stat:inactive_file`, `memory.max`'a bölünür (v1 yedeği var).
+      %70 warning, %85 critical.
+    - Günlük tepe: yerel gün başına `monitor:worker_mem_peak:<gün>`, 8 gün TTL. `monitor:status` →
+      `worker_memory` (used / limit / pct / son 7 günün `peaks_mb`'ı).
+  - **5b disk dolma tahmini** (`record_disk_sample`, `check_disk_forecast`):
+    - Örnek: günlük `monitor:disk_daily:<gün>` (`disk_used_pct` + `db_size_bytes`), 15 gün TTL; gün içinde son
+      ölçüm kalır.
+    - Karar: en az 4 günlük örneğin en küçük kareler eğilimi 14 gün içinde %90'a ulaşıyorsa "Disk dolma tahmini"
+      warning. Mesaj günlük artışı, tahmini tarihi ve DB'nin günlük büyümesini yazar.
+    - Durum: `monitor:status` → `disk_daily`.
+  - **5c predictions retention:**
+    - Migration `0023_predictions_retention.py`: `add_retention_policy('predictions', 180 days,
+      if_not_exists)`. Yalnız predictions hypertable ise eklenir; idempotent.
+    - Okuyucu pencereleri doğrulandı:
+      - `compute_forecast_metrics`: `METRIC_DAYS=7` + `created_lo = pencere − 25 sa` (`forecast_metrics.py`);
+      - takas kontrolü: `SWAP_WINDOW = 7 gün` (`location_guard.py`);
+      - `/comparison`: 24 sa (`predictions.py`);
+      - en uzunu 8 gün.
+    - Saklama süreleri `docs/ops.md` "Saklama süreleri" tablosunda.
+  - **5d parça gün logu:** `model.summarize_partial_days` tek INFO satırı yazar ("86 gün dışarıda: A → B; verisiz
+    81 gün, 3–13 saatli 5 gün"); gün gün liste DEBUG'da.
+  - **6 Dockerfile:** `python:3.11-slim-trixie`. Debian'ı yükseltme notu `docs/ops.md` "Taban imaj".
+  - **Belgeler:** `docs/ops.md`'ye eklenenler:
+    - alarm tablosunda 4 yeni anahtar;
+    - "Admin kimlik bilgileri", "Saklama süreleri", "Geri dönüş ve şema", "Taban imaj";
+    - bellek bütçesinde worker izleme notu.
+
+    `.env.example`'a `APP_ENV`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_JWT_SECRET` eklendi (örnek değer
+    `change-me`). `CLAUDE.md` güncellendi.
+
+- **Plandan sapmalar ve nedenleri:**
+  - **Worker belleği `memory.current`'ın kendisi değil, `inactive_file` düşülmüş hali** (`docker stats` ile aynı
+    tanım). `memory.current` page cache'i de sayar. Parquet okuyup yazan worker'da bu, çekirdeğin geri
+    alabileceği bellekle sınırı yalancı doldurur ve %85 critical'ı boşuna tetiklerdi.
+  - **Günlük "tepe" 5 dk'lık örneklerin en büyüğü.** `memory.peak` konteyner açılışından beri tek değer verir,
+    güne bölünemez. 5 dk'dan kısa sıçramalar kaçabilir; retrain alt süreci zaten kendi `peak_rss_mb`'ını
+    raporluyor.
+  - **Admin kapısı token doğrulamasını da kapatıyor** (yalnız login değil). Varsayılan JWT secret herkesçe
+    bilinir: onunla imzalanan token login'siz admin yetkisi verirdi.
+  - **Alarmın kaynağı api'nin Redis raporu.** Monitor worker'da çalışıyor, ama talimattaki düzeltme adımı yalnız
+    api'yi yeniden oluşturuyor. Worker kendi (eski) ortamına baksaydı alarm düzelmezdi. Rapor yoksa worker ortamı
+    yedek.
+  - **`.env.example`'da `ADMIN_*` yoktu.** Örnek satırlar eklendi; örnek değer `change-me` da varsayılan sayılıyor.
+    Test, örnek dosyadaki değerlerin bilinen varsayılanlar kümesinde olduğunu denetliyor.
+  - **İndirme remote'unun tipi 5 dk'da bir değil, B2 erişim kontrolüyle 6 sa'te bir okunuyor.** Her monitor
+    turunda rclone alt süreci açılmasın diye. Deploy sonrası ilk monitor turunda probe zaten çalışır, çünkü eski
+    probe'larda tip yok. Native b2'yi saran `alias`/`crypt` remote'ları çözülmüyor (bugünkü kurulumda yok).
+  - **Disk tahmini için en az 4 günlük örnek gerekiyor.** Deploy'dan sonraki ilk 3 gün tahmin yok. Tek günlük
+    sıçrama alarm üretmesin.
+
+- **Yeni env değişkenleri:** yok (yalnız var olan `APP_ENV` / `ADMIN_*` `.env.example`'a belgelendi).
+
+- **Migration'lar:** `0023` (predictions 180 gün retention; idempotent, hypertable guard'lı, yalnız ekleme).
+
+- **Test çıktısı:**
+  - `LC_ALL=C pytest tests/unit -q` → **580 passed**, 1 warning (fastapi/httpx deprecation, ilgisiz).
+  - `env -u LC_ALL LANG=C.UTF-8 pytest tests/unit -q` → **580 passed**.
+  - `REDIS_PORT=6380 REDIS_PASSWORD= LC_ALL=C pytest tests/integration -m integration -q` → **40 passed**. Yeni
+    `test_migrations_integration.py`: 0023 sonrası tek retention işi 180 gün, SQL iki kez koşunca tek iş,
+    `_db_heads` = kodun head'i.
+  - `ruff check --select F,E9,B` (değişen + yeni .py) → All checks passed.
+  - Trixie imajının içinde (`docker build`, arm64): `python -m pytest tests/unit` → 579 passed + 1. Düşen test
+    `test_matches_legacy_2025_csv_for_every_day`: fixture CSV'si `.dockerignore` ile imaja girmiyor, ben de mount
+    etmemiştim. Mount edilince `test_holiday_calendar.py` 28 passed.
+
+- **Kabul kriterleri kanıtı:**
+  - **7.4:** `tests/unit/test_admin_credentials.py` (18 test):
+    - production + varsayılan parola → login 503, "Admin girişi kapalı: ADMIN_PASSWORD varsayılan değerde",
+      `admin123` mesajda yok;
+    - varsayılan secret'la imzalanmış token → 503;
+    - güçlü değerler → 200, yanlış parola → 401;
+    - development'ta varsayılanlar çalışır;
+    - sınırlar dahil (12 karakter / 32 bayt; `ş` × 16 = 32 bayt).
+
+    Monitor: `test_admin_credentials_follow_api_report_over_worker_env` (rapor yokken worker ortamı → critical;
+    api `[]` yazınca düzelir; değer mesajda yok). İmajda uçtan uca deneme:
+    - varsayılanlarla `['ADMIN_PASSWORD varsayılan değerde', 'ADMIN_JWT_SECRET varsayılan değerde']`;
+    - ops.md'deki `openssl` + `sed -i` adımları sahte bir `.env`'de → `tamam`, dosya izni 640 korundu, hiçbir değer
+      ekrana basılmadı.
+  - **7.6 (kod):** `tests/unit/test_migrate.py` +4 test:
+    - DB `0999` → exit 0, `fake.calls == []`;
+    - upgrade'de "Can't locate revision" → exit 0;
+    - başka `CommandError` → düşer;
+    - `"002"` kısmi kimliği bilinmeyen sayılır.
+
+    Gerçek dev DB'de `UPDATE alembic_version SET version_num='0099'` →
+    `python -m src.scripts.migrate` → **exit 0**, log: `WARNING DB şeması bu imajın kodundan ileride: DB'deki
+    revision ['0099'] bu imajda yok (kodun son migration'ı 0023) … şema geri ALINMIYOR`. `alembic_version` 0099
+    olarak kaldı. 0023'e geri alınınca migrate "Şema güncel." dedi.
+  - **7.8:** `test_download_remote_check` (5 durum), `test_remote_type_*` (sahte çıktı, bağlantı dizesi, hata, rclone
+    yok, gerçek rclone 1.73 ile sahte config: `b2 → b2`, `b2s3 → s3`), `test_native_b2_download_remote_warns`.
+  - **7.9:** dört yerel ayarda 28 passed (yukarıda). Düzeltme öncesi `LANG=C.UTF-8` → 1 failed.
+  - **5a:** `test_worker_memory_*`, `test_cgroup_memory_reads_v2_and_v1`. Gerçek konteynerde (`-m 2560m`, trixie
+    imajı): `cgroup v2: True`, `limit 2560 MB, kullanım 43 MB -> 343 MB` (300 MB ayırma görüldü).
+  - **5b:** `test_disk_forecast_*`: günde %3 artış ve son gün %58 → "~2026-12-15", "günde +1024 MB". Günde %2 ya
+    da 3 örnek ya da zaten %90 → susar. `test_disk_forecast_from_daily_samples` (Redis TTL 15 gün).
+  - **5c:** dev DB'de migrate → `Running upgrade 0022 -> 0023`. `timescaledb_information.jobs`:
+    `policy_retention | {"drop_after": "180 days"} | 1 day`. Bloğu ikinci kez koşmak: `NOTICE: retention policy
+    already exists … skipping`, iş sayısı 1.
+  - **5d:** `test_partial_day_summary_is_one_line`.
+  - **6:** `docker build` → `PRETTY_NAME="Debian GNU/Linux 13 (trixie)"`, `pg_dump (PostgreSQL) 17.12`,
+    `rclone v1.76.1`, `Python 3.11.18`, `lightgbm 4.7.0`, `duckdb 2.0.1`, `import src.api.main` tamam.
+
+- **Canlıya alırken yapılacak tek seferlik işler:**
+  1. **Deploy'dan önce admin girişinin kapanıp kapanmayacağını gör.** Bugünkü imajla çalışır, değer yazdırmaz;
+     komut PR açıklamasında. `APP_ENV` production ve sonuç `tamam` değilse deploy'la admin paneli kapanır.
+     Değerleri `docs/ops.md` "Admin kimlik bilgileri"ne göre deploy'dan önce ya da sonra değiştir.
+  2. **`APP_ENV` production değilse:** 7.4 kontrolü hiç çalışmaz. `APP_ENV=production` api'nin log biçimini de
+     JSON'a çevirir (`src/infrastructure/logging/setup.py`); karar senin.
+  3. **Deploy'dan sonra:** migrate logunda 0023, retention işi, `monitor:status`'ta `admin_credentials` /
+     `worker_memory` / `b2_access.download_remote_type`, imajın Debian ve `pg_dump` sürümü (komutlar PR
+     açıklamasında).
+  4. **predictions retention'ın ilk turu** (günde bir) `created_at`'i 180 günden eski chunk'ları kalıcı siler.
+     Doğruluk geçmişi `location_forecast_metrics`'te kalır. Silinecek miktarı görmek ve istenirse önce dışarı
+     almak için komut PR açıklamasında.
+
+- **Açık kalan riskler:**
+  - **Admin değerleri varsayılandaysa** deploy anında admin paneli kapanır (istenen davranış). Panel 503'ün
+    `detail`'ini gösteriyor; site etkilenmez.
+  - **`worker_memory`'nin ilk günleri:** eşik %70 = 1792 MB. Bütçe tablosundaki segment tahmini tur tepesi
+    (~1,15 GB) bunun altında. Ama
+    Pazar 02:00 retrain alt süreci aynı cgroup'ta ve 5 dk'lık örneğe denk gelirse warning görülebilir. Gerçekse
+    bütçe tablosuna, yanlış alarmsa eşiğe bakılır.
+  - **Disk tahmini doğrusal.** drop_chunks olayında disk alarm vermeden %58'e çıkmıştı. %58'deki bir diskte 14
+    gün kuralı ancak eğilim günde ≥ %2,3 ise uyarır; daha yavaş büyüme 14 günden sonra %90'ı bulur ve önce
+    `disk` warning (%80) gelir. Chunk birikimini ayrıca `archive_chunks` ve `archive_drop_chunks` yakalıyor.
+  - **7.6'nın geri dönüş tarafı** (önceki SHA'ya dönüş, smoke test) 7b'de; migrate toleransı orada gerçek bir
+    geri dönüşle denenecek.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

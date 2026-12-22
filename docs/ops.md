@@ -86,6 +86,58 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 ```
 30 gün kala `warning`, 7 gün kala `critical`. Sırrı yenileyince tarihi güncelle.
 
+### 5. Admin kimlik bilgileri
+
+`APP_ENV=production` iken api, `ADMIN_PASSWORD` ve `ADMIN_JWT_SECRET`'ı her girişte ve her admin isteğinde
+denetler (Faz 7.4). Değer boşsa, bilinen bir varsayılandaysa (`admin123`,
+`change-me-in-production-32bytes!!`, `.env.example`'daki `change-me`) ya da zayıfsa (parola < 12 karakter,
+JWT secret < 32 bayt):
+- `/admin/login` ve token isteyen admin uçları **503** döner. Mesaj hangi değişkenin neden reddedildiğini
+  yazar, değeri yazmaz. Panelin giriş ekranında bu mesaj görünür.
+- Varsayılan JWT secret'la imzalanmış (taklit) token da reddedilir.
+- Sitenin geri kalanı (harita, tahminler, `/health`) etkilenmez.
+- Monitor `admin_credentials` critical alarmı verir ve sorun sürdükçe açık kalır.
+
+Kontrolü api yapar ve sonucu açılışta ve saatte bir Redis'e yazar (`security:admin_credentials`, 3 sa TTL,
+yalnız sorun metinleri). Monitor bunu okur: `.env` düzeltilip yalnız api yeniden oluşturulsa da alarm düzelir.
+Api raporu yoksa worker kendi ortamını değerlendirir. `APP_ENV` production değilse kontrol hiç çalışmaz.
+
+Önce durumu gör (değer yazdırılmaz; çıktı yalnız sorun listesi ya da `tamam`):
+```bash
+cd /home/www/traffic-prediction
+docker exec traffic_api printenv APP_ENV        # production beklenir
+docker exec traffic_api python -c "from config.settings import get_settings as g; from src.services.admin_credentials import settings_problems as p; print(p(g()) or 'tamam')"
+```
+
+Değerleri sohbete ve kabuk geçmişine düşürmeden değiştirmek. Komutlar değeri içermez; değer yalnız kabuk
+değişkeninde ve `.env`'de durur. Kabuk geçmişine `NEW_PW=$(openssl …)` metni girer, üretilen değer girmez.
+```bash
+cd /home/www/traffic-prediction
+cp -p .env ".env.bak.$(date +%F)" && chmod 600 ".env.bak.$(date +%F)"
+grep -q '^ADMIN_PASSWORD=' .env || echo 'ADMIN_PASSWORD=' >> .env
+grep -q '^ADMIN_JWT_SECRET=' .env || echo 'ADMIN_JWT_SECRET=' >> .env
+NEW_PW=$(openssl rand -base64 18)               # 24 karakter; + ve / içerebilir (sed ayırıcısı |)
+NEW_JWT=$(openssl rand -hex 32)                 # 64 karakter = 64 bayt
+sed -i "s|^ADMIN_PASSWORD=.*|ADMIN_PASSWORD=${NEW_PW}|; s|^ADMIN_JWT_SECRET=.*|ADMIN_JWT_SECRET=${NEW_JWT}|" .env
+unset NEW_PW NEW_JWT
+grep -c '^ADMIN_PASSWORD=.\{12,\}$' .env      # 1 beklenir (değeri yazdırmaz)
+docker compose -f docker-compose.prod.yml up -d --force-recreate api
+docker exec traffic_api python -c "from config.settings import get_settings as g; from src.services.admin_credentials import settings_problems as p; print(p(g()) or 'tamam')"
+```
+- **Parolayı öğrenmek:** `sed -n 's/^ADMIN_PASSWORD=//p' .env` değeri yalnız terminale yazar. Parola
+  yöneticisine kopyala; sohbete, issue'ya ya da PR'a yapıştırma.
+- **Kendi parolanı vermek:** `NEW_PW=$(openssl …)` yerine `read -rs NEW_PW` ile parola yöneticisinden yapıştır.
+  Ekrana yansımaz, geçmişe girmez.
+- **JWT secret değişince:** açık admin oturumları geçersizleşir, yeniden giriş gerekir.
+- **Worker:** `.env`'i okur ama raporu api yazdığı için yeniden oluşturmak gerekmez. Bir sonraki deploy zaten
+  hepsini yeniden oluşturur.
+- **Doğrulama:** her şey tamamsa yedeği sil: `rm ".env.bak.$(date +%F)"`.
+- **Değerin yanına aynı satırda yorum yazma:** python-dotenv yorumu değere katar.
+- **`APP_ENV`:** kontrol yalnız `APP_ENV=production` iken çalışır. `production` api loglarını da JSON'a çevirir
+  (`src/infrastructure/logging/setup.py`). Ayarlamak için:
+  `grep -q '^APP_ENV=' .env && sed -i 's|^APP_ENV=.*|APP_ENV=production|' .env || echo 'APP_ENV=production' >> .env`,
+  ardından `up -d --force-recreate api worker`.
+
 ## Alarm anahtarları
 
 | Anahtar | Seviye | Anlamı / ilk bakılacak yer |
@@ -105,6 +157,10 @@ SECRET_EXPIRY_B2_KEY=2027-06-30
 | `restore_drill_stale` | warning | Son başarılı geri yükleme tatbikatı 8 günden eski (hiç yoksa izlemenin başladığı andan). Aşağıdaki "Geri yükleme tatbikatı" |
 | `restore_drill_skipped` | warning | Tatbikat 3 gün üst üste atlandı (indirme yolu kapalı: kota / yetki / ağ). Mesaj son nedeni yazar |
 | `disk` | warning (%80) / critical (%90) | Disk doluyor; mesajda veritabanı boyutu da yazar |
+| `disk_forecast` | warning | "Disk dolma tahmini": günlük disk örneklerinin (son 14 gün, en az 4 gün; `monitor:disk_daily:<gün>`, 15 gün TTL) doğrusal eğilimi 14 gün içinde %90'a ulaşıyor. Mesaj günlük artışı, tahmini tarihi ve veritabanının günlük büyümesini yazar. Disk zaten %90'daysa `disk` critical verdiği için susar. Örnekler `monitor:status` → `disk_daily`. Büyüyen tabloya bak: aşağıdaki "Saklama süreleri", `archive_chunks` |
+| `worker_memory` | warning (%70) / critical (%85) | Worker konteynerinin cgroup belleği (`memory.current` − `inactive_file`, `docker stats` ile aynı tanım) / `memory.max`. Page cache'in geri kazanılabilir kısmı sayılmaz, yoksa parquet yazan worker sınırı yalancı doldururdu. Sınırda konteyner OOM ile ölür (önce retrain alt süreci). Yerel gün başına tepe değer `monitor:worker_mem_peak:<gün>` (8 gün TTL; 5 dk'lık örneklerin en büyüğü), son 7 gün `monitor:status` → `worker_memory.peaks_mb`. Aşağıdaki "Bellek bütçesi (Pi)" |
+| `archive_download_remote` | warning | `ARCHIVE_DOWNLOAD_REMOTE` boş (indirme `ARCHIVE_B2_REMOTE`'a düşer) ya da native `b2` tipinde bir remote'a işaret ediyor. Tip, B2 erişim kontrolüyle 6 saatte bir `rclone listremotes --long` ile okunur. Native b2 tek dosyayı f00X.backblazeb2.com'dan okur, o da BTK engelli: backfill, restore drill ve erişim kontrolü indiremez. Aşağıdaki "B2 indirme yolu" |
+| `admin_credentials` | critical | "Admin kimlik bilgileri güvensiz; admin girişi kapalı": production'da `ADMIN_PASSWORD` / `ADMIN_JWT_SECRET` boş, varsayılan ya da zayıf. Admin girişi 503 döner, site etkilenmez. Yukarıdaki "Admin kimlik bilgileri" |
 | `predictions_stale` | warning | Lokasyon tahminleri 2 saattir üretilmiyor |
 | `predictions_degraded` | warning | Eşlemesi olan lokasyonlarda son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan (3 sa) eski; tahminler degraded üretiliyor. Mesaj etkilenen lokasyonları listeler (lokasyon başına ayrı alarm yok). Aşağıdaki "Canlı lokasyon verisi" bölümü |
 | `secret_expiry:<AD>` | warning (30 gün) / critical (7 gün) | Sırrın süresi doluyor |
@@ -982,6 +1038,35 @@ docker exec traffic_redis redis-cli --bigkeys
 docker exec traffic_redis sh -c 'redis-cli --scan --pattern "segfc:*" | while read k; do echo "$k $(redis-cli MEMORY USAGE "$k") $(redis-cli TTL "$k")"; done'
 ```
 
+## Saklama süreleri
+
+| Veri | Süre | Mekanizma |
+|---|---|---|
+| `segment_traffic` (ham, ~1 dk) | B2'de doğrulanan saat `ARCHIVE_RETENTION_HOURS` (24 sa) sonra silinir; doğrulanmamış saat silinmez | `cleanup_archived_data` (:30, `drop_chunks`, olmazsa satır DELETE). `enforce_retention_backstop` (:40): `ARCHIVE_BACKSTOP_DAYS`'ten (10 gün) eski saatleri yalnız doğrulanmış ya da geçerli yerel kopyası varsa siler, ayrıca disk acil durumu. Native retention yok (0018 kaldırdı). Yukarıdaki "Arşiv" |
+| `segment_traffic_15m` | 21 gün | TimescaleDB retention politikası (0015) |
+| `predictions` | 180 gün (`created_at`) | TimescaleDB retention politikası (0023, Faz 7a). Okuyanların en uzun penceresi 8 gün: `compute_forecast_metrics` son 7 yerel gün, takas kontrolü 7 gün, `/comparison` 24 sa |
+| `segment_forecast_metrics` | 90 gün | `evaluate_segment_forecasts` her saat siler |
+| `location_forecast_metrics` | süresiz | günde ~36 satır (12 lokasyon × 3 ufuk); Faz 8 doğruluk raporunun kaynağı |
+| `traffic_measurements`, `weather_data` | süresiz | eğitim geçmişi (lokasyon modelleri bunlardan eğitilir) |
+| `archive_state` | süresiz | saat başına bir satır; `lost` terminal |
+| `model_registry` + lokasyon model dosyaları | lokasyon başına son `RETRAIN_KEEP_VERSIONS` (3) + aktif | haftalık retrain'in budaması; B2 yedekleri silinmez |
+| Segment artefaktları (`SEGFC_ARTIFACTS_DIR`) | son `SEGFC_TRAINER_KEEP_VERSIONS` (3) + aktif + şampiyon | aylık trainer'ın tur sonu temizliği; B2 yedekleri silinmez |
+| Yerel arşiv kopyaları (`ARCHIVE_LOCAL_DIR`) | `ARCHIVE_LOCAL_KEEP_DAYS` (35 gün) | disk %80'i aşarsa doğrulanmış kopyalar erken silinir |
+| Bin deposu (`SEGFC_BINS_DIR`) | süresiz | `merge_day` kısaltmaz; elle `--overwrite` |
+| `traffic_locations`, `tunnel_segments`, `segment_geometry`, `calendar_overrides` | süresiz | küçük tablolar |
+| B2 (`traffic-archive`) | süresiz | uygulama silmez; bucket lifecycle kuralı repoda yönetilmiyor |
+
+Tablo boyutları ve retention işlerinin son durumu:
+```bash
+docker exec -i traffic_timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT hypertable_name, pg_size_pretty(hypertable_size(format('%I', hypertable_name)::regclass)) AS boyut
+FROM timescaledb_information.hypertables ORDER BY hypertable_size(format('%I', hypertable_name)::regclass) DESC;
+SELECT j.hypertable_name, j.config->>'drop_after' AS drop_after, s.last_run_status
+FROM timescaledb_information.jobs j LEFT JOIN timescaledb_information.job_stats s USING (job_id)
+WHERE j.proc_name = 'policy_retention';
+SQL
+```
+
 ## Bellek bütçesi (Pi)
 
 Pi 5'te 7,8 GiB RAM var; 2026-12-20'de worker sınırı 1536m iken 4,1 GiB boştaydı. `mem_limit` bir tavandır,
@@ -1022,6 +1107,12 @@ docker inspect traffic_redis --format '{{.HostConfig.Memory}}'      # 805306368 
 # retrain sırasında (Pazar 02:00–03:00): alt sürecin pid'i ve oom_score_adj'i (1000 beklenir)
 docker exec traffic_worker sh -c 'for p in /proc/[0-9]*; do grep -aq "spawn_mai[n]" "$p/cmdline" 2>/dev/null && echo "$(basename "$p") $(cat "$p/oom_score_adj")"; done'
 ```
+Worker'ın belleğini monitor izler (`worker_memory`, %70 warning, %85 critical; yukarıdaki alarm tablosu).
+Günlük tepeler Faz 8 raporu için Redis'te tutulur:
+`docker exec traffic_redis redis-cli --raw GET monitor:status | python3 -c "import json,sys; print(json.load(sys.stdin)['worker_memory'])"`.
+2026-12-21'den beri açık worker'da tur RSS'i 548 → 712 MB arttı; tepeler sızıntı mı yoksa veri büyümesi mi
+olduğunu ayırmak için.
+
 Sınırı değiştirmeden önce `free -h` ile Pi'nin boş belleğine bakın; sürekli çalışan konteynerlerin sınır
 toplamı 7,8 GiB'ı geçmemeli. Trainer bu kuralın tek istisnası: sınırlar toplamı RAM'i aşar, ama diğer
 konteynerler sınırlarının altında çalıştığı sürece (`free -h` → available) yer var; kapı bunu tur başında ölçer.
@@ -1042,3 +1133,30 @@ LightGBM Dataset). Örnek sayısı yalnız bu geçici kısmı etkiler; 750k yakl
 Ölçüm grafla yapıldı (13.008 aşağı akış kenarı); grafsız tur daha az
 bellek kullanır, Pi'deki ilk turun tepesi bu yüzden geometriyle ölçülmeli. OOM olursa (`Segment trainer'ın önceki turu
 yarıda kaldı` warning'i) önce `SEGFC_TRAINER_MAX_TRAIN_ROWS=750000`, sonra `SEGFC_TRAINER_DAYS=90`.
+
+## Geri dönüş ve şema
+
+Migration'lar yalnız ekleme yapar (yeni tablo / kolon / indeks / politika), eski kod yeni şemayla çalışır. Prod
+şeması asla downgrade edilmez.
+
+Önceki imaja dönülünce DB, kodun bilmediği bir revision'da kalır (ör. `alembic_version=0023`, eski imajda 0023
+yok). `src.scripts.migrate` bunu tanır (Faz 7.6):
+- **Uyarı logu:** "DB şeması bu imajın kodundan ileride: DB'deki revision … bu imajda yok … şema geri ALINMIYOR".
+- **Exit 0:** `api` ve `worker` başlar.
+- **Dokunulmayanlar:** ne `upgrade`, ne `stamp base` / self-heal (`alembic_version`'ı geri çekerdi).
+- **İleri dönüş:** ileri sürüme dönülünce migrate normal çalışır.
+- **Kontrol:** `docker logs traffic_migrate | grep -i ileride`.
+
+Önceki SHA etiketine geri dönüş, deploy sonrası smoke test ve Telegram bildirimi Faz 7b'de.
+
+### Taban imaj (Debian sürümü)
+
+`Dockerfile` `python:3.11-slim-trixie` (Debian 13). `python:3.11-slim` etiketi yeni bir Debian sürümüne
+geçince `postgresql-client` (tablo yedeğindeki `pg_dump`) majörü ve sistem kütüphaneleri sessizce değişirdi.
+2026-12'de imaj: Debian 13, `pg_dump` 17.12, Python 3.11.18, rclone 1.76.1.
+
+`pg_dump` sunucudan (TimescaleDB pg16) eski olamaz; 17 ≥ 16 uygun. Debian'ı yükseltmek için:
+1. `Dockerfile`'da etiketi değiştir (ör. `-forky`).
+2. Yerelde derle, `pg_dump --version` ve `pytest tests/unit` (konteyner içinde) çalıştır.
+3. Tablo yedeği tatbikatı yap: `python -m src.scripts.archive.metadata_backup restore --date … --dry-run`.
+4. PR'da belirt.

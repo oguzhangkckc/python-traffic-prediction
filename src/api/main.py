@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
 
 import structlog
 from fastapi import FastAPI
@@ -18,6 +19,7 @@ from config.settings import get_settings
 from src.api.v1.routes import health, predictions, traffic, segments, segment_forecast, admin
 from src.data.preprocessors.holiday_calendar import refresh_calendar_overrides
 from src.infrastructure.cache.redis_manager import close_redis, get_redis
+from src.services import admin_credentials
 
 settings = get_settings()
 logger = structlog.get_logger()
@@ -35,10 +37,23 @@ async def _refresh_calendar() -> None:
         logger.warning("Takvim istisnaları yüklenemedi", error=type(exc).__name__)
 
 
-async def _calendar_refresh_loop() -> None:
+async def _report_admin_credentials() -> None:
+    problems = admin_credentials.settings_problems(settings)
+    if problems:
+        logger.critical("Admin girişi kapalı: kimlik bilgileri production için uygun değil", problems=problems)
+    try:
+        await admin_credentials.write_report(
+            await get_redis(), problems, settings.app.app_env, datetime.now(timezone.utc)
+        )
+    except Exception as exc:
+        logger.warning("Admin kimlik bilgisi raporu Redis'e yazılamadı", error=type(exc).__name__)
+
+
+async def _hourly_loop() -> None:
     while True:
         await asyncio.sleep(CALENDAR_REFRESH_SECONDS)
         await _refresh_calendar()
+        await _report_admin_credentials()
 
 
 # --- Lifespan (startup / shutdown) ---
@@ -49,7 +64,8 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
                 env=settings.app.app_env, version=settings.app.app_version)
     await get_redis()
     await _refresh_calendar()
-    calendar_task = asyncio.create_task(_calendar_refresh_loop())
+    await _report_admin_credentials()
+    calendar_task = asyncio.create_task(_hourly_loop())
     logger.info("Services initialized (ARQ worker runs as separate process)")
     yield
     calendar_task.cancel()
