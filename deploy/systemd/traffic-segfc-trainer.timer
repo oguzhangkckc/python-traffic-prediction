@@ -1,0 +1,14 @@
+# Ayın 2–8'i arasındaki ilk Salı–Cumartesi 01:30 UTC: Pazar 02:00–04:00 (retrain, tablo yedeği, tatbikat) ve
+# Pazartesi 02:40 (profil yenileme) job'larından uzak. Sonraki günlerin tetiklemeleri --once-per-month ile boş
+# geçer; bellek yüzünden atlanan tur ertesi gün yeniden denenir. Persistent yok: kaçan tetikleme açılışta
+# (ör. Pazar gecesi) çalışmasın.
+[Unit]
+Description=Segment tahmini aylik trainer zamanlayicisi
+
+[Timer]
+OnCalendar=Tue..Sat *-*-02..08 01:30:00 UTC
+Persistent=false
+Unit=traffic-segfc-trainer.service
+
+[Install]
+WantedBy=timers.target

@@ -298,6 +298,25 @@ def check_segment_model(enabled: bool, version: str | None, artifacts_dir: str) 
     )
 
 
+def check_segment_trainer(enabled: bool, reference: datetime | None, source: str, now: datetime,
+                          stale_after: timedelta, last_status: str | None = None,
+                          last_reason: str | None = None) -> CheckResult:
+    """Son başarılı aylık trainer turu stale_after'dan eskiyse warning. Hiç tur yoksa referans aktif artefaktın
+    oluşturulma anı (source="artifact"); artefakt da yoksa segfc_model zaten uyarır."""
+    key, title = "segfc_trainer", "Segment trainer çalışmıyor"
+    if not enabled or reference is None or now - reference <= stale_after:
+        return _ok(key, title)
+    since = (f"son başarılı tur {istanbul_time(reference)}" if source == "trainer"
+             else f"hiç başarılı tur yok; aktif artefakt {istanbul_time(reference)} tarihli")
+    last = f"; son tur: {last_status} — {(last_reason or '')[:200]}" if last_status and last_status != "tamam" else ""
+    return CheckResult(
+        key, Level.WARNING, title,
+        f"{since} ({(now - reference).days} gün){last}. systemd: systemctl status traffic-segfc-trainer.timer; "
+        "elle: docker compose -f docker-compose.prod.yml --profile train run --rm trainer (docs/ops.md "
+        "\"Aylık trainer\").",
+    )
+
+
 def check_redis_memory(used: int | None, maxmemory: int | None, policy: str | None) -> CheckResult:
     key, title = "redis_memory", "Redis belleği dolmak üzere"
     if not used or not maxmemory:

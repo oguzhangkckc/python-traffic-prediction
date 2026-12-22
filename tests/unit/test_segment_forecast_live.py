@@ -579,19 +579,20 @@ def test_artifact_classes_from_meta_or_threshold_columns(trained, tmp_path):
     from src.segment_forecast.inference import SegmentForecaster
     from src.segment_forecast.model import Artifact, threshold_columns
 
-    assert json.loads((trained.root / "t1" / "meta.json").read_text())["classes"] == [1, 2, 3, 4]
+    assert json.loads((trained.root / "t1" / "meta.json").read_text())["classes"] == [1, 2, 3, 4, 5]
     art = Artifact.load(trained.root, "t1")
-    assert SegmentForecaster(art).classes == (1, 2, 3, 4)
+    assert SegmentForecaster(art).classes == (1, 2, 3, 4, 5)
+    assert threshold_columns(pd.read_parquet(trained.root / "t1" / "segments.parquet").columns)[-1] == "thr4"
 
-    thr5 = np.column_stack([art.statics.thresholds, np.minimum(art.statics.thresholds[:, 2], 0.15)])
+    thr3 = art.statics.thresholds[:, :3]
     old_meta = {k: v for k, v in art.meta.items() if k != "classes"}  # Faz 6a artefaktlarında alan yok
-    art5 = dataclasses.replace(art, version="t5", meta=old_meta,
-                               statics=dataclasses.replace(art.statics, thresholds=thr5))
-    art5.save(tmp_path, make_latest=False)
-    cols = pd.read_parquet(tmp_path / "t5" / "segments.parquet").columns
-    assert threshold_columns(cols) == ["thr1", "thr2", "thr3", "thr4"]
-    loaded = Artifact.load(tmp_path, "t5")
-    assert loaded.statics.thresholds.shape == thr5.shape
-    assert SegmentForecaster(loaded).classes == (1, 2, 3, 4, 5)
+    art4 = dataclasses.replace(art, version="t4", meta=old_meta,
+                               statics=dataclasses.replace(art.statics, thresholds=thr3))
+    art4.save(tmp_path, make_latest=False)
+    cols = pd.read_parquet(tmp_path / "t4" / "segments.parquet").columns
+    assert threshold_columns(cols) == ["thr1", "thr2", "thr3"]
+    loaded = Artifact.load(tmp_path, "t4")
+    assert loaded.statics.thresholds.shape == thr3.shape
+    assert SegmentForecaster(loaded).classes == (1, 2, 3, 4)
     assert threshold_columns(["thr10", "thr2", "x", "thr1"]) == ["thr1", "thr2", "thr10"]
 

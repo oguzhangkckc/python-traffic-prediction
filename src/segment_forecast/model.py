@@ -36,6 +36,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -91,7 +92,7 @@ class TrainConfig:
     min_day_hours: int = 20
     ff_quantile: float = 90.0
     max_train_rows: int = 1_500_000
-    n_classes: int = 4                 # 5: TKM'nin 5. sınıfı için 4. eşik (Faz 6b raporu, 6c trainer'ı)
+    n_classes: int = 5                 # K = n_classes − 1 eşik; 4 eski artefaktlarla uyum için
     max_val_rows: int = 300_000
     max_test_rows: int = 1_000_000
     learning_rate: float = 0.05
@@ -397,7 +398,7 @@ def _full_day_bounds(store: BinStore, start: pd.Timestamp, end: pd.Timestamp, mi
     return new_start, new_end, partial, inner
 
 
-def _build_context(panel: Panel, cal, cfg: TrainConfig, T_ext: int, stat_cols: np.ndarray, geom, district_names,
+def _build_context(panel: Panel, cal, cfg: TrainConfig, T_ext: int, stat_cols: slice, geom, district_names,
                    graph: SegmentGraph, weather) -> tuple[FeatureContext, list[str]]:
     per_day = 1440 // cfg.bin_minutes
     ff = free_flow_speed(panel.speed[:, stat_cols], q=cfg.ff_quantile)
@@ -440,7 +441,12 @@ def train(
     end: pd.Timestamp | None = None,
     weather_df: pd.DataFrame | None = None,
     version: str | None = None,
+    make_latest: bool = True,
+    on_test: Callable[..., None] | None = None,
 ) -> tuple[Artifact, dict]:
+    """make_latest=False: LATEST'e dokunmaz (trainer terfi kararını sonra verir). on_test(h, seg_ids, origin_min,
+    preds, true_kmh): ufuk başına test (backtest, refit öncesi) örnekleri; origin_min = origin bin başlangıcı, epoch
+    dakikası; preds = model / persistence / profile km/s. Trainer şampiyonu aynı örneklerde ölçer."""
     t_all = time.time()
     rng = np.random.default_rng(cfg.seed)
     days = store.days()
@@ -492,7 +498,7 @@ def train(
     names = feature_names(cfg.use_weather)
 
     # ── 1) Backtest: test dönemi hiç görülmeden ──
-    ctx, district_names = _build_context(panel, cal, cfg, T_ext, np.arange(test_start), geom, None, graph, weather)
+    ctx, district_names = _build_context(panel, cal, cfg, T_ext, slice(0, test_start), geom, None, graph, weather)
     best_iters: dict[int, int] = {}
     metrics: dict[str, dict] = {}
     importances: dict[str, list] = {}
@@ -531,11 +537,18 @@ def train(
                              classes=classes_of(ctx.st.thresholds))
         m["train_rows"] = int(len(si))
         m["best_iteration"] = best_iters[h]
+        if on_test is not None:
+            t0_min = int(panel.t0.value // 60_000_000_000)
+            on_test(h, panel.seg_ids[st_], t0_min + ot_.astype(np.int64) * bm, preds, true_kmh)
         metrics[str(h)] = m
         gain = booster.feature_importance("gain")
         top = np.argsort(gain)[::-1][:15]
         importances[str(h)] = [[names[i], round(float(gain[i] / gain.sum()), 4)] for i in top]
-        test_boosters[h] = booster
+        if not cfg.refit:
+            test_boosters[h] = booster
+        # bir sonraki ufkun eğitim matrisleriyle üst üste binmesin (120 günde 3 GB sınırı)
+        del f, Xt, r_model, r_pers, r_prof, preds, pcls, oracle, true_kmh, true_cls, ff, thr, booster
+        gc.collect()
         logger.info(
             "h=%4d dk | MAE model %.2f · persistence %.2f · profil %.2f km/h | sınıf %.1f%% | %d iter | %.0fs",
             h, m["model"]["mae_kmh"], m["persistence"]["mae_kmh"], m["profile"]["mae_kmh"],
@@ -549,7 +562,7 @@ def train(
     if cfg.refit:
         del ctx, test_boosters
         gc.collect()
-        ctx, district_names = _build_context(panel, cal, cfg, T_ext, np.arange(T), geom, None, graph, weather)
+        ctx, district_names = _build_context(panel, cal, cfg, T_ext, slice(0, T), geom, None, graph, weather)
         boosters = {}
         for h in cfg.horizons_min:
             k = ks[h]
@@ -588,6 +601,7 @@ def train(
         "min_day_hours": cfg.min_day_hours,
         "excluded_days": [{"day": d.isoformat(), "hours": n} for d, n in sorted(excluded.items())],
         "n_segments": int(panel.S),
+        "geometry_segments": int(np.isin(panel.seg_ids, geom.seg_ids).sum()) if geom is not None else 0,
         "classes": list(classes_of(ctx.st.thresholds)),
         "jam_min_class": JAM_MIN_CLASS,
         "coverage": round(panel.coverage(), 4),
@@ -605,6 +619,7 @@ def train(
     d = art.save(Path(out_root), make_latest=False)
     (d / "report.md").write_text(format_report(metrics, meta), encoding="utf-8")
     write_manifest(d)
-    write_latest(Path(out_root), version)
+    if make_latest:
+        write_latest(Path(out_root), version)
     logger.info("Artefakt kaydedildi: %s (%.0f s, tepe RSS %.0f MB)", d, time.time() - t_all, meta["peak_rss_mb"])
     return art, metrics

@@ -41,6 +41,7 @@ from src.services.monitor_checks import (
     check_restore_drill,
     check_secret_expiry,
     check_segment_model,
+    check_segment_trainer,
     check_tkm_frozen,
     check_tkm_schema,
 )
@@ -453,6 +454,30 @@ async def run_checks(
         results.append(check_segment_model(seg.enabled, version, seg.artifacts_dir))
         status["segfc_version"] = version
 
+    async def segment_trainer() -> None:
+        from src.segment_forecast.trainer import last_ok_reference, read_state
+        from src.services.segment_forecast_worker import active_version
+
+        seg = settings.segment_forecast
+        if not seg.enabled:
+            return
+        state = await read_state(redis, Path(seg.artifacts_dir))
+        version = active_version(seg.artifacts_dir)
+        meta = None
+        if version:
+            meta = json.loads((Path(seg.artifacts_dir) / version / "meta.json").read_text(encoding="utf-8"))
+        reference, source = last_ok_reference(state, meta)
+        results.append(check_segment_trainer(
+            seg.enabled, reference, source, now, timedelta(days=seg.trainer_stale_days),
+            (state or {}).get("status"), (state or {}).get("reason"),
+        ))
+        status["segfc_trainer"] = {
+            "last_run_at": (state or {}).get("run_at"),
+            "status": (state or {}).get("status"),
+            "decision": ((state or {}).get("evaluation") or {}).get("decision"),
+            "last_ok_at": (state or {}).get("last_ok_at"),
+        }
+
     async def redis_memory() -> None:
         info = await redis.info("memory")
         used, maxmemory = info.get("used_memory"), info.get("maxmemory")
@@ -502,6 +527,7 @@ async def run_checks(
     await guarded("disk", disk)
     await guarded("predictions", predictions)
     await guarded("segment_model", segment_model)
+    await guarded("segment_trainer", segment_trainer)
     await guarded("redis_memory", redis_memory)
     await guarded("redis_evictions", redis_evictions)
     await guarded("location_data", location_data)

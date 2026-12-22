@@ -82,41 +82,64 @@ class FeatureContext:
         self.per_hour = 60 // bin_minutes
         self.weather = weather
         self.S, self.T = ratio.shape
-        self.A = self._anomaly()
-        self.city = self._city_anomaly()
-        self.district_a = self._district_anomaly()
+        self.city, self.district_a = self._aggregate_anomaly()
         self._nb_cache: dict[tuple[str, int], np.ndarray] = {}
 
-    # ── ön hesaplar ───────────────────────────────────────────────────────────
-    def _anomaly(self) -> np.ndarray:
-        A = np.full_like(self.R, np.nan)
-        blocks = self.bank.block_of[: self.T]
+    # ── anomali (A = R − haftalık profil) ─────────────────────────────────────
+    # S×T'lik A tutulmaz (120 günde 656 MB; trainer 3 GB'a sığmıyordu): gereken kolonlarda / noktalarda
+    # aynı float32 işlemle hesaplanır.
+    def _prof_cols(self, cols: np.ndarray) -> np.ndarray:
+        out = np.full((self.S, len(cols)), np.nan, np.float32)
+        blocks = self.bank.block_of[cols]
         for b in np.unique(blocks):
             if b < 0:
                 continue
-            cols = np.where(blocks == b)[0]
-            prof = self.bank.dow[b][:, self.cal["dow"][cols], self.cal["slot"][cols]].astype(np.float32)
-            A[:, cols] = self.R[:, cols] - prof
-        return A
+            m = np.where(blocks == b)[0]
+            c = cols[m]
+            out[:, m] = self.bank.dow[b][:, self.cal["dow"][c], self.cal["slot"][c]]
+        return out
 
-    def _city_anomaly(self) -> np.ndarray:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            return np.nanmean(self.A, axis=0).astype(np.float32) if self.S else np.zeros(self.T, np.float32)
+    def _anomaly_cols(self, cols: np.ndarray) -> np.ndarray:
+        return self.R[:, cols] - self._prof_cols(cols)
 
-    def _district_anomaly(self) -> np.ndarray:
+    def _anomaly_at(self, si: np.ndarray, ti: np.ndarray) -> np.ndarray:
+        ok = (ti >= 0) & (ti < self.T)
+        out = np.full(len(si), np.nan, dtype=np.float32)
+        s, t = si[ok], ti[ok]
+        b = self.bank.block_of[t].astype(np.int64)
+        okb = b >= 0
+        prof = np.full(len(s), np.nan, dtype=np.float32)
+        prof[okb] = self.bank.dow[b[okb], s[okb], self.cal["dow"][t[okb]], self.cal["slot"][t[okb]]]
+        out[ok] = self.R[s, t] - prof
+        return out
+
+    def _anomaly_lags(self, si: np.ndarray, oi: np.ndarray, lags) -> np.ndarray:
+        return np.column_stack([self._anomaly_at(si, oi - j) for j in lags])
+
+    def _aggregate_anomaly(self, chunk: int = 512) -> tuple[np.ndarray, np.ndarray]:
+        """Şehir (tüm segmentlerin) ve ilçe ortalama anomalisi, kolon parçalarıyla."""
         D = int(self.st.district_id.max()) + 1 if self.S else 1
+        city = np.zeros(self.T, np.float32)
+        district = np.full((D, self.T), np.nan, np.float32)
+        if not self.S:
+            return city, district
         ind = sp.csr_matrix(
             (np.ones(self.S, np.float32), (self.st.district_id.astype(np.int64), np.arange(self.S))),
             shape=(D, self.S),
         )
-        fin = np.isfinite(self.A)
-        num = ind @ np.where(fin, self.A, 0).astype(np.float32)
-        den = ind @ fin.astype(np.float32)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            out = np.where(den > 0, num / np.maximum(den, 1), np.nan).astype(np.float32)
-        out[0, :] = np.nan  # ilçesi bilinmeyenler için anlamsız
-        return out
+        for c0 in range(0, self.T, chunk):
+            cols = np.arange(c0, min(self.T, c0 + chunk))
+            A = self._anomaly_cols(cols)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                city[cols] = np.nanmean(A, axis=0).astype(np.float32)
+            fin = np.isfinite(A)
+            num = ind @ np.where(fin, A, 0).astype(np.float32)
+            den = ind @ fin.astype(np.float32)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                district[:, cols] = np.where(den > 0, num / np.maximum(den, 1), np.nan).astype(np.float32)
+        district[0, :] = np.nan  # ilçesi bilinmeyenler için anlamsız
+        return city, district
 
     # ── yardımcılar ───────────────────────────────────────────────────────────
     @staticmethod
@@ -136,27 +159,34 @@ class FeatureContext:
     def _lag_stack(self, M: np.ndarray, si: np.ndarray, oi: np.ndarray, lags) -> np.ndarray:
         return np.column_stack([self._g(M, si, oi - j) for j in lags])
 
-    def _neighbor(self, name: str, M: np.ndarray, si: np.ndarray, oi: np.ndarray, chunk: int = 256) -> np.ndarray:
-        W: sp.csr_matrix = getattr(self.graph, name)
-        out = np.full(len(si), np.nan, dtype=np.float32)
-        if W.nnz == 0:
-            return out
+    def _neighbors(self, names, cols_fn, si: np.ndarray, oi: np.ndarray, chunk: int = 256) -> list[np.ndarray]:
+        """Komşu ağırlıklı ortalamaları; cols_fn(cols) → (S, len(cols)) matris parçası. Aynı kolon parçası
+        tüm komşuluk matrislerinde kullanılır (anomali bir kez hesaplanır)."""
+        Ws = [getattr(self.graph, n) for n in names]
+        outs = [np.full(len(si), np.nan, dtype=np.float32) for _ in names]
+        if all(W.nnz == 0 for W in Ws):
+            return outs
         ok = (oi >= 0) & (oi < self.T)
         cols = np.unique(oi[ok])
         for c0 in range(0, len(cols), chunk):
             cc_ = cols[c0:c0 + chunk]
-            X = M[:, cc_]
-            fin = np.isfinite(X)
-            num = W @ np.where(fin, X, 0).astype(np.float32)
-            den = W @ fin.astype(np.float32)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                val = np.where(den > 0, num / np.maximum(den, 1e-9), np.nan).astype(np.float32)
             sel = ok & (oi >= cc_[0]) & (oi <= cc_[-1])
             if not sel.any():
                 continue
+            X = cols_fn(cc_)
+            fin = np.isfinite(X)
+            Xz = np.where(fin, X, 0).astype(np.float32)
+            finf = fin.astype(np.float32)
             pos = np.searchsorted(cc_, oi[sel])
-            out[sel] = val[si[sel], pos]
-        return out
+            for W, out in zip(Ws, outs, strict=True):
+                if W.nnz == 0:
+                    continue
+                num = W @ Xz
+                den = W @ finf
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    val = np.where(den > 0, num / np.maximum(den, 1e-9), np.nan).astype(np.float32)
+                out[sel] = val[si[sel], pos]
+        return outs
 
     # ── ana fonksiyon ─────────────────────────────────────────────────────────
     def build(self, si: np.ndarray, oi: np.ndarray, k: int, use_weather: bool = False) -> dict[str, np.ndarray]:
@@ -189,7 +219,7 @@ class FeatureContext:
         amp[okb] = self.bank.amp[block[okb], si[okb]]
         f["prof_amp"] = amp
 
-        R, A = self.R, self.A
+        R = self.R
         last4 = self._lag_stack(R, si, oi, range(H))
         f["r0"] = last4[:, 0]
         f["r1"] = self._g(R, si, oi - 1)
@@ -202,26 +232,24 @@ class FeatureContext:
             f["r_max_1h"] = np.nanmax(last4, axis=1).astype(np.float32)
         f["r_mean_3h"] = _nanmean_rows(self._lag_stack(R, si, oi, range(3 * H)))
         f["nvalid_1h"] = np.isfinite(last4).sum(axis=1).astype(np.float32)
-        cc0 = self._g(self.cc.astype(np.float32), si, oi)
+        cc0 = self._g(self.cc, si, oi)
         f["cc0"] = np.where(cc0 > 0, cc0, np.nan).astype(np.float32)
         f["r_trend_1h"] = f["r0"] - self._g(R, si, oi - H)
 
-        a_last = self._lag_stack(A, si, oi, range(H))
+        a_last = self._anomaly_lags(si, oi, range(H))
         f["a0"] = a_last[:, 0]
-        f["a1"] = self._g(A, si, oi - 1)
+        f["a1"] = self._anomaly_at(si, oi - 1)
         f["a_mean_1h"] = _nanmean_rows(a_last)
-        f["a_mean_3h"] = _nanmean_rows(self._lag_stack(A, si, oi, range(3 * H)))
-        f["a_mean_24h"] = _nanmean_rows(self._lag_stack(A, si, oi, range(0, P, H)))
-        f["a_day_t"] = self._g(A, si, ti - P)
-        f["a_week_t"] = self._g(A, si, ti - 7 * P)
+        f["a_mean_3h"] = _nanmean_rows(self._anomaly_lags(si, oi, range(3 * H)))
+        f["a_mean_24h"] = _nanmean_rows(self._anomaly_lags(si, oi, range(0, P, H)))
+        f["a_day_t"] = self._anomaly_at(si, ti - P)
+        f["a_week_t"] = self._anomaly_at(si, ti - 7 * P)
         f["r_day_t"] = self._g(R, si, ti - P)
         f["r_week_t"] = self._g(R, si, ti - 7 * P)
 
-        f["down_a0"] = self._neighbor("down", A, si, oi)
-        f["up_a0"] = self._neighbor("up", A, si, oi)
-        f["down2_a0"] = self._neighbor("down2", A, si, oi)
-        f["near_a0"] = self._neighbor("near", A, si, oi)
-        f["down_r0"] = self._neighbor("down", R, si, oi)
+        f["down_a0"], f["up_a0"], f["down2_a0"], f["near_a0"] = self._neighbors(
+            ("down", "up", "down2", "near"), self._anomaly_cols, si, oi)
+        (f["down_r0"],) = self._neighbors(("down",), lambda c: R[:, c], si, oi)
         dist = self.st.district_id[si].astype(np.int64)
         okt = (oi >= 0) & (oi < self.T)
         da = np.full(len(si), np.nan, np.float32)
@@ -249,18 +277,29 @@ class FeatureContext:
 
     def matrix(self, si, oi, k: int, names: list[str]) -> np.ndarray:
         f = self.build(si, oi, k, use_weather=any(n in WEATHER_FEATURES for n in names))
-        return np.column_stack([f[n] for n in names]).astype(np.float32)
+        # sütunlar sözlükten çekilerek: column_stack sözlük + matris kopyasını aynı anda tutardı (1M satırda ~200 MB)
+        X = np.empty((len(si), len(names)), dtype=np.float32)
+        for j, n in enumerate(names):
+            X[:, j] = f.pop(n)
+        return X
 
     def target_residual(self, si: np.ndarray, oi: np.ndarray, k: int, prof_t: np.ndarray) -> np.ndarray:
         return self._g(self.R, np.asarray(si), np.asarray(oi) + k) - prof_t
 
 
-def segment_ratio_stats(ratio: np.ndarray, cols: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    sub = ratio[:, cols]
+def segment_ratio_stats(ratio: np.ndarray, cols, chunk_rows: int = 1024) -> tuple[np.ndarray, np.ndarray]:
+    """cols: kolon dilimi ya da indeksleri. Satır parçalarıyla: nanmean/nanstd tüm matrisin kopyalarını açardı."""
+    # indeks dizisiyle kopya: nanmean'in toplama sırası kopyanın bellek düzenine bağlı, sonuç eskisiyle aynı kalsın
+    idx = np.arange(ratio.shape[1])[cols]
+    means, stds = [], []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        mean = np.nanmean(sub, axis=1)
-        std = np.nanstd(sub, axis=1)
+        for r0 in range(0, ratio.shape[0], chunk_rows):
+            sub = ratio[r0:r0 + chunk_rows, idx]
+            means.append(np.nanmean(sub, axis=1))
+            stds.append(np.nanstd(sub, axis=1))
+    mean = np.concatenate(means) if means else np.empty(0, np.float32)
+    std = np.concatenate(stds) if stds else np.empty(0, np.float32)
     mean = np.where(np.isfinite(mean), mean, np.nanmean(mean) if np.isfinite(mean).any() else 0.85)
     std = np.where(np.isfinite(std), std, np.nanmean(std) if np.isfinite(std).any() else 0.1)
     return mean.astype(np.float32), std.astype(np.float32)

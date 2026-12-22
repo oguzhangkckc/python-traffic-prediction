@@ -1,0 +1,15 @@
+# Aylık segment tahmini trainer'ı (Faz 6c). Kurulum ve geri alma: docs/ops.md "Aylık trainer".
+# WorkingDirectory deploy dizini olmalı (deploy.yml: vars.RPI_DEPLOY_DIR, varsayılan /home/www/traffic-prediction).
+[Unit]
+Description=Segment tahmini aylik trainer (docker compose --profile train)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/www/traffic-prediction
+# compose imaj adını bundan kurar (deploy.yml'de github.repository)
+Environment=GITHUB_REPOSITORY=oguzhangkckc/python-traffic-prediction
+ExecStart=/usr/bin/docker compose -f docker-compose.prod.yml --profile train run --rm -T trainer python -m src.segment_forecast.cli trainer --once-per-month
+TimeoutStartSec=6h
