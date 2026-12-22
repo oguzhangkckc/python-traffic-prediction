@@ -135,6 +135,9 @@ services:
       REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       WAIT_TIMEOUT_SECONDS: "120"
+      # Varsayılan / boş / zayıf ADMIN_PASSWORD ya da ADMIN_JWT_SECRET → admin girişi 503 (Faz 7.4; docs/ops.md
+      # "Admin kimlik bilgileri"). APP_ENV'den ayrı: APP_ENV=production logları JSON'a çevirir
+      ADMIN_CREDENTIALS_ENFORCE: "true"
       # Yeniden eğitilen modeller (worker yazar); yoksa imajdaki models_saved/ (Faz 5)
       MODELS_DIR: /var/lib/traffic-archive/models
     volumes:
@@ -169,6 +172,8 @@ services:
       REDIS_PASSWORD: ""
       DEBUG: "false"
       WAIT_TIMEOUT_SECONDS: "120"
+      # Api raporu yokken monitor'ün admin_credentials yedek değerlendirmesi için (Faz 7.4)
+      ADMIN_CREDENTIALS_ENFORCE: "true"
       # glibc thread başına arena açar (LightGBM/DuckDB thread'leri); 2 arena, bırakılan belleğin RSS'te kalmasını sınırlar
       MALLOC_ARENA_MAX: "2"
       # pyarrow'un varsayılan mimalloc havuzu parquet okumalarından sonra belleği tutuyor: segment paneli yüklenince

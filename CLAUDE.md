@@ -124,7 +124,8 @@ src/
                            #   memory.max, %70/%85; yerel gün tepesi monitor:worker_mem_peak:<gün> 8 gün TTL),
                            #   disk_forecast (günlük monitor:disk_daily:<gün> 15 gün TTL, ≥ 4 gün doğrusal eğilim
                            #   14 günde %90 → warning)
-    admin_credentials.py   # Faz 7.4: APP_ENV=production'da ADMIN_PASSWORD (< 12 kr) / ADMIN_JWT_SECRET (< 32 bayt) boş,
+    admin_credentials.py   # Faz 7.4: ADMIN_CREDENTIALS_ENFORCE=true (prod compose api+worker; APP_ENV'den ayrı) iken
+                           #   ADMIN_PASSWORD (< 12 kr) / ADMIN_JWT_SECRET (< 32 bayt) boş,
                            #   bilinen varsayılan ya da zayıfsa admin login + token doğrulaması 503 (site etkilenmez);
                            #   api açılışta + saatlik security:admin_credentials (3 sa TTL, değer yok) yazar
     calendar_worker.py     # refresh_calendar_overrides job'u (saatlik) + worker açılışında yükleme
@@ -348,9 +349,11 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - Prod bellek: worker `mem_limit: 2560m` + `MALLOC_ARENA_MAX=2` + `ARROW_DEFAULT_MEMORY_POOL=system` (compose;
   mimalloc havuzu parquet okumasından sonra ~230 MB tutuyordu); worker süreci, segment tahmini (+378 MB kalıcı),
   retrain alt süreci ve DuckDB (SEGFC_DUCKDB_MEMORY_LIMIT) bu sınırı paylaşır. Bütçe docs/ops.md "Bellek bütçesi (Pi)"
-- APP_ENV=production (Pi) + ADMIN_PASSWORD / ADMIN_JWT_SECRET: varsayılan, boş ya da zayıfsa admin girişi kapalı +
+- ADMIN_CREDENTIALS_ENFORCE (varsayılan false; prod compose api + worker'a "true") + ADMIN_PASSWORD / ADMIN_JWT_SECRET:
+  varsayılan, boş ya da zayıfsa admin girişi kapalı +
   admin_credentials critical; değeri openssl rand ile üretip sed ile .env'e yazma, api --force-recreate (docs/ops.md
-  "Admin kimlik bilgileri"). Bilinen varsayılanlar admin_credentials.KNOWN_DEFAULT_*; .env.example'la testte eşitlenir
+  "Admin kimlik bilgileri"). Bilinen varsayılanlar admin_credentials.KNOWN_DEFAULT_*; .env.example'la testte eşitlenir.
+  APP_ENV yalnız log biçimi (production → JSON); ops logları grep'le okuduğu için admin kontrolü ona bağlanmadı
 - Saklama süreleri tek tabloda: docs/ops.md "Saklama süreleri" (predictions 180 gün native, 15m 21 gün native,
   segment_forecast_metrics 90 gün job, segment_traffic arşive bağlı; traffic_measurements / weather süresiz)
 - Dockerfile tabanı `python:3.11-slim-trixie` (Debian 13, pg_dump 17); etiket sabit ki Debian sessizce değişmesin

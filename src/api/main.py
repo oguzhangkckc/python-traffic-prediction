@@ -43,7 +43,7 @@ async def _report_admin_credentials() -> None:
         logger.critical("Admin girişi kapalı: kimlik bilgileri production için uygun değil", problems=problems)
     try:
         await admin_credentials.write_report(
-            await get_redis(), problems, settings.app.app_env, datetime.now(timezone.utc)
+            await get_redis(), problems, settings.admin.credentials_enforce, datetime.now(timezone.utc)
         )
     except Exception as exc:
         logger.warning("Admin kimlik bilgisi raporu Redis'e yazılamadı", error=type(exc).__name__)

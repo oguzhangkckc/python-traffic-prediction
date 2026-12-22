@@ -4920,8 +4920,9 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - 7c: 7.7 runbook + 7.5 yayın yolu.
 
 - **Yapılanlar:**
-  - **7.4 admin kimlik bilgisi kapısı.** Yeni `src/services/admin_credentials.py`. `APP_ENV=production` iken
-    `ADMIN_PASSWORD`/`ADMIN_JWT_SECRET` için:
+  - **7.4 admin kimlik bilgisi kapısı.** Yeni `src/services/admin_credentials.py`. `ADMIN_CREDENTIALS_ENFORCE=true`
+    iken (varsayılan `false`; prod compose api ve worker'a `"true"` verir, `APP_ENV`'den bağımsız; aşağıda review
+    notu) `ADMIN_PASSWORD`/`ADMIN_JWT_SECRET` için:
     - Ret koşulları: boş, bilinen varsayılan (settings varsayılanları + `.env.example`'daki `change-me`), parola
       < 12 karakter ya da JWT secret < 32 bayt.
     - API: `/admin/login` ve token isteyen tüm admin uçları **503** döner (`src/api/v1/routes/admin.py`
@@ -4974,8 +4975,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
     - "Admin kimlik bilgileri", "Saklama süreleri", "Geri dönüş ve şema", "Taban imaj";
     - bellek bütçesinde worker izleme notu.
 
-    `.env.example`'a `APP_ENV`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_JWT_SECRET` eklendi (örnek değer
-    `change-me`). `CLAUDE.md` güncellendi.
+    `.env.example`'a `APP_ENV`, `ADMIN_CREDENTIALS_ENFORCE`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_JWT_SECRET`
+    eklendi (örnek değer `change-me`). `CLAUDE.md` güncellendi.
 
 - **Plandan sapmalar ve nedenleri:**
   - **Worker belleği `memory.current`'ın kendisi değil, `inactive_file` düşülmüş hali** (`docker stats` ile aynı
@@ -4997,7 +4998,8 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
   - **Disk tahmini için en az 4 günlük örnek gerekiyor.** Deploy'dan sonraki ilk 3 gün tahmin yok. Tek günlük
     sıçrama alarm üretmesin.
 
-- **Yeni env değişkenleri:** yok (yalnız var olan `APP_ENV` / `ADMIN_*` `.env.example`'a belgelendi).
+- **Yeni env değişkenleri:** `ADMIN_CREDENTIALS_ENFORCE` (bool, varsayılan `false`; `docker-compose.prod.yml` api ve
+  worker'a `"true"`). Var olan `APP_ENV` / `ADMIN_*` `.env.example`'a belgelendi.
 
 - **Migration'lar:** `0023` (predictions 180 gün retention; idempotent, hypertable guard'lı, yalnız ekleme).
 
@@ -5013,12 +5015,13 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
     etmemiştim. Mount edilince `test_holiday_calendar.py` 28 passed.
 
 - **Kabul kriterleri kanıtı:**
-  - **7.4:** `tests/unit/test_admin_credentials.py` (18 test):
-    - production + varsayılan parola → login 503, "Admin girişi kapalı: ADMIN_PASSWORD varsayılan değerde",
+  - **7.4:** `tests/unit/test_admin_credentials.py` (24 test):
+    - enforce + varsayılan parola → login 503 (APP_ENV development da production da), "Admin girişi kapalı: ADMIN_PASSWORD varsayılan değerde",
       `admin123` mesajda yok;
     - varsayılan secret'la imzalanmış token → 503;
     - güçlü değerler → 200, yanlış parola → 401;
-    - development'ta varsayılanlar çalışır;
+    - enforce=false iken varsayılanlar çalışır (APP_ENV production olsa da); `APP_ENV` sonucu değiştirmez;
+    - `ADMIN_CREDENTIALS_ENFORCE` env'den okunur, varsayılanı `false`;
     - sınırlar dahil (12 karakter / 32 bayt; `ş` × 16 = 32 bayt).
 
     Monitor: `test_admin_credentials_follow_api_report_over_worker_env` (rapor yokken worker ortamı → critical;
@@ -5052,10 +5055,9 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 
 - **Canlıya alırken yapılacak tek seferlik işler:**
   1. **Deploy'dan önce admin girişinin kapanıp kapanmayacağını gör.** Bugünkü imajla çalışır, değer yazdırmaz;
-     komut PR açıklamasında. `APP_ENV` production ve sonuç `tamam` değilse deploy'la admin paneli kapanır.
-     Değerleri `docs/ops.md` "Admin kimlik bilgileri"ne göre deploy'dan önce ya da sonra değiştir.
-  2. **`APP_ENV` production değilse:** 7.4 kontrolü hiç çalışmaz. `APP_ENV=production` api'nin log biçimini de
-     JSON'a çevirir (`src/infrastructure/logging/setup.py`); karar senin.
+     komut PR açıklamasında. Prod compose kontrolü her durumda açar: sonuç `tamam` değilse deploy'la admin paneli
+     kapanır. Değerleri `docs/ops.md` "Admin kimlik bilgileri"ne göre deploy'dan önce ya da sonra değiştir.
+  2. **`APP_ENV`'e dokunmak gerekmiyor:** admin kontrolünü etkilemez, yalnız log biçimini belirler.
   3. **Deploy'dan sonra:** migrate logunda 0023, retention işi, `monitor:status`'ta `admin_credentials` /
      `worker_memory` / `b2_access.download_remote_type`, imajın Debian ve `pg_dump` sürümü (komutlar PR
      açıklamasında).
@@ -5075,4 +5077,12 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
     `disk` warning (%80) gelir. Chunk birikimini ayrıca `archive_chunks` ve `archive_drop_chunks` yakalıyor.
   - **7.6'nın geri dönüş tarafı** (önceki SHA'ya dönüş, smoke test) 7b'de; migrate toleransı orada gerçek bir
     geri dönüşle denenecek.
+- **Review düzeltmesi (PR #22, 2026-12-22):** admin kontrolü `APP_ENV`'den ayrıldı. Pi'deki `APP_ENV` bilinmiyor
+  (`.env.example`'dan kopyalandıysa `development` ve kontrol prod'da hiç çalışmazdı). `APP_ENV=production` ise
+  logları JSON'a çevirir, oysa ops akışı logları grep ile ve çok satırlı traceback'leriyle okuyor.
+  - Yeni ayar `ADMIN_CREDENTIALS_ENFORCE` (varsayılan `false`); `docker-compose.prod.yml` api ve worker
+    environment'ında `"true"`, `env_file`'ı ezer. `credential_problems` buna bakar; Redis raporunda `app_env`
+    yerine `enforce`.
+  - Testler: enforce=false → sorun yok (APP_ENV ne olursa olsun); enforce=true + varsayılan/zayıf → 503 ve monitor
+    critical (APP_ENV development iken); APP_ENV değeri sonucu değiştirmez (parametrik); env okuma.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

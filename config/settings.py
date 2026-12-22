@@ -238,6 +238,8 @@ class AdminSettings(BaseSettings):
     username: str = Field(default="admin")
     password: str = Field(default="admin123")
     jwt_secret: str = Field(default="change-me-in-production-32bytes!!")
+    # APP_ENV'den ayrı (APP_ENV=production logları JSON'a çevirir); prod'da compose api ve worker'a "true" verir
+    credentials_enforce: bool = Field(default=False)
 
 
 class NotifySettings(BaseSettings):
