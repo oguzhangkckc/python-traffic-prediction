@@ -660,7 +660,7 @@ tetiklenip champion/challenger kararını vermiş.
       yenileme mekanizmasını yaz; UptimeRobot SSL süresi takibi (Faz 1.4) bunu izler.
 - [x] 7.6 *(migrate'in DB-ileride toleransı Faz 7a'da; SHA etiketi, smoke test, otomatik geri dönüş, workflow_dispatch tag,
       deploy:last + monitor `deploy_rollback` Faz 7b'de. Telegram yerine monitor alarmı (bildirim kanalı açılınca o
-      da gider). Kabul tatbikatı Pi'de kullanıcıda: PR #… açıklaması)* **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
+      da gider). Kabul tatbikatı Pi'de kullanıcıda: PR #24 açıklaması)* **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
       (`/api/v1/health` 200 + `data_age_seconds < 600`, 5 dk bekleyerek); başarısızsa önceki SHA
       etiketine geri dön ve Telegram'a bildir.
       **Geri dönüşte DB koddan ileride olabilir:** önceki imaja dönülünce DB, kodun bilmediği
@@ -5103,7 +5103,7 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
 
 ### Faz 7b — Deploy güvenliği (kod tarafı)
 
-- **Branch / PR:** `faz-7b-deploy` (main `41c7ce4`'ten) / PR_LINK. GitHub ayarları ve Pi adımları (paket
+- **Branch / PR:** `faz-7b-deploy` (main `41c7ce4`'ten) / https://github.com/oguzhangkckc/python-traffic-prediction/pull/24. GitHub ayarları ve Pi adımları (paket
   görünürlüğü, secret silme, geri dönüş tatbikatı) kullanıcıda, sırasıyla PR açıklamasında.
 
 - **Yapılanlar:**
