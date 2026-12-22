@@ -9,6 +9,10 @@ on:
         description: 'Build without cache (force fresh image)'
         type: boolean
         default: false
+      tag:
+        description: 'Derlemeden bu etikete deploy et (geri ya da ileri dönüş), ör. sha-1a2b3c4; boş = derle ve deploy et'
+        type: string
+        default: ''
 
 env:
   REGISTRY: ghcr.io
@@ -18,6 +22,7 @@ env:
 jobs:
   # ─── Build & Push Backend ────────────────────────────────────────────────────
   build-backend:
+    if: ${{ !inputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,6 +68,7 @@ jobs:
 
   # ─── Build & Push Frontend ───────────────────────────────────────────────────
   build-frontend:
+    if: ${{ !inputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -110,16 +116,43 @@ jobs:
             VITE_CARTO_API_KEY=${{ secrets.VITE_CARTO_API_KEY }}
 
   # ─── Deploy ──────────────────────────────────────────────────────────────────
+  # Pi'deki adımlar deploy/deploy.sh'ta (trainer bekleme, sha etiketiyle up, smoke test, geri dönüş, deploy:last);
+  # işletim docs/ops.md "Deploy ve geri dönüş". Paketler public: Pi'de docker login yok (Faz 7.1).
   deploy:
     needs: [build-backend, build-frontend]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.tag || (needs.build-backend.result == 'success' && needs.build-frontend.result == 'success')) }}
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    # trainer 90 dk'ya kadar beklenebilir + smoke test ve olası geri dönüşün iki 5 dk'sı
+    timeout-minutes: 130
+    concurrency:
+      group: deploy-pi
+      cancel-in-progress: false
     env:
       DEPLOY_DIR: ${{ vars.RPI_DEPLOY_DIR || '/home/www/traffic-prediction' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            if [[ ! "$INPUT_TAG" =~ ^(sha-[0-9a-f]{7,40}|predeploy)$ ]]; then
+              echo "::error::Geçersiz etiket: $INPUT_TAG (sha-<hex> ya da predeploy)"
+              exit 1
+            fi
+            echo "image_tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "commit=" >> "$GITHUB_OUTPUT"
+          else
+            # docker/metadata-action type=sha ile aynı: 7 karakterlik kısa sha
+            echo "image_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Connect runner to Tailscale
         uses: tailscale/github-action@v4
@@ -130,90 +163,48 @@ jobs:
           version: latest
           ping: ${{ secrets.RPI_HOST }}
 
-      - name: Copy compose and init files to server
+      - name: Copy compose, init and deploy files to server
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.RPI_HOST }}
           username: ${{ secrets.RPI_USER }}
           key: ${{ secrets.RPI_SSH_KEY }}
           port: ${{ secrets.RPI_PORT || 22 }}
-          source: "docker-compose.prod.yml,docker/init.sql"
+          source: "docker-compose.prod.yml,docker/init.sql,deploy/deploy.sh,deploy/smoke_test.py"
           target: "${{ env.DEPLOY_DIR }}/"
 
+      # appleboy/ssh-action yerine düz ssh: betiğin çıktısı ve çıkış kodu runner'da kalır, özet ondan yazılır
       - name: Deploy to server
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.RPI_HOST }}
-          username: ${{ secrets.RPI_USER }}
-          key: ${{ secrets.RPI_SSH_KEY }}
-          port: ${{ secrets.RPI_PORT || 22 }}
-          command_timeout: 30m
-          debug: true
-          script: |
-            set -euo pipefail
+        env:
+          SSH_KEY: ${{ secrets.RPI_SSH_KEY }}
+          RPI_HOST: ${{ secrets.RPI_HOST }}
+          RPI_USER: ${{ secrets.RPI_USER }}
+          RPI_PORT: ${{ secrets.RPI_PORT || 22 }}
+          IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+          TRIGGER: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          set -o pipefail
+          ssh -i ~/.ssh/deploy_key -p "$RPI_PORT" \
+            -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=10 \
+            "$RPI_USER@$RPI_HOST" \
+            "GITHUB_REPOSITORY='$REPO' bash '$DEPLOY_DIR/deploy/deploy.sh' '$IMAGE_TAG' '$COMMIT' '$TRIGGER'" \
+            | tee deploy.log
 
-            DEPLOY_DIR="${{ env.DEPLOY_DIR }}"
-            API_IMAGE="ghcr.io/${{ env.BACKEND_IMAGE }}:latest"
-            FRONTEND_IMAGE="ghcr.io/${{ env.FRONTEND_IMAGE }}:latest"
-
-            echo "${{ secrets.GHCR_PAT }}" | docker login ghcr.io -u "${{ secrets.GHCR_USERNAME }}" --password-stdin
-
-            # Pull new images
-            docker pull "${API_IMAGE}"
-            docker pull "${FRONTEND_IMAGE}"
-
-            # GITHUB_REPOSITORY is a GitHub Actions built-in; export it so docker-compose.prod.yml
-            # can resolve the image names correctly on the server.
-            export GITHUB_REPOSITORY="${{ github.repository }}"
-
-            # Static IP/subnet changes require the compose network to be recreated.
-            # `down` does not remove named volumes, so DB data persists.
-            cd "${DEPLOY_DIR}"
-            docker compose -f docker-compose.prod.yml down --remove-orphans
-            # `migrate` servisi (tek seferlik) şemayı head'e taşır; api/worker onun
-            # başarıyla bitmesini bekler, başarısız olursa deploy burada durur.
-            if ! docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate; then
-              docker compose -f docker-compose.prod.yml logs migrate --tail=80 || true
-              exit 1
+      - name: Deploy summary
+        if: always()
+        env:
+          IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
+        run: |
+          {
+            echo "### Deploy: ${IMAGE_TAG:-?}"
+            if [ -s deploy.log ] && grep -q '^SUMMARY| ' deploy.log; then
+              sed -n 's/^SUMMARY| /- /p' deploy.log
+            else
+              echo "- Pi'deki betiğe ulaşılamadı ya da çıktı yok; adımların loglarına bak."
             fi
-            docker compose -f docker-compose.prod.yml logs migrate --tail=30 || true
-
-            # Clean up old images
-            docker image prune -af || true
-
-            # Health check — API now waits for DB and Redis before uvicorn starts,
-            # so give it a bit more room.
-            echo "Waiting for API to be healthy..."
-            for i in $(seq 1 18); do
-              if curl -sf http://localhost:8001/api/v1/health > /dev/null 2>&1; then
-                echo "Health check passed!"
-                break
-              fi
-              if [ "$i" -eq 18 ]; then
-                echo "Health check failed after 180s"
-                docker inspect traffic_api --format 'api_cmd={{json .Config.Cmd}}' || true
-                docker inspect traffic_api --format 'api_networks={{json .NetworkSettings.Networks}}' || true
-                docker inspect traffic_timescaledb --format 'timescaledb_networks={{json .NetworkSettings.Networks}}' || true
-                docker inspect traffic_redis --format 'redis_networks={{json .NetworkSettings.Networks}}' || true
-                docker compose -f docker-compose.prod.yml logs timescaledb --tail=40 || true
-                docker compose -f docker-compose.prod.yml logs redis --tail=40 || true
-                docker compose -f docker-compose.prod.yml logs api --tail=50
-                exit 1
-              fi
-              echo "Attempt $i/18 — waiting 10s..."
-              sleep 10
-            done
-
-            docker compose -f docker-compose.prod.yml ps
-            docker compose -f docker-compose.prod.yml logs api --tail=20
-            WORKER_STATUS="$(docker inspect -f '{{.State.Status}}' traffic_worker 2>/dev/null || true)"
-            if [ "${WORKER_STATUS}" != "running" ]; then
-              echo "Worker is not running (status=${WORKER_STATUS:-unknown})"
-              docker inspect traffic_worker --format 'worker_cmd={{json .Config.Cmd}}' || true
-              docker inspect traffic_worker --format 'worker_networks={{json .NetworkSettings.Networks}}' || true
-              docker inspect traffic_redis --format 'redis_networks={{json .NetworkSettings.Networks}}' || true
-              docker compose -f docker-compose.prod.yml logs redis --tail=40 || true
-              docker compose -f docker-compose.prod.yml logs worker --tail=80 || true
-              exit 1
-            fi
-            docker compose -f docker-compose.prod.yml logs worker --tail=20
+          } >> "$GITHUB_STEP_SUMMARY"

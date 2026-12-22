@@ -639,10 +639,12 @@ tetiklenip champion/challenger kararını vermiş.
 
 ## Faz 7 — Operasyon sertleştirme
 
-- [ ] 7.1 **GHCR erişimi:** tercih edilen çözüm GHCR paketlerini public yapmak ve Pi'deki
+- [x] 7.1 *(Faz 7b: imajlarda sır yok, karar public; workflow'dan PAT login kaldırıldı, paket görünürlüğü ve secret
+      silme kullanıcıda)* **GHCR erişimi:** tercih edilen çözüm GHCR paketlerini public yapmak ve Pi'deki
       `docker login`'i kaldırmak (sır süresi derdi biter). Public olmayacaksa
       `SECRET_EXPIRY_GHCR_PAT` env'i ile Faz 1 alarmına bağla. Kararı rapora yaz.
-- [ ] 7.2 `timescale/timescaledb:latest-pg16` → Pi'de çalışan sürüme sabitle
+- [x] 7.2 *(Faz 7b: `2.29.1-pg16@sha256:252a…`, `redis:7.4.10-alpine@sha256:e772…`; prosedür ops.md "Sürüm sabitleme
+      ve yükseltme")* `timescale/timescaledb:latest-pg16` → Pi'de çalışan sürüme sabitle
       (`SELECT extversion FROM pg_extension WHERE extname='timescaledb'`); yükseltme prosedürünü
       `docs/ops.md`'ye yaz. `redis:7-alpine` de minör sürüme sabitlensin.
 - [x] 7.3 *(Faz 6a'da yapıldı: 512mb + volatile-lru + `redis_memory` warning; heartbeat / alarm / kesici
@@ -651,12 +653,14 @@ tetiklenip champion/challenger kararını vermiş.
       atılmasın); tüm cache anahtarlarının TTL'li olduğunu kontrol et.
 - [x] 7.4 *(Faz 7a)* Production açılış kontrolü: `APP_ENV=production` iken `ADMIN_PASSWORD` veya
       `ADMIN_JWT_SECRET` varsayılan değerdeyse `critical` alarm + admin login'i reddet.
-- [ ] 7.5 **Pi'ye erişim:** PPPoE IP değişince SSH deploy kırılır. Tailscale (GitHub Action'ı var)
+- [ ] 7.5 *(deploy kısmı: deploy zaten Tailscale üzerinden (`tailscale/github-action`); Faz 7b'de api/frontend portları
+      127.0.0.1'e bağlandı. Yayın yolunun belgelenmesi 7c'de, aşağıdaki nota bak)* **Pi'ye erişim:** PPPoE IP değişince SSH deploy kırılır. Tailscale (GitHub Action'ı var)
       veya Cloudflare Tunnel ile deploy'u sabit adrese taşı; alternatif DDNS. Sitenin yayın yolu
       (reverse proxy / tunnel / SSL yenilemesi) repoda yok — `docs/ops.md`'ye mevcut kurulumu ve
       yenileme mekanizmasını yaz; UptimeRobot SSL süresi takibi (Faz 1.4) bunu izler.
-- [ ] 7.6 *(kod kısmı — migrate'in DB-ileride toleransı — Faz 7a'da yapıldı; SHA etiketi, smoke test ve geri dönüş
-      Faz 7b'de)* **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
+- [x] 7.6 *(migrate'in DB-ileride toleransı Faz 7a'da; SHA etiketi, smoke test, otomatik geri dönüş, workflow_dispatch tag,
+      deploy:last + monitor `deploy_rollback` Faz 7b'de. Telegram yerine monitor alarmı (bildirim kanalı açılınca o
+      da gider). Kabul tatbikatı Pi'de kullanıcıda: PR #… açıklaması)* **Deploy güvenliği:** imajları commit SHA ile de etiketle; deploy sonrası smoke test
       (`/api/v1/health` 200 + `data_age_seconds < 600`, 5 dk bekleyerek); başarısızsa önceki SHA
       etiketine geri dön ve Telegram'a bildir.
       **Geri dönüşte DB koddan ileride olabilir:** önceki imaja dönülünce DB, kodun bilmediği
@@ -677,6 +681,16 @@ tetiklenip champion/challenger kararını vermiş.
 - [x] 7.12 *(Faz 7a)* `predictions` retention 180 gün (migration 0023); saklama süreleri tek tabloda `docs/ops.md`.
 - [x] 7.13 *(Faz 7a)* `model.py` "Parça günler" logu tek satır özet (sayı + aralık), ayrıntı DEBUG.
 - [x] 7.14 *(Faz 7a)* Dockerfile tabanı `python:3.11-slim-trixie` (Debian 13, pg_dump 17).
+- [x] 7.15 *(Faz 7b)* `docker-compose.prod.yml` api `127.0.0.1:8001:8000`, frontend `127.0.0.1:8002:80`: Docker yayınlanan
+      portları ufw'yi atlayarak açar, nginx zaten 127.0.0.1'e proxy ediyor.
+- [ ] 7.16 *(7c'ye not, kod yok)* 7.7 runbook'unda belgelenecek (2026-12-22'de Pi'den toplanan bilgi):
+      - **Yayın yolu:** cloudflared (token-file, yerel config ingress) → nginx yalnız 127.0.0.1:8080/8081 → proxy_pass
+        127.0.0.1:8001 (api), 127.0.0.1:8002 (frontend). Aynı nginx 3000 (ai.), 8010 (health.), 9000 (another.)
+        projelerini de taşıyor; finance. cloudflared'den doğrudan 8790'a. SSL Cloudflare'de (yenileme mekanizması 7c'de
+        doğrulanacak), UptimeRobot SSL takibi (Faz 1.4).
+      - **ufw:** açık, yalnız 22/tcp ← 100.94.70.29 (Tailscale). Docker yayınlanan portları ufw'yi atlar (7.15).
+      - **Pi'deki diğer projeler:** ai-scrape, project-watchdog aynı RAM'i paylaşıyor; ops.md "Bellek bütçesi (Pi)"
+        tablosuna onların sınırları/ölçümleri de girsin.
 
 **Kabul kriterleri:** deploy PAT olmadan (ya da süresi izlenerek) çalışıyor; sürümler sabit;
 açılış kontrolü testi; smoke test + geri dönüş bir kez denenmiş; runbook var.
@@ -5085,4 +5099,140 @@ Hız→sınıf eşlemesinin üst sınırı (gerçek hız ile): %92.6 sınıf do�
     yerine `enforce`.
   - Testler: enforce=false → sorun yok (APP_ENV ne olursa olsun); enforce=true + varsayılan/zayıf → 503 ve monitor
     critical (APP_ENV development iken); APP_ENV değeri sonucu değiştirmez (parametrik); env okuma.
+- `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).
+
+### Faz 7b — Deploy güvenliği (kod tarafı)
+
+- **Branch / PR:** `faz-7b-deploy` (main `41c7ce4`'ten) / PR_LINK. GitHub ayarları ve Pi adımları (paket
+  görünürlüğü, secret silme, geri dönüş tatbikatı) kullanıcıda, sırasıyla PR açıklamasında.
+
+- **Yapılanlar:**
+  - **7.1 GHCR: karar public.**
+    - Gerekçe: imajlarda sır yok, repo zaten public. Pi'deki PAT ile login ve süresinin takibi gereksizleşiyor.
+    - Workflow'dan `GHCR_PAT` / `GHCR_USERNAME` ile `docker login` kaldırıldı. Paketler public yapılmadan merge
+      edilirse deploy imaj çekme adımında durur, hiçbir şey değişmez.
+    - `.env.example` ve ops.md'deki `SECRET_EXPIRY_GHCR_PAT` örneği kaldırıldı.
+    - `.dockerignore` alt dizinlerdeki `.env*` dosyalarını da dışlıyor (`frontend/.env.local` yerel derlemede
+      imaja girmesin; CI temiz checkout'tan derlediği için bugün etkilenmiyordu).
+  - **7.2 sürüm sabitleme.**
+    - `timescale/timescaledb:2.29.1-pg16@sha256:252a443e…` ve `redis:7.4.10-alpine@sha256:e7723ff7…`.
+    - Yükseltme prosedürü: ops.md "Sürüm sabitleme ve yükseltme" (önce volume yedeği, tag + digest, `ALTER EXTENSION`,
+      geri dönüş sınırı).
+  - **Loopback portlar (7.15).** api `127.0.0.1:8001:8000`, frontend `127.0.0.1:8002:80`. ufw notu ops.md "Portlar ve
+    ufw"de.
+  - **7.6 deploy güvenliği.** Akış `deploy/deploy.sh`'a taşındı; workflow onu scp ile kopyalayıp ssh ile çağırır,
+    GitHub yokken Pi'de elle de çalışır.
+    - Compose imajları `${IMAGE_TAG:-latest}`; deploy `IMAGE_TAG=sha-<7>` ile çeker. `.deploy_state`
+      (`current` / `previous` / `at`) deploy dizininde.
+    - `docker compose down` ve `--force-recreate` kaldırıldı: `up -d --remove-orphans`. Normal deploy'da DB ve Redis
+      yeniden başlamaz.
+    - Trainer çalışıyorsa en çok 90 dk beklenir, sonra açık mesajla durulur.
+    - Smoke test `deploy/smoke_test.py` (stdlib, Pi'nin python3'ü; yoksa api imajıyla): 5 dk içinde health 200 +
+      `data_age_seconds` < 600, deploy öncesinde `segfc:meta` varsa meta 200. Ardından worker `running` olmalı.
+    - Başarısızsa `IMAGE_TAG=<önceki> up -d` ve yeniden smoke test; job kırmızı biter. Ne olduğu `SUMMARY|`
+      satırlarından job özetine yazılır.
+    - Redis `deploy:last` `{tag, sha, status, rollback, reason, at, trigger}` 90 gün TTL'li. Monitor
+      `deploy_rollback`: `rolled_back` → warning; `rollback_failed` / `failed` → critical. Sonraki başarılı deploy
+      kapatır.
+    - `workflow_dispatch` girdisi `tag`: derleme atlanır, o etikete deploy edilir (geri ya da ileri).
+    - Deploy job'u `concurrency: deploy-pi` (iki deploy üst üste binmez) ve `timeout-minutes: 130`.
+
+- **Plandan sapmalar ve nedenleri:**
+  1. **Smoke test'in veri yaşı koşulu deploy öncesine bağlı.** Deploy'dan önce health ya da veri tazeliği zaten
+     bozuksa (TKM kesintisi) o turda veri yaşı aranmaz, yalnız health 200 (+ meta). Yoksa TKM kesintisinde her deploy
+     (toplamayı düzelten bir deploy da) geri dönerdi, dönüşün smoke testi de aynı nedenle düşüp `rollback_failed`
+     verirdi. Özete "zaten bozuktu" satırı düşer.
+  2. **Trainer tespiti ada göre değil compose etiketiyle.** `com.docker.compose.project=traffic-prediction` +
+     `service=trainer`. `--filter name=trainer` Pi'deki başka projelerin adında "trainer" geçen konteynerlerini de
+     yakalardı. Gerçek `compose run` konteyneriyle denendi.
+  3. **Deploy adımında `appleboy/ssh-action` yerine düz `ssh`.** Betiğin çıktısı ve çıkış kodu runner'da kalır, job
+     özeti ondan yazılır. Host anahtarı `StrictHostKeyChecking=accept-new` (temiz runner'da ilk bağlantı; eski
+     action da host anahtarını doğrulamıyordu). scp adımı aynı action'la kaldı.
+  4. **İmaj temizliği daraltıldı.** Eskiden `docker image prune -af` Pi'deki tüm projelerin kullanılmayan
+     imajlarını siliyordu, bu yüzden önceki imaj geri dönüş anında yeniden indirilmek zorundaydı. Şimdi yalnız bu
+     projenin canlı + geri dönüş etiketi dışındaki etiketleri ve dangling imajlar siliniyor. İki sürüm büyük ölçüde
+     aynı katmanları paylaşır (taban + pip katmanı; fark `COPY . .`).
+  5. **Yerel `latest` = canlıdaki.** Deploy, yerel `latest` etiketini canlıdaki imaja taşır. Böylece etiketsiz compose
+     komutları (systemd trainer, elle `up`) geri dönüş sonrasında da canlı sürümü alır. GHCR'ın `latest`'i derlemeyle
+     ilerlemeye devam eder; Pi'de `compose pull` yapılmamalı (ops.md).
+  6. **İlk etiketli deploy için `predeploy`.** `.deploy_state` yokken çalışan imajlar `predeploy` olarak etiketlenir;
+     ilk deploy da geri dönebilir.
+  7. **"Model varsa"** Redis'te `segfc:meta` olup olmamasıyla ölçülüyor: API'nin meta'yı sunup sunamadığına doğrudan
+     bakar, segment tahmini kapalıyken yanlış düşmez.
+  8. **Telegram yerine monitor alarmı.** Deploy doğrudan bildirim atmıyor. `deploy_rollback` AlertManager'dan geçer,
+     bildirim kanalı açılınca Telegram'a da gider.
+
+- **Yeni env değişkenleri:** yok. `IMAGE_TAG` compose değişkeni, `deploy.sh` verir (boşsa `latest`).
+- **Migration'lar:** yok.
+
+- **Test çıktısı:**
+  - `pytest tests/unit`: 625 passed (`LC_ALL=C` ve `LANG=C.UTF-8`).
+  - `pytest tests/integration -m integration`: 40 passed.
+  - ruff (F, E9, B) temiz.
+  - actionlint 1.7.12 (Docker imajı; `run:` blokları shellcheck 0.11.0 ile) `deploy.yml`'de temiz.
+  - shellcheck `deploy/deploy.sh` temiz.
+  - Yeni testler:
+    - `test_deploy_script.py`, sahte docker + python3 ile senaryolar: başarı, smoke / up / worker hatasında geri
+      dönüş, geri dönüş de başarısız, ilk deploy `predeploy`, hedef yok, çekme hatası, trainer bekleme, aynı etiketi
+      yeniden deploy, veri yaşı gevşetme + meta, bozuk argümanlar.
+    - `test_deploy_smoke.py` gerçek yerel HTTP sunucusuna karşı.
+    - `test_compose_prod.py`: digest, etiket, loopback, workflow sözleşmeleri.
+    - `deploy_rollback` kontrolü ve monitor durumu.
+  - `test_deploy_*` ve `test_compose_prod` macOS bash 3.2'de ve Linux bash 5.2'de (trixie imajı, flock var) 31/31
+    geçti.
+
+- **Kabul kriterleri kanıtı:**
+  - **İmajlarda sır yok (7.1).** Yayınlanan imajlar çekilemedi (yerel gh token'ında `read:packages` yok); bunun
+    yerine `origin/main`'in (`41c7ce4`) `git archive` kopyasından CI ile aynı bağlamla derlenip tarandı:
+    - **api:** `/app`, `/root`, `/home`, `/opt` altında `.env*`, `*.pem`, `*.key`, `id_rsa*`, `rclone.conf`,
+      `.netrc`, `.git` yok. Özel anahtar, GitHub / AWS / Slack / OpenAI token, Telegram bot token'ı, B2 anahtarı,
+      JWT, healthchecks ping URL'si desenlerinde eşleşme yok. Ortamda yalnız Python taban imajının değişkenleri
+      (`GPG_KEY` Python sürüm imzalama anahtarının açık parmak izi). `docker history`'de ARG/sır yok.
+    - **frontend:** son katman yalnız `dist` (index.html, bir JS, bir CSS, svg'ler; source map yok) +
+      `nginx.conf` + nginx tabanı. Derleme argümanlarına konan işaretli değerler yalnız JS paketinde; imaj
+      ortamında ve geçmişinde VITE değişkeni yok.
+    - **Repo:** public; api imajının içeriği zaten git'te açık.
+  - **Digest'ler (7.2):** `docker buildx imagetools inspect` ile `2.29.1-pg16` → `sha256:252a443e…`,
+    `7.4.10-alpine` → `sha256:e7723ff7…`; ikisi de Pi'den gelen RepoDigest'le aynı. Aynı gün `latest-pg16` artık
+    `sha256:753531ae…`'yi gösteriyordu: sabitlemeseydik bir sonraki DB yeniden oluşturmada Pi sessizce yeni bir
+    TimescaleDB alacaktı. Sabitlenen imaj 2.13.0 → 2.29.1 arasında 51 eklenti `.so`'su taşıyor, PostgreSQL 16.14
+    (yükseltme prosedüründeki varsayım).
+  - **Uçtan uca deploy (yerel, Docker-in-Docker).** Gerçek prod compose ve `deploy.sh`, ayrı bir daemon'da
+    (geliştirme konteynerlerine dokunmamak için). İmajlar `origin/main`'den; `sha-bbbbbbb` = api `main.py`'si
+    silinmiş bozuk imaj; `sha-ccccccc` = bu dalın monitor kodu eklenmiş imaj:
+
+    | Adım | Sonuç |
+    |---|---|
+    | Etiketsiz `up` (eski düzen) → `deploy.sh sha-aaaaaaa` | ok; çalışan imajlar `predeploy`, state `current=sha-aaaaaaa previous=predeploy`, `deploy:last` ok (TTL 7776000). TimescaleDB/Redis yeniden başlamadı, yalnız migrate/api/worker/frontend yeniden oluştu |
+    | `deploy.sh sha-bbbbbbb` | smoke 90 sn'de "health bağlantı yok" → `sha-aaaaaaa`'ya dönüş, smoke "health 200, data_age 47 sn"; çıkış 1, `deploy:last` `rolled_back`, yerel latest = sha-aaaaaaa |
+    | `deploy.sh sha-ccccccc` → yine `sha-bbbbbbb` | ok; sonra `sha-ccccccc`'ye dönüş. Sonraki monitor turu: `ALARM [warning] deploy_rollback: Son deploy geri döndürüldü — sha-bbbbbbb: smoke test geçmedi; sha-ccccccc etiketine dönüldü` |
+    | Tatbikat: `sha-aaaaaaa` (önceki) → `sha-ccccccc` (en son), `workflow_dispatch` | ikisi de ok, state `current=sha-ccccccc previous=sha-aaaaaaa`; monitor: `ALARM düzeldi deploy_rollback` |
+    | Trainer `compose run` ile açıkken `TRAINER_WAIT_MINUTES=0` | "trainer 0 dk sonra hâlâ çalışıyor; deploy yapılmadı" |
+    | Trainer açıkken `up -d --remove-orphans` | trainer konteyneri çalışmaya devam etti |
+
+    Bu denemede imajlar arasında şema farkı yoktu; DB-ileride migrate toleransı Faz 7a'da dev DB'de
+    (`alembic_version=0099` → uyarı + exit 0) denendi.
+
+- **Canlıya alırken yapılacak tek seferlik işler** (sırası PR açıklamasında, komutlarla):
+  1. **Merge'den önce:** `traffic-api` ve `traffic-frontend` paketlerini public yap, anonim çekmeyi doğrula. Pi'de
+     `docker logout ghcr.io` (kalan PAT kimliği, PAT silinince anonim çekmeyi bozar).
+  2. **Merge:** ilk deploy `predeploy`'u etiketler. TimescaleDB ve Redis konteynerleri bir kez yeniden oluşur (imaj
+     satırı değişti, imaj aynı); DB'nin kapanış payı 2 dk.
+  3. **Deploy sonrası kontroller:** `.deploy_state`, `deploy:last`, portların 127.0.0.1'de olması, 8001/8002'ye
+     dışarıdan erişilememesi, eklenti/Redis sürümü.
+  4. **`GHCR_PAT` ve `GHCR_USERNAME` secret'larını sil, PAT'i iptal et.** Pi `.env`'inde
+     `SECRET_EXPIRY_GHCR_PAT` varsa sil.
+  5. **Geri dönüş tatbikatı (kabul kriteri):** `workflow_dispatch` ile `.deploy_state`'teki `previous` etikete dön,
+     smoke testi geçsin, sonra en son etikete ileri git.
+
+- **Açık kalan riskler:**
+  - **Smoke testi sırasında başlayan TKM kesintisi.** Deploy öncesi taze, 5 dk'lık pencerede bayatlarsa deploy geri
+    döner, dönüşün smoke testi de düşer → `rollback_failed` critical (site önceki sürümde çalışıyor olabilir).
+    Özetteki `SMOKE FAIL … data_age_seconds …` satırı ayırt ettirir. Olasılık düşük.
+  - **İlk deploy'da DB yeniden başlar** (madde 2). Sonraki deploy'larda başlamaz.
+  - **Host anahtarı TOFU** (eskisiyle aynı güvenlik düzeyi). İstenirse `RPI_HOST_KEY` ile sabitlenebilir; 7c'de
+    değerlendirilir.
+  - **Elle çalıştırılan `deploy.sh`** Pi'deki son kopyalanan sürümdür (her deploy yeniler).
+  - **Geri dönüş şemayı geri almaz** (tasarım gereği). Eski kod yeni şemayla çalışır, çünkü migration'lar yalnız
+    ekleme yapar.
 - `/pr-review` çalıştırılmadı (kişisel repo; Teamfluencer kuralı geçerli değil).

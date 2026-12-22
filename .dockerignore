@@ -1,6 +1,10 @@
 .env
 .env.*
 *.env
+# alt dizinler de (frontend/.env.local yerel derlemede imaja girmesin; CI temiz checkout'tan derler)
+**/.env
+**/.env.*
+**/*.env
 __pycache__/
 **/__pycache__/
 *.pyc

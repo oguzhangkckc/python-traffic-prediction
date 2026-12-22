@@ -38,6 +38,7 @@ from src.services.monitor_checks import (
     check_data_freshness,
     check_disk,
     check_disk_forecast,
+    check_last_deploy,
     check_download_remote,
     check_job_heartbeat,
     check_predictions,
@@ -68,6 +69,8 @@ B2_ACCESS_INTERVAL = timedelta(hours=6)
 B2_ACCESS_TIMEOUT_SECONDS = 30
 # TTL'siz: volatile-lru TTL'siz anahtarı atmaz. TTL'li olsaydı tahliye tam bu anahtarı silip artışı gizleyebilirdi.
 EVICTED_KEY = "monitor:redis_evicted_keys"
+# deploy/deploy.sh yazar (90 gün TTL): tag, sha, status (ok | rolled_back | rollback_failed | failed), rollback, reason, at
+DEPLOY_LAST_KEY = "deploy:last"
 
 ISTANBUL = ZoneInfo("Europe/Istanbul")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -622,6 +625,12 @@ async def run_checks(
         }
         status["unmapped_locations"] = [code for code, mapped, _ in rows if not mapped]
 
+    async def last_deploy() -> None:
+        raw = await redis.get(DEPLOY_LAST_KEY)
+        record = json.loads(raw) if raw else None
+        results.append(check_last_deploy(record))
+        status["deploy"] = record
+
     async def secrets() -> None:
         results.extend(check_secret_expiry(secret_env(), now.date()))
 
@@ -652,6 +661,7 @@ async def run_checks(
     await guarded("secrets", secrets)
     await guarded("calendar", calendar)
     await guarded("admin_credentials", admin_creds)
+    await guarded("deploy", last_deploy)
     return results, status
 
 
