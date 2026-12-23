@@ -81,10 +81,11 @@ bildirimini de açık tut.
 ### 4. Sır son kullanma tarihleri
 Süreli her sır için Pi'deki `.env`'e bir satır ekle (değer sır değil, yalnızca tarih):
 ```
-SECRET_EXPIRY_GHCR_PAT=2027-03-01
 SECRET_EXPIRY_B2_KEY=2027-06-30
+SECRET_EXPIRY_CARTO_API_KEY=2027-01-15
 ```
-30 gün kala `warning`, 7 gün kala `critical`. Sırrı yenileyince tarihi güncelle.
+30 gün kala `warning`, 7 gün kala `critical`. Sırrı yenileyince tarihi güncelle. GHCR paketleri public olduğundan
+(Faz 7.1) deploy PAT kullanmaz; `.env`'de `SECRET_EXPIRY_GHCR_PAT` kaldıysa sil.
 
 ### 5. Admin kimlik bilgileri
 
@@ -160,6 +161,7 @@ docker exec traffic_api python -c "from config.settings import get_settings as g
 | `disk_forecast` | warning | "Disk dolma tahmini": günlük disk örneklerinin (son 14 gün, en az 4 gün; `monitor:disk_daily:<gün>`, 15 gün TTL) doğrusal eğilimi 14 gün içinde %90'a ulaşıyor. Mesaj günlük artışı, tahmini tarihi ve veritabanının günlük büyümesini yazar. Disk zaten %90'daysa `disk` critical verdiği için susar. Örnekler `monitor:status` → `disk_daily`. Büyüyen tabloya bak: aşağıdaki "Saklama süreleri", `archive_chunks` |
 | `worker_memory` | warning (%70) / critical (%85) | Worker konteynerinin cgroup belleği (`memory.current` − `inactive_file`, `docker stats` ile aynı tanım) / `memory.max`. Page cache'in geri kazanılabilir kısmı sayılmaz, yoksa parquet yazan worker sınırı yalancı doldururdu. Sınırda konteyner OOM ile ölür (önce retrain alt süreci). Yerel gün başına tepe değer `monitor:worker_mem_peak:<gün>` (8 gün TTL; 5 dk'lık örneklerin en büyüğü), son 7 gün `monitor:status` → `worker_memory.peaks_mb`. Aşağıdaki "Bellek bütçesi (Pi)" |
 | `archive_download_remote` | warning | `ARCHIVE_DOWNLOAD_REMOTE` boş (indirme `ARCHIVE_B2_REMOTE`'a düşer) ya da native `b2` tipinde bir remote'a işaret ediyor. Tip, B2 erişim kontrolüyle 6 saatte bir `rclone listremotes --long` ile okunur. Native b2 tek dosyayı f00X.backblazeb2.com'dan okur, o da BTK engelli: backfill, restore drill ve erişim kontrolü indiremez. Aşağıdaki "B2 indirme yolu" |
+| `deploy_rollback` | warning / critical | "Son deploy geri döndürüldü": `deploy/deploy.sh` yeni etiketin smoke testi geçmediği için önceki etikete döndü (warning; site önceki sürümde). Geri dönüş de geçmediyse ya da dönülecek etiket yoksa critical. Kayıt Redis `deploy:last`; sonraki başarılı deploy kapatır. Aşağıdaki "Deploy ve geri dönüş" |
 | `admin_credentials` | critical | "Admin kimlik bilgileri güvensiz; admin girişi kapalı": production'da `ADMIN_PASSWORD` / `ADMIN_JWT_SECRET` boş, varsayılan ya da zayıf. Admin girişi 503 döner, site etkilenmez. Yukarıdaki "Admin kimlik bilgileri" |
 | `predictions_stale` | warning | Lokasyon tahminleri 2 saattir üretilmiyor |
 | `predictions_degraded` | warning | Eşlemesi olan lokasyonlarda son gerçek ölçüm `PREDICTION_MAX_DATA_AGE_HOURS`'tan (3 sa) eski; tahminler degraded üretiliyor. Mesaj etkilenen lokasyonları listeler (lokasyon başına ayrı alarm yok). Aşağıdaki "Canlı lokasyon verisi" bölümü |
@@ -1147,7 +1149,7 @@ yok). `src.scripts.migrate` bunu tanır (Faz 7.6):
 - **İleri dönüş:** ileri sürüme dönülünce migrate normal çalışır.
 - **Kontrol:** `docker logs traffic_migrate | grep -i ileride`.
 
-Önceki SHA etiketine geri dönüş, deploy sonrası smoke test ve Telegram bildirimi Faz 7b'de.
+İmaj etiketine geri dönüş ve smoke test: "Deploy ve geri dönüş".
 
 ### Taban imaj (Debian sürümü)
 
@@ -1160,3 +1162,153 @@ geçince `postgresql-client` (tablo yedeğindeki `pg_dump`) majörü ve sistem k
 2. Yerelde derle, `pg_dump --version` ve `pytest tests/unit` (konteyner içinde) çalıştır.
 3. Tablo yedeği tatbikatı yap: `python -m src.scripts.archive.metadata_backup restore --date … --dry-run`.
 4. PR'da belirt.
+
+## Deploy ve geri dönüş
+
+`main`'e her push: GitHub Actions arm64 imajları derler, GHCR'a `latest` ve `sha-<7 karakter>` etiketiyle iter,
+Tailscale üzerinden Pi'ye `docker-compose.prod.yml`, `docker/init.sql`, `deploy/deploy.sh` ve
+`deploy/smoke_test.py`'yi kopyalar ve `deploy/deploy.sh sha-<kısa sha>`'yı çalıştırır. Betiğin adımları:
+
+1. **Trainer beklenir.** Aylık segment trainer'ı çalışıyorsa (compose etiketi `service=trainer`) en çok 90 dk
+   beklenir. Hâlâ sürüyorsa deploy hiçbir şeyi değiştirmeden durur. Trainer bitince job'u yeniden çalıştır.
+2. **İmajlar çekilir.** Etiket yoksa ya da GHCR'a erişilemiyorsa deploy burada durur, hiçbir şey değişmez.
+3. **Geri dönüş hedefi belirlenir.** `.deploy_state`'teki `current` kullanılır. İlk etiketli deploy'da dosya yoktur;
+   o anda çalışan imajlar `predeploy` olarak etiketlenir.
+4. **Kaldırılır:** `IMAGE_TAG=<etiket> docker compose up -d --remove-orphans`. `down` yok: DB ve Redis yeniden
+   başlamaz, çalışan bir trainer'a dokunulmaz (`run` ile açılan konteyner orphan sayılmaz). migrate her deploy'da
+   koşar.
+5. **Smoke test** (`deploy/smoke_test.py`, 5 dk). Geçme koşulu: `/api/v1/health` 200 ve `data_age_seconds` < 600.
+   Deploy öncesinde Redis'te `segfc:meta` varsa `/api/v1/segments/forecast/meta` de 200 dönmeli. Ardından worker
+   `running` olmalı. Deploy'dan önce de health ya da veri tazeliği bozuksa (TKM kesintisi gibi) veri yaşı bu deploy'u
+   ölçmez; o turda yalnız health 200 (+ meta) aranır ve özete yazılır.
+6. **Sonuç:**
+   - **Başarılı:** `.deploy_state` ilerler (`current` = yeni, `previous` = eski). Yerel `latest` etiketi yeni imaja
+     taşınır, `deploy:last` `ok` olur. Yalnız canlıdaki etiket ile geri dönüş hedefinin imajları tutulur.
+   - **Başarısız:** önceki etikete dönülür (`IMAGE_TAG=<önceki> up -d`) ve smoke test yeniden koşar. `deploy:last`
+     `rolled_back` (ya da `rollback_failed` / `failed`) olur, job kırmızı biter, ne olduğu job özetine yazılır.
+     Monitor `deploy_rollback` alarmı verir. DB yeni migration'da kalsa da eski imajın migrate'i uyarıyla geçer
+     ("Geri dönüş ve şema").
+
+**Yerel `latest`, GHCR'ın `latest`'i değildir.** Compose imajları `${IMAGE_TAG:-latest}` ile adlandırır. Etiketsiz
+komutlar (systemd trainer, elle `docker compose up -d`) yerel `latest`'i alır; deploy onu her seferinde canlıdaki
+etikete eşitler. Pi'de `docker compose pull` çalıştırma: yerel `latest`'i GHCR'ın en son derlemesiyle ezer ve
+sonraki elle `up` o sürümü kaldırır.
+
+**Durum dosyası ve son kayıt:**
+```bash
+cd /home/www/traffic-prediction
+cat .deploy_state                      # current=sha-…  previous=sha-…  at=…
+docker exec traffic_redis redis-cli --raw GET deploy:last   # {"tag","sha","status","rollback","reason","at","trigger"}
+docker images ghcr.io/oguzhangkckc/python-traffic-prediction/traffic-api --format '{{.Tag}} {{.CreatedSince}}'
+```
+
+### Workflow kırmızı ama Pi'de deploy sürmüş olabilir
+
+`deploy.sh` SSH bağlantısı koparsa (Tailscale kesintisi) ölmez: SIGHUP ve SIGPIPE yok sayılır, çıktı
+`.deploy.log`'a da yazılır. Bağlantı kopunca GitHub job'u hata verir, Pi'deki betik ise smoke test, geri dönüş ve
+durum yazımı dahil sonuna kadar çalışır. Sonucu job değil Pi söyler:
+```bash
+cd /home/www/traffic-prediction
+cat .deploy_state                                            # canlıdaki etiket (current) ve geri dönüş hedefi
+docker exec traffic_redis redis-cli --raw GET deploy:last    # status: ok | rolled_back | rollback_failed | failed
+grep '^SUMMARY|' .deploy.log; tail -40 .deploy.log           # son deploy'un tam çıktısı (her deploy'da yenilenir)
+pgrep -af deploy/deploy.sh                                   # hâlâ sürüyorsa (trainer beklemesi ya da smoke) bekle
+```
+`deploy:last`'in `at`'i job'un başlangıcından eskiyse betik o tura hiç başlamamış demektir; workflow'u yeniden
+çalıştır.
+
+### Belirli bir etikete elle dönmek ya da ilerlemek
+
+GitHub → Actions → **Deploy to Server** → **Run workflow** → `main`, **tag** alanına etiketi yaz (ör.
+`sha-1a2b3c4`). Derleme atlanır, yalnız deploy adımları o etiketle koşar; smoke test ve geri dönüş aynıdır. CLI ile:
+```bash
+gh workflow run deploy.yml --ref main -f tag=sha-1a2b3c4
+gh run watch "$(gh run list --workflow deploy.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+```
+Etiketler: `.deploy_state`, GitHub'daki paket sayfası (Packages → traffic-api) ya da commit listesi
+(`sha-` + commit'in ilk 7 karakteri). Elle dönülen eski etiket canlıda kaldıkça bir sonraki `main` push'u yine en
+son derlemeyi deploy eder.
+
+**GitHub'a erişilemiyorsa** Pi'de aynı betik:
+```bash
+cd /home/www/traffic-prediction
+bash deploy/deploy.sh sha-1a2b3c4          # ya da ilk etiketli deploy öncesindeki imajlar için: predeploy
+```
+
+### Ağ değişikliği
+
+Compose ağının alt ağı / sabit IP'leri / MTU'su değişirse `up -d` var olan ağı yeniden kuramaz (eskiden her deploy
+`down` yapıyordu). Böyle bir değişiklikten sonra bakım penceresinde bir kez:
+`docker compose -f docker-compose.prod.yml down && IMAGE_TAG=$(sed -n 's/^current=//p' .deploy_state) docker compose -f docker-compose.prod.yml up -d`.
+`down` volume'leri silmez. Trainer çalışıyorsa önce bitmesini bekle.
+
+### GHCR (public paketler)
+
+`traffic-api` ve `traffic-frontend` paketleri public (Faz 7.1). Pi'de `docker login` yok, PAT süresi derdi yok.
+Paketler private'a dönerse deploy imaj çekme adımında durur, hiçbir şey değişmez. Pi'de saklı eski bir GHCR kimliği
+(`docker login` kalıntısı) PAT silinince anonim çekmeyi de bozar: `docker logout ghcr.io`,
+`grep -c ghcr.io ~/.docker/config.json` 0 olmalı. İmajlarda sır yok: api imajı
+repo içeriğinden derlenir (`.dockerignore` tüm `.env*` dosyalarını dışarıda tutar, repo zaten public). Frontend
+imajında yalnız `VITE_API_URL` ve `VITE_CARTO_API_KEY` var, ikisi de sitenin JS'inde zaten açık.
+
+### Portlar ve ufw
+
+api `127.0.0.1:8001`, frontend `127.0.0.1:8002` (nginx yalnız 127.0.0.1'e proxy eder). Docker yayınlanan portları
+kendi iptables kurallarıyla açar ve **ufw'yi atlar**: `ufw` yalnız 22/tcp'ye izin verse de `8001:8000` biçimindeki
+bir yayın tüm arayüzlerde dışarıya açık olurdu. Yeni bir port yayınlanacaksa hep `127.0.0.1:` önekiyle yaz.
+Kontrol: `sudo ss -ltnp | grep -E ':800[12] '`, iki satırda da `127.0.0.1` görünmeli.
+
+## Sürüm sabitleme ve yükseltme (TimescaleDB, Redis)
+
+`docker-compose.prod.yml` iki imajı tag + digest ile sabitler (Faz 7.2):
+- `timescale/timescaledb:2.29.1-pg16@sha256:252a443e…`: PostgreSQL 16.14, Alpine.
+- `redis:7.4.10-alpine@sha256:e7723ff7…`.
+
+Digest varken Docker tag'e bakmaz; tag okunabilirlik içindir. Normal bir deploy bu iki konteyneri yeniden
+başlatmaz. Yalnız compose'daki satırları değişirse yeniden oluşturulurlar.
+
+**Yeni digest'i bulmak** (Mac'te ya da Pi'de):
+```bash
+docker buildx imagetools inspect timescale/timescaledb:2.30.0-pg16 | sed -n 3p    # Digest: sha256:…
+docker buildx imagetools inspect redis:7.4.11-alpine | sed -n 3p
+```
+
+### TimescaleDB yükseltmesi
+
+PostgreSQL majörü (`-pg16`) bu prosedürle değişmez; majör yükseltme `pg_upgrade` / dump-restore ister, ayrı iş.
+1. **Yedek.** Haftalık tablo yedeğinin güncel olduğuna bak ("Tablo yedeği"). Asıl geri dönüş yolu volume'ün fiziksel
+   kopyasıdır: DB'yi durdurup kopyalar, kesinti birkaç dakikadır. Önce yer olup olmadığına bak:
+   ```bash
+   cd /home/www/traffic-prediction
+   docker system df -v | grep timescaledb_data; df -h /
+   docker compose -f docker-compose.prod.yml stop worker api timescaledb
+   docker run --rm -v traffic-prediction_timescaledb_data:/v:ro -v "$HOME:/b" alpine \
+     tar czf /b/timescaledb_data_$(date +%F).tgz -C /v .
+   docker compose -f docker-compose.prod.yml start timescaledb api worker
+   ```
+2. **Sürüm değişikliği.** `docker-compose.prod.yml`'de tag + digest'i değiştir, PR ile `main`'e al. Deploy yalnız
+   `timescaledb`'yi yeniden oluşturur. İmaj önceki eklenti sürümlerinin `.so` dosyalarını da taşır; DB eski eklenti
+   sürümüyle açılır.
+3. **Eklentiyi güncelle.** Komut yeni bir oturumda ilk komut olmalı (`-X`: `.psqlrc` okunmaz):
+   ```bash
+   docker exec -i traffic_timescaledb sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+   ALTER EXTENSION timescaledb UPDATE;
+   SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';
+   SQL
+   docker compose -f docker-compose.prod.yml restart worker api
+   ```
+   Sonra `deploy` sonrası kontroller: health, `timescaledb_information.jobs` (retention / compression job'ları), bir
+   saat sonra arşiv turu.
+4. **Geri dönüş:**
+   - **`ALTER EXTENSION`'dan önce:** compose'daki eski tag + digest'e dönmek yeter.
+   - **Sonra:** eski imaj yeni eklenti sürümünü yükleyemez, eklenti downgrade'i desteklenmez. Ya ileri düzeltilir ya
+     da 1. adımdaki volume kopyası eski tag + digest ile geri yüklenir (`stop timescaledb`, volume'ü boşalt,
+     `tar xzf`, `start`).
+
+### Redis yükseltmesi
+
+Aynı majör/minör içinde (7.4.x) AOF/RDB biçimi aynıdır.
+1. Tag + digest'i değiştir, PR ile al. Deploy yalnız `redis`'i yeniden başlatır. AOF açık (`--appendonly yes`):
+   ARQ kuyruğu ve TTL'siz anahtarlar korunur. Birkaç saniyelik kesintide api önbelleksiz, worker yeniden bağlanır.
+2. Geri dönüş: eski tag + digest. Minör ya da majör atlamada (7.4 → 8.x) yeni RDB biçimini eski sürüm okuyamaz;
+   önce `docker exec traffic_redis redis-cli BGSAVE` ile `/data` kopyası al.

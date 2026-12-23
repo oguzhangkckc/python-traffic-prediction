@@ -15,7 +15,9 @@ services:
 
   # ─── TimescaleDB ─────────────────────────────────────────────────────────────
   timescaledb:
-    image: timescale/timescaledb:latest-pg16
+    # Sürüm + digest sabit (Faz 7.2): latest-pg16 sessizce yeni TimescaleDB getirirdi. Yükseltme docs/ops.md
+    # "Sürüm sabitleme ve yükseltme" (önce yedek, sonra tag + digest, ardından ALTER EXTENSION)
+    image: timescale/timescaledb:2.29.1-pg16@sha256:252a443e2936039b83dd8da1373d01e59e932d1054fa6adf1bc061f1d56ae60a
     container_name: traffic_timescaledb
     logging: *default-logging
     restart: unless-stopped
@@ -68,7 +70,7 @@ services:
 
   # ─── Redis ───────────────────────────────────────────────────────────────────
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.10-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
     container_name: traffic_redis
     logging: *default-logging
     restart: unless-stopped
@@ -94,7 +96,9 @@ services:
   # çalıştığı için (DB reset/yeni sunucu = eksik tablo), her deploy'da burada
   # `upgrade head` koşulur. Migration'lar idempotent — eksik olan neyse o uygulanır.
   migrate:
-    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
+    # IMAGE_TAG: deploy/deploy.sh sha-<kısa sha> verir. Etiketsiz komutlar (systemd trainer, elle up) yerel latest'i
+    # alır; deploy onu canlıdaki etikete eşitler, GHCR'ın latest'i değildir (docs/ops.md "Deploy ve geri dönüş")
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:${IMAGE_TAG:-latest}
     container_name: traffic_migrate
     logging: *default-logging
     restart: "no"
@@ -114,7 +118,7 @@ services:
 
   # ─── FastAPI ─────────────────────────────────────────────────────────────────
   api:
-    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:${IMAGE_TAG:-latest}
     container_name: traffic_api
     logging: *default-logging
     restart: unless-stopped
@@ -123,8 +127,9 @@ services:
       - /bin/sh
       - -c
       - python -m src.scripts.wait_for_service postgres "$$DB_HOST" "$$DB_PORT" && python -m src.scripts.wait_for_service redis "$$REDIS_HOST" "$$REDIS_PORT" && exec uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    # Yalnız loopback: nginx 127.0.0.1'e proxy eder. Docker yayınlanan portu ufw'yi atlayarak açar (docs/ops.md)
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     env_file: .env
     environment:
       # Docker embedded DNS Pi üzerinde zaman zaman geç cevap verdiği için
@@ -153,7 +158,7 @@ services:
 
   # ─── ARQ Worker ──────────────────────────────────────────────────────────────
   worker:
-    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:${IMAGE_TAG:-latest}
     container_name: traffic_worker
     logging: *default-logging
     restart: unless-stopped
@@ -205,7 +210,7 @@ services:
   # Pi'de swap yok: süreç MemAvailable < SEGFC_TRAINER_MIN_MEM_GIB ise atlar; OOM'da önce o ölür. Geometri her turun
   # başında DB'den alınır; alınamaz ve dosya da yoksa tur atlanır.
   trainer:
-    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:latest
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-api:${IMAGE_TAG:-latest}
     profiles: [train]
     logging: *default-logging
     restart: "no"
@@ -245,13 +250,13 @@ services:
 
   # ─── Frontend ────────────────────────────────────────────────────────────────
   frontend:
-    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-frontend:latest
+    image: ghcr.io/${GITHUB_REPOSITORY}/traffic-frontend:${IMAGE_TAG:-latest}
     container_name: traffic_frontend
     logging: *default-logging
     restart: unless-stopped
     mem_limit: 128m
     ports:
-      - "8002:80"
+      - "127.0.0.1:8002:80"
     depends_on:
       - api
 

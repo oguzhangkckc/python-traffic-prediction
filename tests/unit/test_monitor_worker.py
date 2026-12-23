@@ -710,3 +710,29 @@ def test_cgroup_memory_reads_v2_and_v1(tmp_path):
     (v1 / "memory" / "memory.stat").write_text("total_inactive_file 250\n")
     assert monitor_worker.cgroup_memory(v1) == (750, None)
     assert monitor_worker.cgroup_memory(tmp_path / "yok") == (None, None)
+
+
+async def test_rolled_back_deploy_warns_until_next_successful_deploy(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    record = {"tag": "sha-2222222", "sha": "2222222", "status": "rolled_back", "rollback": "sha-1111111",
+              "reason": "smoke", "at": "2026-12-22T09:00:00Z", "trigger": "push"}
+    fake_redis.data[monitor_worker.DEPLOY_LAST_KEY] = json.dumps(record)
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["deploy"] == record
+    assert "deploy_rollback" in status["open_alert_keys"]
+    assert any("Son deploy geri döndürüldü" in m and "sha-1111111" in m for m in notifier.sent)
+
+    record.update(status="ok", rollback=None, reason=None, tag="sha-3333333")
+    fake_redis.data[monitor_worker.DEPLOY_LAST_KEY] = json.dumps(record)
+    await _run(fake_redis, notifier, now=NOW + timedelta(minutes=5))
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert "deploy_rollback" not in status["open_alert_keys"]
+
+
+async def test_no_deploy_record_is_quiet(world, fake_redis, notifier):
+    await _healthy_redis(fake_redis)
+    await _run(fake_redis, notifier)
+    status = json.loads(fake_redis.data[monitor_worker.STATUS_KEY])
+    assert status["deploy"] is None
+    assert "deploy_rollback" not in status["open_alert_keys"]

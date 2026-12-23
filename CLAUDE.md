@@ -123,7 +123,8 @@ src/
                            #   erişim kontrolüyle 6 sa'te bir), worker_memory (cgroup memory.current − inactive_file /
                            #   memory.max, %70/%85; yerel gün tepesi monitor:worker_mem_peak:<gün> 8 gün TTL),
                            #   disk_forecast (günlük monitor:disk_daily:<gün> 15 gün TTL, ≥ 4 gün doğrusal eğilim
-                           #   14 günde %90 → warning)
+                           #   14 günde %90 → warning), Faz 7b: deploy_rollback (deploy:last rolled_back → warning,
+                           #   rollback_failed / failed → critical; sonraki başarılı deploy kapatır)
     admin_credentials.py   # Faz 7.4: ADMIN_CREDENTIALS_ENFORCE=true (prod compose api+worker; APP_ENV'den ayrı) iken
                            #   ADMIN_PASSWORD (< 12 kr) / ADMIN_JWT_SECRET (< 32 bayt) boş,
                            #   bilinen varsayılan ya da zayıfsa admin login + token doğrulaması 503 (site etkilenmez);
@@ -192,6 +193,12 @@ src/
 config/settings.py  # Pydantic Settings (DB, Redis, Weather, Prediction, App, TkmApi, Archive,
                     #                    SegmentForecast, Retrain)
 docker/docker-compose.dev.yml  # TimescaleDB (port 5433) + Redis (6379) + pgAdmin
+docker-compose.prod.yml        # Pi: TimescaleDB 2.29.1-pg16 + Redis 7.4.10 tag+digest sabit; kendi imajları
+                               #   ${IMAGE_TAG:-latest}; api/frontend portları yalnız 127.0.0.1 (Docker ufw'yi atlar)
+deploy/deploy.sh               # Pi'de deploy (Faz 7b): trainer bekle (≤ 90 dk) → sha etiketini çek → up -d
+                               #   --remove-orphans (down yok) → smoke → .deploy_state ilerlet ya da önceki etikete dön;
+                               #   yerel latest = canlıdaki; Redis deploy:last (90 gün) → monitor deploy_rollback
+deploy/smoke_test.py           # stdlib: health 200 + data_age < 600 (+ segfc:meta varsa meta 200), 5 dk
 docker/init.sql     # DB schema with hypertables
 migrations/         # Alembic migrations (0001→0023; 0023 predictions retention 180 gün)
 docs/PLAN_OTONOM_CALISMA.md  # Otonom çalışma planı (fazlar + Faz Raporları)
@@ -245,6 +252,9 @@ MODELS_DIR=./models_retrained python -m src.scripts.train_model --location FSM_A
 # Haftalık yeniden eğitimin elle hali (önce dry-run: DB'ye ve model dizinine yazmaz) ve rollback; işletim docs/ops.md
 python -m src.scripts.retrain_models --dry-run --no-backfill
 python -m src.scripts.rollback_model --location KUMKAPI --list
+
+# Deploy: main push'u derler ve deploy eder; belirli etikete dönüş/ilerleme (derlemesiz) workflow_dispatch tag ile
+gh workflow run deploy.yml --ref main -f tag=sha-1a2b3c4      # GitHub yoksa Pi'de: bash deploy/deploy.sh sha-1a2b3c4
 
 # API server
 uvicorn src.api.main:app --reload --host 0.0.0.0 --port 8000
@@ -356,6 +366,10 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
   APP_ENV yalnız log biçimi (production → JSON); ops logları grep'le okuduğu için admin kontrolü ona bağlanmadı
 - Saklama süreleri tek tabloda: docs/ops.md "Saklama süreleri" (predictions 180 gün native, 15m 21 gün native,
   segment_forecast_metrics 90 gün job, segment_traffic arşive bağlı; traffic_measurements / weather süresiz)
+- Deploy (Faz 7b): GHCR paketleri public, Pi'de `docker login` yok. Etiket `sha-<7>`; `.deploy_state` (current,
+  previous, at) deploy dizininde. Pi'de `docker compose pull` çalıştırma (yerel latest canlıdakini gösterir). Compose
+  ağı değişirse bakımda bir kez `down` gerekir. İşletim ve TimescaleDB/Redis yükseltmesi: docs/ops.md "Deploy ve geri
+  dönüş", "Sürüm sabitleme ve yükseltme"
 - Dockerfile tabanı `python:3.11-slim-trixie` (Debian 13, pg_dump 17); etiket sabit ki Debian sessizce değişmesin
 - Redis: maxmemory 512mb + volatile-lru (compose); yalnız TTL'li anahtarlar atılır, yeni cache anahtarı TTL'siz
   yazılmaz. monitor redis_memory %70'te warning, %85'te critical; evicted_keys artarsa redis_eviction critical
@@ -478,8 +492,11 @@ python -m src.scripts.archive.metadata_backup restore --date YYYY-MM-DD --dry-ru
 - [x] Faz 7a — güvenlik ve izleme (kod tarafı): admin kimlik bilgisi kapısı (7.4), migrate DB-ileride toleransı (7.6 kod
       kısmı), indirme remote'u uyarısı (7.8), holiday testi yerelden bağımsız (7.9), worker belleği + disk dolma tahmini
       alarmları, predictions retention 180 gün (migration 0023), parça gün logu özet, Dockerfile trixie
-- [ ] Faz 7b (deploy güvenliği: 7.1, 7.2, 7.5 deploy, 7.6 SHA + smoke + geri dönüş), 7c (7.7 runbook + 7.5 yayın
-      yolu), Faz 8: plan dosyasında; raporlar "Faz Raporları"nda
+- [x] Faz 7b — deploy güvenliği (kod tarafı): GHCR public (PAT login kaldırıldı), TimescaleDB/Redis tag+digest,
+      loopback portlar, sha etiketiyle deploy + smoke test + otomatik geri dönüş + workflow_dispatch tag, deploy:last +
+      monitor deploy_rollback (tatbikat Pi'de kullanıcıda)
+- [ ] Faz 7c (7.7 runbook + 7.5 yayın yolu, ufw/Docker, Pi'deki diğer projeler), Faz 8: plan dosyasında; raporlar
+      "Faz Raporları"nda
 
 ## STATUS: Future
 - [ ] segment_traffic için TimescaleDB retention policy (30-90 gün)

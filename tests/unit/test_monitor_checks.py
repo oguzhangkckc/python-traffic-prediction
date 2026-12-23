@@ -17,6 +17,7 @@ from src.services.monitor_checks import (
     check_data_freshness,
     check_disk,
     check_job_heartbeat,
+    check_last_deploy,
     check_predictions,
     check_predictions_degraded,
     check_redis_evictions,
@@ -441,3 +442,26 @@ def test_disk_forecast_warns_within_14_days_with_db_growth():
     r2 = check_disk_forecast(_samples(d0, [46, 49, 52, 55, 58], db), "/d")
     assert r2.level is Level.WARNING and "~2026-12-15" in r2.detail and "günde +1024 MB" in r2.detail
     assert "günde %+3.00" in r2.detail
+
+
+@pytest.mark.parametrize("record", [None, {}, {"status": "ok", "tag": "sha-1111111"}])
+def test_last_deploy_ok_or_missing_is_quiet(record):
+    assert check_last_deploy(record).level is None
+
+
+def test_last_deploy_rolled_back_warns_with_target_and_reason():
+    r = check_last_deploy({"tag": "sha-2222222", "status": "rolled_back", "rollback": "sha-1111111",
+                           "reason": "smoke", "at": "2026-12-22T09:00:00Z"})
+    assert (r.key, r.level) == ("deploy_rollback", Level.WARNING)
+    assert "sha-2222222: smoke test geçmedi; sha-1111111 etiketine dönüldü (22.12.2026 12:00)" in r.detail
+    assert "Deploy ve geri dönüş" in r.detail
+
+
+@pytest.mark.parametrize("status,title", [
+    ("rollback_failed", "Deploy ve geri dönüşü başarısız"),
+    ("failed", "Deploy başarısız, dönülecek sürüm yok"),
+])
+def test_last_deploy_without_working_version_is_critical(status, title):
+    r = check_last_deploy({"tag": "sha-2222222", "status": status, "rollback": "sha-1111111", "reason": "up"})
+    assert (r.key, r.level, r.title) == ("deploy_rollback", Level.CRITICAL, title)
+    assert "konteynerler başlamadı" in r.detail

@@ -539,3 +539,47 @@ def _linear_fit(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float]
         return 0.0, my
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / sxx
     return slope, my - slope * mx
+
+
+DEPLOY_REASONS = {
+    "up": "konteynerler başlamadı (migrate ya da compose up)",
+    "smoke": "smoke test geçmedi",
+    "worker": "worker çalışmıyor",
+}
+DEPLOY_DOC = 'docs/ops.md "Deploy ve geri dönüş"'
+
+
+def check_last_deploy(record: Mapping[str, Any] | None) -> CheckResult:
+    """Faz 7.6: deploy betiği (deploy/deploy.sh) sonucu Redis deploy:last'e yazar. Geri dönüş warning, geri dönüşün de
+    olmaması critical; sonraki başarılı deploy kaydı ezer, alarm kapanır."""
+    key, title = "deploy_rollback", "Son deploy geri döndürüldü"
+    status = (record or {}).get("status")
+    if status not in ("rolled_back", "rollback_failed", "failed"):
+        return _ok(key, title)
+    tag = record.get("tag") or record.get("sha") or "?"
+    reason = DEPLOY_REASONS.get(record.get("reason") or "", record.get("reason") or "sebep bilinmiyor")
+    at = _parse_iso(record.get("at"))
+    when = f" ({istanbul_time(at)})" if at else ""
+    if status == "rolled_back":
+        return CheckResult(
+            key, Level.WARNING, title,
+            f"{tag}: {reason}; {record.get('rollback')} etiketine dönüldü{when}. Site önceki sürümde çalışıyor. "
+            f"Düzeltip yeniden deploy et; sonraki başarılı deploy alarmı kapatır ({DEPLOY_DOC}).",
+        )
+    if status == "rollback_failed":
+        return CheckResult(
+            key, Level.CRITICAL, "Deploy ve geri dönüşü başarısız",
+            f"{tag}: {reason}; {record.get('rollback')} etiketine dönüldü ama smoke test yine geçmedi{when}. "
+            f"Pi'de konteyner durumuna ve loglara bak ({DEPLOY_DOC}).",
+        )
+    return CheckResult(
+        key, Level.CRITICAL, "Deploy başarısız, dönülecek sürüm yok",
+        f"{tag}: {reason}{when}; .deploy_state'te önceki etiket yok. Pi'de konteyner durumuna bak ({DEPLOY_DOC}).",
+    )
+
+
+def _parse_iso(raw: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
+    except ValueError:
+        return None
